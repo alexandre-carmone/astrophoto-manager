@@ -1,0 +1,126 @@
+# Astrophoto Manager
+
+A self-hosted web tool for managing a FITS astrophotography library. It ingests
+your captures, reads their headers, files them into a canonical directory tree,
+records every metadata field in SQLite, and answers the questions that actually
+come up at the telescope:
+
+- How much integration do I have on this target, with this gear, through this filter?
+- Which darks, flats and bias frames apply to these lights — and *why*?
+- Which subs should I throw away?
+
+```
+┌──────────────┐   scan / upload   ┌──────────────┐        ┌─────────────┐
+│ Ekos capture │ ────────────────▶ │ astro-server │ ─────▶ │ library/    │
+│ directory    │                   │  axum+sqlx   │        │  data/…     │
+└──────────────┘                   └──────┬───────┘        │  thumbs/…   │
+                                          │ REST + SSE     │  library.db │
+                                   ┌──────▼───────┐        └─────────────┘
+                                   │  astro-web   │
+                                   │ Leptos/WASM  │
+                                   └──────────────┘
+```
+
+## What it does
+
+**Ingest** — point it at a folder on the server and it walks the tree, or drag
+files into the browser. Files are **copied** into the managed tree and verified
+by hash; deleting the originals is opt-in per import job. Re-scanning the same
+folder is a no-op, so you can point it at your capture directory as often as you
+like.
+
+**Metadata** — every FITS card is archived verbatim, and the fields that matter
+are mapped into columns with the vendor quirks handled (see
+`astro-core/src/headers.rs`). Frames Ekos writes into the capture directory but
+which are not science data — focus runs, alignment exposures — are skipped rather
+than counted.
+
+**Quality** — each light gets a stretched JPEG preview plus HFR, FWHM,
+eccentricity, star count and background statistics, computed by a pure-Rust star
+detector. These are deferred, so frames appear in the browser within seconds of a
+scan starting and the images fill in behind you.
+
+**Calibration matching** — every light is matched to the best available bias,
+dark and flat, with the reasoning attached. When nothing matches, the nearest
+miss and its rejecting rule are reported: *"dark is 300s but the light is 180s,
+and it is not bias-subtracted so it cannot be scaled."*
+
+The central rule is the cooled/uncooled distinction. A cooled camera holds a
+commanded setpoint, so its darks form a **reusable library** matched on set
+temperature. An uncooled camera tracks ambient, so its darks are **session-local**
+— and the data model enforces that structurally rather than in application code:
+uncooled dark groups carry a session id as part of their identity, cooled ones do
+not. The filesystem mirrors it too:
+
+```
+data/darks/ASI2600MM-Pro/b1x1_g100_o30/300s_m10C/…   ← reusable
+data/darks/session/2026-07-25/ASI178MM/…             ← that night only
+```
+
+**Mosaics** — every light belongs to a panel; a simple target just has one. New
+panels are never created automatically beyond the first, because reframing a
+target between sessions is common and is not a mosaic.
+
+## Building
+
+Needs `rustup`, `cargo` and `just`.
+
+```sh
+just install     # wasm target, trunk, and the Tailwind standalone binary
+just build       # frontend (trunk) + server (cargo)
+just run         # build, then serve on :8090
+```
+
+Development, two terminals:
+
+```sh
+just dev-wasm    # trunk watch — rebuilds WASM and CSS on change
+just dev-server  # cargo run, serving astro-web/dist
+```
+
+Then `just check` for a fast typecheck of all three crates and `just test` for
+the suite.
+
+## Layout
+
+| Crate | What it is |
+|---|---|
+| `astro-core` | Pure logic, compiles to wasm32: the FITS parser, the header mapping, the star detector, and the calibration scoring rules. No database, no filesystem. |
+| `astro-server` | axum + tokio + sqlx. Ingest pipeline, resolution, the HTTP API, and static file serving. |
+| `astro-web` | Leptos CSR frontend, built by Trunk. Depends on `astro-core` for shared types so a schema change breaks the build rather than the browser. |
+
+`migrations/0001_initial.sql` is the schema and is heavily commented — it is the
+best single place to understand the data model.
+
+### Notable decisions
+
+- **The FITS parser is hand-written.** `fitsio` binds the cfitsio C library,
+  needs a C toolchain, cannot target wasm32, and hard-errors on the malformed
+  headers real capture software produces. The subset needed here is ~400 lines.
+- **One `frames` table** for all five frame types. The matcher is fundamentally a
+  self-join of lights against calibration rows; per-type tables would make it a
+  four-way UNION whose column lists must stay in lockstep forever.
+- **The row is committed before the file is moved.** A crash then leaves an
+  orphaned *row*, findable with one indexed query, rather than an orphaned *file*
+  that would require re-hashing the whole library to find.
+- **Scoring is a sum of penalties, lower is better**, so a new rule can be added
+  without rebalancing the existing ones. Zero is a perfect match.
+
+## Configuration
+
+Every option is a flag with an environment variable equivalent; see
+`astro-server/src/config.rs`.
+
+```sh
+astro-server --library-root ~/astro-library --http-addr 0.0.0.0:8090
+```
+
+Matching thresholds (temperature tolerance, flat age limit, mosaic clustering
+fraction) live in the database's `meta` table and can be changed without a
+rebuild. The defaults are documented in `astro-core/src/calibration.rs`.
+
+## Not in this version
+
+Master frame *building* (stacking) is out of scope — the schema models imported
+masters and their scalability, but nothing here integrates frames. Tile-compressed
+`.fz` files are refused with a message rather than mis-decoded.

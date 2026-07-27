@@ -1,0 +1,1237 @@
+//! The HTTP API.
+//!
+//! Handlers stay thin: parse, delegate, serialize. Anything with a judgement
+//! call in it lives in `astro_core` or in the resolve/matcher modules, where it
+//! can be tested without an HTTP client.
+
+use std::convert::Infallible;
+use std::path::PathBuf;
+
+use axum::extract::{Multipart, Path, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::IntoResponse;
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use futures_util::stream::Stream;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{Column, Row, TypeInfo, ValueRef};
+use tokio::io::AsyncWriteExt;
+
+use crate::AppState;
+use crate::error::{ApiError, ApiResult};
+use crate::{ingest, matcher};
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/api/frames", get(list_frames))
+        .route("/api/frames/:id", get(get_frame).patch(patch_frame))
+        .route("/api/frames/:id/headers", get(frame_headers))
+        .route("/api/frames/:id/calibration", get(frame_calibration))
+        .route("/api/thumb/:hash", get(thumbnail))
+        .route("/api/targets", get(list_targets))
+        .route("/api/targets/:id/panels", get(list_panels))
+        .route("/api/sessions", get(list_sessions).post(create_session))
+        .route("/api/sessions/:id", axum::routing::patch(patch_session))
+        .route("/api/sites", get(list_sites).post(create_site))
+        .route("/api/equipment", get(list_equipment))
+        .route("/api/cameras/:id", axum::routing::patch(patch_camera))
+        .route("/api/trains", get(list_trains))
+        .route("/api/trains/:id", axum::routing::patch(patch_train))
+        .route("/api/trains/:id/merge", post(merge_trains))
+        .route("/api/trains/:id/events", get(list_train_events).post(create_train_event))
+        .route("/api/train-events/:id", delete(delete_train_event))
+        .route("/api/calibration/groups", get(list_calibration_groups))
+        .route("/api/calibration/match", post(run_match))
+        .route("/api/calibration/coverage", get(coverage))
+        .route("/api/ingest/scan", post(start_scan))
+        .route("/api/ingest/upload", post(upload))
+        .route("/api/ingest/jobs", get(list_jobs))
+        .route("/api/ingest/:id", get(get_job).delete(cancel_job))
+        .route("/api/ingest/:id/items", get(job_items))
+        .route("/api/ingest/:id/events", get(job_events))
+        .route("/api/stats/integration", get(integration))
+        .route("/api/stats/overview", get(overview))
+        .route("/api/review", get(review_queue))
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
+}
+
+// ── Row → JSON ───────────────────────────────────────────────────────────────
+
+/// Convert a dynamic sqlx row to a JSON object.
+///
+/// The frame table is wide and the frontend consumes it as a map, so hand-typing
+/// a struct per query would be a large amount of code whose only job is to be
+/// kept in sync with the schema.
+fn row_to_json(row: &sqlx::sqlite::SqliteRow) -> Value {
+    let mut map = serde_json::Map::new();
+    for (i, col) in row.columns().iter().enumerate() {
+        let name = col.name().to_string();
+        let value = if row.try_get_raw(i).map(|v| v.is_null()).unwrap_or(true) {
+            Value::Null
+        } else {
+            match col.type_info().name() {
+                "INTEGER" | "BIGINT" | "INT8" => row
+                    .try_get::<i64, _>(i)
+                    .map(Value::from)
+                    .unwrap_or(Value::Null),
+                "REAL" | "DOUBLE" | "FLOAT" => row
+                    .try_get::<f64, _>(i)
+                    .map(Value::from)
+                    .unwrap_or(Value::Null),
+                "BLOB" => Value::Null,
+                _ => row
+                    .try_get::<String, _>(i)
+                    .map(Value::from)
+                    // SQLite columns are dynamically typed; a numeric value in a
+                    // TEXT-declared column is common, so fall back rather than
+                    // dropping the field.
+                    .or_else(|_| row.try_get::<i64, _>(i).map(Value::from))
+                    .or_else(|_| row.try_get::<f64, _>(i).map(Value::from))
+                    .unwrap_or(Value::Null),
+            }
+        };
+        map.insert(name, value);
+    }
+    Value::Object(map)
+}
+
+fn rows_to_json(rows: Vec<sqlx::sqlite::SqliteRow>) -> Vec<Value> {
+    rows.iter().map(row_to_json).collect()
+}
+
+// ── Frames ───────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct FrameQuery {
+    pub frame_type: Option<String>,
+    pub target_id: Option<i64>,
+    pub panel_id: Option<i64>,
+    pub session_id: Option<i64>,
+    pub optical_train_id: Option<i64>,
+    pub filter_id: Option<i64>,
+    pub camera_id: Option<i64>,
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+    pub bortle_max: Option<i64>,
+    pub rating_min: Option<i64>,
+    pub hfr_max: Option<f64>,
+    pub eccentricity_max: Option<f64>,
+    pub include_rejected: Option<bool>,
+    pub needs_review: Option<bool>,
+    pub search: Option<String>,
+    pub sort: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct FrameList {
+    frames: Vec<Value>,
+    total: i64,
+    limit: i64,
+    offset: i64,
+}
+
+async fn list_frames(
+    State(state): State<AppState>,
+    Query(q): Query<FrameQuery>,
+) -> ApiResult<Json<FrameList>> {
+    // Filters are assembled as SQL fragments with bound parameters — the
+    // fragments are compile-time constants, the values are never interpolated.
+    let mut where_parts: Vec<String> = Vec::new();
+    let mut binds: Vec<Value> = Vec::new();
+
+    macro_rules! filter {
+        ($opt:expr, $sql:expr) => {
+            if let Some(v) = $opt {
+                where_parts.push($sql.to_string());
+                binds.push(json!(v));
+            }
+        };
+    }
+
+    filter!(&q.frame_type, "frame_type = ?");
+    filter!(q.target_id, "target_id = ?");
+    filter!(q.panel_id, "panel_id = ?");
+    filter!(q.session_id, "session_id = ?");
+    filter!(q.optical_train_id, "optical_train_id = ?");
+    filter!(q.filter_id, "filter_id = ?");
+    filter!(q.camera_id, "camera_id = ?");
+    filter!(&q.date_from, "date_obs_utc >= ?");
+    filter!(&q.date_to, "date_obs_utc <= ?");
+    filter!(q.bortle_max, "effective_bortle <= ?");
+    filter!(q.rating_min, "rating >= ?");
+    filter!(q.hfr_max, "hfr_px <= ?");
+    filter!(q.eccentricity_max, "eccentricity <= ?");
+
+    if !q.include_rejected.unwrap_or(false) {
+        where_parts.push("is_rejected = 0".into());
+    }
+    if q.needs_review.unwrap_or(false) {
+        where_parts.push("needs_review = 1".into());
+    }
+    if let Some(search) = &q.search {
+        where_parts
+            .push("(target_name LIKE ? OR object_text LIKE ? OR path LIKE ?)".into());
+        let pattern = format!("%{search}%");
+        binds.push(json!(pattern.clone()));
+        binds.push(json!(pattern.clone()));
+        binds.push(json!(pattern));
+    }
+
+    let where_sql = if where_parts.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", where_parts.join(" AND "))
+    };
+
+    // Sorting comes from a fixed allowlist, never from the raw query string.
+    let order = match q.sort.as_deref() {
+        Some("date_asc") => "date_obs_utc ASC",
+        Some("hfr") => "hfr_px ASC NULLS LAST",
+        Some("eccentricity") => "eccentricity ASC NULLS LAST",
+        Some("rating") => "rating DESC NULLS LAST, date_obs_utc DESC",
+        Some("exposure") => "exposure_s DESC",
+        _ => "date_obs_utc DESC",
+    };
+
+    let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+    let offset = q.offset.unwrap_or(0).max(0);
+
+    let count_sql = format!("SELECT COUNT(*) FROM v_frames_full {where_sql}");
+    let mut count_query = sqlx::query_scalar::<_, i64>(&count_sql);
+    for b in &binds {
+        count_query = bind_json(count_query, b);
+    }
+    let total = count_query.fetch_one(&state.db.read).await?;
+
+    let sql = format!("SELECT * FROM v_frames_full {where_sql} ORDER BY {order} LIMIT ? OFFSET ?");
+    let mut query = sqlx::query(&sql);
+    for b in &binds {
+        query = bind_json_row(query, b);
+    }
+    let rows = query
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&state.db.read)
+        .await?;
+
+    Ok(Json(FrameList {
+        frames: rows_to_json(rows),
+        total,
+        limit,
+        offset,
+    }))
+}
+
+fn bind_json<'a>(
+    q: sqlx::query::QueryScalar<'a, sqlx::Sqlite, i64, sqlx::sqlite::SqliteArguments<'a>>,
+    v: &'a Value,
+) -> sqlx::query::QueryScalar<'a, sqlx::Sqlite, i64, sqlx::sqlite::SqliteArguments<'a>> {
+    match v {
+        Value::Number(n) if n.is_i64() => q.bind(n.as_i64().unwrap()),
+        Value::Number(n) => q.bind(n.as_f64().unwrap()),
+        Value::Bool(b) => q.bind(*b as i64),
+        _ => q.bind(v.as_str().unwrap_or("").to_string()),
+    }
+}
+
+fn bind_json_row<'a>(
+    q: sqlx::query::Query<'a, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'a>>,
+    v: &'a Value,
+) -> sqlx::query::Query<'a, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'a>> {
+    match v {
+        Value::Number(n) if n.is_i64() => q.bind(n.as_i64().unwrap()),
+        Value::Number(n) => q.bind(n.as_f64().unwrap()),
+        Value::Bool(b) => q.bind(*b as i64),
+        _ => q.bind(v.as_str().unwrap_or("").to_string()),
+    }
+}
+
+async fn get_frame(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    let row = sqlx::query("SELECT * FROM v_frames_full WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await?
+        .ok_or_else(|| ApiError::not_found("frame"))?;
+    Ok(Json(row_to_json(&row)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FramePatch {
+    pub rating: Option<i64>,
+    pub is_rejected: Option<bool>,
+    pub reject_reason: Option<String>,
+    pub target_id: Option<i64>,
+    pub panel_id: Option<i64>,
+    pub filter_id: Option<i64>,
+    pub optical_train_id: Option<i64>,
+    pub needs_review: Option<bool>,
+}
+
+/// Edit a frame's classification or curation.
+///
+/// Any change here sets `user_locked`, so a later re-detection pass cannot
+/// silently undo a deliberate correction.
+async fn patch_frame(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(p): Json<FramePatch>,
+) -> ApiResult<Json<Value>> {
+    let mut tx = state.db.write.begin().await?;
+
+    macro_rules! set {
+        ($opt:expr, $sql:expr) => {
+            if let Some(v) = $opt {
+                sqlx::query(concat!("UPDATE frames SET ", $sql, " WHERE id = ?"))
+                    .bind(v)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        };
+    }
+
+    set!(p.rating, "rating = ?");
+    set!(p.is_rejected.map(|v| v as i64), "is_rejected = ?");
+    set!(p.reject_reason, "reject_reason = ?");
+    set!(p.target_id, "target_id = ?");
+    set!(p.panel_id, "panel_id = ?");
+    set!(p.filter_id, "filter_id = ?");
+    set!(p.optical_train_id, "optical_train_id = ?");
+    set!(p.needs_review.map(|v| v as i64), "needs_review = ?");
+
+    let classification_changed = p.target_id.is_some()
+        || p.panel_id.is_some()
+        || p.filter_id.is_some()
+        || p.optical_train_id.is_some();
+    if classification_changed {
+        sqlx::query("UPDATE frames SET user_locked = 1, needs_review = 0 WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+
+    let row = sqlx::query("SELECT * FROM v_frames_full WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await?
+        .ok_or_else(|| ApiError::not_found("frame"))?;
+    Ok(Json(row_to_json(&row)))
+}
+
+async fn frame_headers(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT card_index, keyword, value, comment FROM frame_headers
+         WHERE frame_id = ? ORDER BY hdu, card_index",
+    )
+    .bind(id)
+    .fetch_all(&state.db.read)
+    .await?;
+    Ok(Json(rows_to_json(rows)))
+}
+
+/// What calibration this frame is matched to, and why.
+async fn frame_calibration(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT a.role, a.score, a.reasons_json, a.is_pinned, a.is_manual, a.matched_at,
+                a.master_id, a.group_id,
+                m.name AS master_name, m.path AS master_path,
+                g.frame_count AS group_frame_count, g.exposure_s AS group_exposure_s,
+                g.set_temp_c AS group_set_temp_c, g.first_obs_utc AS group_first_obs
+         FROM calibration_assignments a
+         LEFT JOIN calibration_masters m ON m.id = a.master_id
+         LEFT JOIN calibration_groups  g ON g.id = a.group_id
+         WHERE a.light_frame_id = ?
+         ORDER BY a.role",
+    )
+    .bind(id)
+    .fetch_all(&state.db.read)
+    .await?;
+
+    // reasons_json is stored as text; unwrap it so the client gets structure
+    // rather than a string it has to parse again.
+    let out = rows
+        .iter()
+        .map(|r| {
+            let mut v = row_to_json(r);
+            if let Some(raw) = v.get("reasons_json").and_then(|x| x.as_str()) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+                    v["reasons"] = parsed;
+                }
+            }
+            v
+        })
+        .collect();
+    Ok(Json(out))
+}
+
+async fn thumbnail(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<axum::response::Response, ApiError> {
+    // The hash is used to build a path, so it must be validated as pure hex
+    // before it touches the filesystem — never trust a path segment.
+    if hash.len() < 8 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(ApiError::bad_request("malformed thumbnail id"));
+    }
+    let relative = crate::library::thumb_path(&hash);
+    let absolute = state.config.library_root.join(relative);
+    let bytes = tokio::fs::read(&absolute)
+        .await
+        .map_err(|_| ApiError::not_found("thumbnail"))?;
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            // Thumbnails are keyed by content hash, so they are immutable.
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+// ── Targets, sessions, sites ─────────────────────────────────────────────────
+
+async fn list_targets(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT t.*,
+                (SELECT COUNT(*) FROM mosaic_panels p WHERE p.target_id = t.id) AS panel_count,
+                (SELECT COUNT(*) FROM frames f WHERE f.target_id = t.id AND f.frame_type='light') AS light_count,
+                (SELECT COALESCE(SUM(f.exposure_s),0) FROM frames f
+                   WHERE f.target_id = t.id AND f.frame_type='light' AND f.is_rejected = 0) AS total_exposure_s,
+                (SELECT MAX(f.date_obs_utc) FROM frames f WHERE f.target_id = t.id) AS last_obs_utc
+         FROM targets t ORDER BY t.name",
+    )
+    .fetch_all(&state.db.read)
+    .await?;
+    Ok(Json(rows_to_json(rows)))
+}
+
+async fn list_panels(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT p.*,
+                (SELECT COUNT(*) FROM frames f WHERE f.panel_id = p.id) AS frame_count,
+                (SELECT COALESCE(SUM(f.exposure_s),0) FROM frames f
+                   WHERE f.panel_id = p.id AND f.is_rejected = 0) AS total_exposure_s
+         FROM mosaic_panels p WHERE p.target_id = ? ORDER BY p.panel_index",
+    )
+    .bind(id)
+    .fetch_all(&state.db.read)
+    .await?;
+    Ok(Json(rows_to_json(rows)))
+}
+
+async fn list_sessions(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT s.*, si.name AS site_name, COALESCE(s.bortle, si.bortle) AS effective_bortle,
+                (SELECT COUNT(*) FROM frames f WHERE f.session_id = s.id) AS frame_count,
+                (SELECT COUNT(*) FROM frames f WHERE f.session_id = s.id AND f.frame_type='light') AS light_count
+         FROM sessions s JOIN sites si ON si.id = s.site_id
+         ORDER BY s.night_of DESC",
+    )
+    .fetch_all(&state.db.read)
+    .await?;
+    Ok(Json(rows_to_json(rows)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SessionPatch {
+    pub bortle: Option<i64>,
+    pub sqm: Option<f64>,
+    pub seeing_arcsec: Option<f64>,
+    pub transparency: Option<i64>,
+    pub moon_illumination: Option<f64>,
+    pub weather_notes: Option<String>,
+    pub notes: Option<String>,
+    pub site_id: Option<i64>,
+    pub is_confirmed: Option<bool>,
+}
+
+async fn patch_session(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(p): Json<SessionPatch>,
+) -> ApiResult<Json<Value>> {
+    macro_rules! set {
+        ($opt:expr, $sql:expr) => {
+            if let Some(v) = $opt {
+                sqlx::query(concat!("UPDATE sessions SET ", $sql, " WHERE id = ?"))
+                    .bind(v)
+                    .bind(id)
+                    .execute(&state.db.write)
+                    .await?;
+            }
+        };
+    }
+    set!(p.bortle, "bortle = ?");
+    set!(p.sqm, "sqm = ?");
+    set!(p.seeing_arcsec, "seeing_arcsec = ?");
+    set!(p.transparency, "transparency = ?");
+    set!(p.moon_illumination, "moon_illumination = ?");
+    set!(p.weather_notes, "weather_notes = ?");
+    set!(p.notes, "notes = ?");
+    set!(p.site_id, "site_id = ?");
+    set!(p.is_confirmed.map(|v| v as i64), "is_confirmed = ?");
+
+    let row = sqlx::query("SELECT * FROM sessions WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await?
+        .ok_or_else(|| ApiError::not_found("session"))?;
+    Ok(Json(row_to_json(&row)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NewSession {
+    pub night_of: String,
+    pub site_id: i64,
+}
+
+async fn create_session(
+    State(state): State<AppState>,
+    Json(s): Json<NewSession>,
+) -> ApiResult<Json<Value>> {
+    let row = sqlx::query(
+        "INSERT INTO sessions (night_of, site_id, is_confirmed) VALUES (?, ?, 1)
+         ON CONFLICT(night_of, site_id) DO UPDATE SET is_confirmed = 1
+         RETURNING *",
+    )
+    .bind(&s.night_of)
+    .bind(s.site_id)
+    .fetch_one(&state.db.write)
+    .await?;
+    Ok(Json(row_to_json(&row)))
+}
+
+async fn list_sites(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
+    let rows = sqlx::query("SELECT * FROM sites ORDER BY name")
+        .fetch_all(&state.db.read)
+        .await?;
+    Ok(Json(rows_to_json(rows)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NewSite {
+    pub name: String,
+    pub latitude_deg: Option<f64>,
+    pub longitude_deg: Option<f64>,
+    pub elevation_m: Option<f64>,
+    pub timezone: Option<String>,
+    pub bortle: Option<i64>,
+    pub sqm: Option<f64>,
+    pub notes: Option<String>,
+}
+
+async fn create_site(
+    State(state): State<AppState>,
+    Json(s): Json<NewSite>,
+) -> ApiResult<Json<Value>> {
+    let row = sqlx::query(
+        "INSERT INTO sites (name, latitude_deg, longitude_deg, elevation_m, timezone, bortle, sqm, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET
+            latitude_deg = excluded.latitude_deg, longitude_deg = excluded.longitude_deg,
+            elevation_m = excluded.elevation_m, timezone = excluded.timezone,
+            bortle = excluded.bortle, sqm = excluded.sqm, notes = excluded.notes
+         RETURNING *",
+    )
+    .bind(&s.name)
+    .bind(s.latitude_deg)
+    .bind(s.longitude_deg)
+    .bind(s.elevation_m)
+    .bind(s.timezone.as_deref().unwrap_or("UTC"))
+    .bind(s.bortle)
+    .bind(s.sqm)
+    .bind(&s.notes)
+    .fetch_one(&state.db.write)
+    .await?;
+    Ok(Json(row_to_json(&row)))
+}
+
+// ── Equipment and trains ─────────────────────────────────────────────────────
+
+async fn list_equipment(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let cameras = sqlx::query("SELECT * FROM cameras ORDER BY name")
+        .fetch_all(&state.db.read)
+        .await?;
+    let telescopes = sqlx::query("SELECT * FROM telescopes ORDER BY name")
+        .fetch_all(&state.db.read)
+        .await?;
+    let mounts = sqlx::query("SELECT * FROM mounts ORDER BY name")
+        .fetch_all(&state.db.read)
+        .await?;
+    let filters = sqlx::query("SELECT * FROM filters ORDER BY name")
+        .fetch_all(&state.db.read)
+        .await?;
+    let wheels = sqlx::query("SELECT * FROM filter_wheels ORDER BY name")
+        .fetch_all(&state.db.read)
+        .await?;
+    let correctors = sqlx::query("SELECT * FROM correctors ORDER BY name")
+        .fetch_all(&state.db.read)
+        .await?;
+
+    Ok(Json(json!({
+        "cameras": rows_to_json(cameras),
+        "telescopes": rows_to_json(telescopes),
+        "mounts": rows_to_json(mounts),
+        "filters": rows_to_json(filters),
+        "filter_wheels": rows_to_json(wheels),
+        "correctors": rows_to_json(correctors),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CameraPatch {
+    pub name: Option<String>,
+    pub is_cooled: Option<bool>,
+    pub has_amp_glow: Option<bool>,
+    pub is_color: Option<bool>,
+    pub bayer_pattern: Option<String>,
+    pub pixel_size_um_x: Option<f64>,
+    pub full_well_adu: Option<f64>,
+    pub bit_depth: Option<i64>,
+    pub dark_max_age_days: Option<i64>,
+    pub role: Option<String>,
+    pub is_confirmed: Option<bool>,
+    pub notes: Option<String>,
+}
+
+/// Edit a camera.
+///
+/// Changing `is_cooled` re-files every one of that camera's dark groups: a
+/// cooled camera's darks live in one reusable group, an uncooled camera's are
+/// partitioned per session. Getting this wrong is the difference between reusing
+/// a dark library and silently subtracting a July dark from a January light, so
+/// the change is applied to existing data rather than only to future imports.
+async fn patch_camera(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(p): Json<CameraPatch>,
+) -> ApiResult<Json<Value>> {
+    let previously_cooled: i64 = sqlx::query_scalar("SELECT is_cooled FROM cameras WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await?
+        .ok_or_else(|| ApiError::not_found("camera"))?;
+
+    macro_rules! set {
+        ($opt:expr, $sql:expr) => {
+            if let Some(v) = $opt {
+                sqlx::query(concat!("UPDATE cameras SET ", $sql, " WHERE id = ?"))
+                    .bind(v)
+                    .bind(id)
+                    .execute(&state.db.write)
+                    .await?;
+            }
+        };
+    }
+    set!(p.name, "name = ?");
+    set!(p.is_cooled.map(|v| v as i64), "is_cooled = ?");
+    set!(p.has_amp_glow.map(|v| v as i64), "has_amp_glow = ?");
+    set!(p.is_color.map(|v| v as i64), "is_color = ?");
+    set!(p.bayer_pattern, "bayer_pattern = ?");
+    set!(p.pixel_size_um_x, "pixel_size_um_x = ?");
+    set!(p.full_well_adu, "full_well_adu = ?");
+    set!(p.bit_depth, "bit_depth = ?");
+    set!(p.dark_max_age_days, "dark_max_age_days = ?");
+    set!(p.role, "role = ?");
+    set!(p.is_confirmed.map(|v| v as i64), "is_confirmed = ?");
+    set!(p.notes, "notes = ?");
+
+    if let Some(now_cooled) = p.is_cooled {
+        if (now_cooled as i64) != previously_cooled {
+            regroup_darks(&state, id, now_cooled).await?;
+            matcher::run(&state.db, None).await.map_err(ApiError::Internal)?;
+        }
+    }
+
+    let row = sqlx::query("SELECT * FROM cameras WHERE id = ?")
+        .bind(id)
+        .fetch_one(&state.db.read)
+        .await?;
+    Ok(Json(row_to_json(&row)))
+}
+
+/// Rebuild this camera's dark groups after its cooling status changed.
+async fn regroup_darks(state: &AppState, camera_id: i64, is_cooled: bool) -> ApiResult<()> {
+    let mut tx = state.db.write.begin().await?;
+
+    // Drop the old groups; the frames survive and are re-grouped below.
+    sqlx::query("DELETE FROM calibration_groups WHERE camera_id = ? AND group_type = 'dark'")
+        .bind(camera_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let frames = sqlx::query(
+        "SELECT id, calib_sig, session_id, exposure_s, set_temp_c, date_obs_utc
+         FROM frames WHERE camera_id = ? AND frame_type = 'dark' ORDER BY date_obs_utc",
+    )
+    .bind(camera_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    for f in frames {
+        let frame_id: i64 = f.get(0);
+        let sig: String = f.get(1);
+        // The whole point: uncooled darks carry a session id, cooled ones do not.
+        let session_id: Option<i64> = if is_cooled { None } else { f.get(2) };
+        let exposure: f64 = f.get(3);
+        let set_temp: Option<f64> = f.get(4);
+        let obs: String = f.get(5);
+
+        let group = sqlx::query(
+            "INSERT INTO calibration_groups
+                (group_type, calib_sig, camera_id, session_id, exposure_s, set_temp_c,
+                 frame_count, first_obs_utc, last_obs_utc)
+             VALUES ('dark', ?, ?, ?, ?, ?, 1, ?, ?)
+             ON CONFLICT (group_type, calib_sig, COALESCE(session_id, -1),
+                          COALESCE(optical_train_id, -1), COALESCE(filter_id, -1),
+                          COALESCE(exposure_s, -1.0), COALESCE(set_temp_c, -999.0))
+             DO UPDATE SET
+                frame_count   = calibration_groups.frame_count + 1,
+                first_obs_utc = MIN(calibration_groups.first_obs_utc, excluded.first_obs_utc),
+                last_obs_utc  = MAX(calibration_groups.last_obs_utc,  excluded.last_obs_utc)
+             RETURNING id",
+        )
+        .bind(&sig)
+        .bind(camera_id)
+        .bind(session_id)
+        .bind(exposure)
+        .bind(set_temp)
+        .bind(&obs)
+        .bind(&obs)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        sqlx::query("UPDATE frames SET calibration_group_id = ? WHERE id = ?")
+            .bind(group.get::<i64, _>(0))
+            .bind(frame_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn list_trains(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT ot.*, t.name AS telescope_name, c.name AS camera_name,
+                (SELECT COUNT(*) FROM frames f WHERE f.optical_train_id = ot.id) AS frame_count,
+                (SELECT COUNT(*) FROM frames f
+                   WHERE f.optical_train_id = ot.id AND f.frame_type = 'flat') AS flat_count
+         FROM optical_trains ot
+         JOIN telescopes t ON t.id = ot.telescope_id
+         JOIN cameras    c ON c.id = ot.camera_id
+         ORDER BY ot.name",
+    )
+    .fetch_all(&state.db.read)
+    .await?;
+    Ok(Json(rows_to_json(rows)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TrainPatch {
+    pub name: Option<String>,
+    pub effective_focal_length_mm: Option<f64>,
+    pub mount_id: Option<i64>,
+    pub corrector_id: Option<i64>,
+    pub filter_wheel_id: Option<i64>,
+    pub is_confirmed: Option<bool>,
+}
+
+async fn patch_train(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(p): Json<TrainPatch>,
+) -> ApiResult<Json<Value>> {
+    macro_rules! set {
+        ($opt:expr, $sql:expr) => {
+            if let Some(v) = $opt {
+                sqlx::query(concat!("UPDATE optical_trains SET ", $sql, " WHERE id = ?"))
+                    .bind(v)
+                    .bind(id)
+                    .execute(&state.db.write)
+                    .await?;
+            }
+        };
+    }
+    set!(p.name, "name = ?");
+    set!(
+        p.effective_focal_length_mm,
+        "effective_focal_length_mm = ?"
+    );
+    set!(p.mount_id, "mount_id = ?");
+    set!(p.corrector_id, "corrector_id = ?");
+    set!(p.filter_wheel_id, "filter_wheel_id = ?");
+    set!(p.is_confirmed.map(|v| v as i64), "is_confirmed = ?");
+
+    let row = sqlx::query("SELECT * FROM optical_trains WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await?
+        .ok_or_else(|| ApiError::not_found("optical train"))?;
+    Ok(Json(row_to_json(&row)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MergeTrains {
+    /// The train that will be absorbed into the one named in the path.
+    pub source_id: i64,
+}
+
+/// Merge one optical train into another.
+///
+/// Auto-detection creates a train per distinct `(telescope, camera)` pair, and
+/// a header typo or a renamed equipment profile produces a duplicate that
+/// silently orphans every flat shot through the original. This is the repair.
+async fn merge_trains(
+    State(state): State<AppState>,
+    Path(keep_id): Path<i64>,
+    Json(m): Json<MergeTrains>,
+) -> ApiResult<Json<Value>> {
+    if m.source_id == keep_id {
+        return Err(ApiError::bad_request("cannot merge a train into itself"));
+    }
+
+    let mut tx = state.db.write.begin().await?;
+    for table in [
+        "UPDATE frames SET optical_train_id = ? WHERE optical_train_id = ?",
+        "UPDATE calibration_groups SET optical_train_id = ? WHERE optical_train_id = ?",
+        "UPDATE calibration_masters SET optical_train_id = ? WHERE optical_train_id = ?",
+        "UPDATE train_events SET optical_train_id = ? WHERE optical_train_id = ?",
+    ] {
+        sqlx::query(table)
+            .bind(keep_id)
+            .bind(m.source_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("DELETE FROM optical_trains WHERE id = ?")
+        .bind(m.source_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    // Flats that were unreachable are now in scope, so re-match.
+    let report = matcher::run(&state.db, None)
+        .await
+        .map_err(ApiError::Internal)?;
+    Ok(Json(json!({ "merged_into": keep_id, "rematch": report })))
+}
+
+async fn list_train_events(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT * FROM train_events WHERE optical_train_id = ? ORDER BY occurred_at DESC",
+    )
+    .bind(id)
+    .fetch_all(&state.db.read)
+    .await?;
+    Ok(Json(rows_to_json(rows)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NewTrainEvent {
+    pub occurred_at: String,
+    pub kind: String,
+    pub note: Option<String>,
+}
+
+/// Record that something in the optical train moved.
+///
+/// This is the strongest signal the flat matcher has: it hard-rejects any flat
+/// on the other side of such an event, regardless of how recent the flat is.
+async fn create_train_event(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(e): Json<NewTrainEvent>,
+) -> ApiResult<Json<Value>> {
+    const KINDS: [&str; 5] = [
+        "disassembled",
+        "cleaned",
+        "rotated",
+        "spacing_changed",
+        "other",
+    ];
+    if !KINDS.contains(&e.kind.as_str()) {
+        return Err(ApiError::bad_request(format!(
+            "kind must be one of: {}",
+            KINDS.join(", ")
+        )));
+    }
+
+    let row = sqlx::query(
+        "INSERT INTO train_events (optical_train_id, occurred_at, kind, note)
+         VALUES (?, ?, ?, ?) RETURNING *",
+    )
+    .bind(id)
+    .bind(&e.occurred_at)
+    .bind(&e.kind)
+    .bind(&e.note)
+    .fetch_one(&state.db.write)
+    .await?;
+
+    // Flat validity just changed; recompute rather than leave stale matches.
+    matcher::run(&state.db, None).await.map_err(ApiError::Internal)?;
+    Ok(Json(row_to_json(&row)))
+}
+
+async fn delete_train_event(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    sqlx::query("DELETE FROM train_events WHERE id = ?")
+        .bind(id)
+        .execute(&state.db.write)
+        .await?;
+    matcher::run(&state.db, None).await.map_err(ApiError::Internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ── Calibration ──────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct GroupQuery {
+    pub group_type: Option<String>,
+    pub camera_id: Option<i64>,
+}
+
+async fn list_calibration_groups(
+    State(state): State<AppState>,
+    Query(q): Query<GroupQuery>,
+) -> ApiResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT g.*, c.name AS camera_name, c.is_cooled,
+                fi.name AS filter_name, ot.name AS train_name, s.night_of,
+                (SELECT COUNT(*) FROM calibration_assignments a WHERE a.group_id = g.id) AS used_by
+         FROM calibration_groups g
+         JOIN cameras c ON c.id = g.camera_id
+         LEFT JOIN filters fi ON fi.id = g.filter_id
+         LEFT JOIN optical_trains ot ON ot.id = g.optical_train_id
+         LEFT JOIN sessions s ON s.id = g.session_id
+         WHERE (?1 IS NULL OR g.group_type = ?1)
+           AND (?2 IS NULL OR g.camera_id = ?2)
+         ORDER BY g.group_type, c.name, g.exposure_s, g.set_temp_c",
+    )
+    .bind(&q.group_type)
+    .bind(q.camera_id)
+    .fetch_all(&state.db.read)
+    .await?;
+    Ok(Json(rows_to_json(rows)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MatchRequest {
+    pub target_id: Option<i64>,
+}
+
+async fn run_match(
+    State(state): State<AppState>,
+    Json(req): Json<MatchRequest>,
+) -> ApiResult<Json<matcher::MatchReport>> {
+    let report = matcher::run(&state.db, req.target_id)
+        .await
+        .map_err(ApiError::Internal)?;
+    Ok(Json(report))
+}
+
+/// Which lights have which calibration, and which do not.
+async fn coverage(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT COALESCE(t.name, 'unsorted') AS target_name,
+                COALESCE(fi.name, '-')       AS filter_name,
+                COALESCE(ot.name, '-')       AS train_name,
+                f.exposure_s,
+                COUNT(*) AS light_count,
+                SUM(CASE WHEN EXISTS (SELECT 1 FROM calibration_assignments a
+                        WHERE a.light_frame_id = f.id AND a.role='bias') THEN 1 ELSE 0 END) AS with_bias,
+                SUM(CASE WHEN EXISTS (SELECT 1 FROM calibration_assignments a
+                        WHERE a.light_frame_id = f.id AND a.role='dark') THEN 1 ELSE 0 END) AS with_dark,
+                SUM(CASE WHEN EXISTS (SELECT 1 FROM calibration_assignments a
+                        WHERE a.light_frame_id = f.id AND a.role='flat') THEN 1 ELSE 0 END) AS with_flat
+         FROM frames f
+         LEFT JOIN targets t  ON t.id  = f.target_id
+         LEFT JOIN filters fi ON fi.id = f.filter_id
+         LEFT JOIN optical_trains ot ON ot.id = f.optical_train_id
+         WHERE f.frame_type = 'light' AND f.is_rejected = 0
+         GROUP BY f.target_id, f.filter_id, f.optical_train_id, f.exposure_s
+         ORDER BY target_name, filter_name",
+    )
+    .fetch_all(&state.db.read)
+    .await?;
+    Ok(Json(rows_to_json(rows)))
+}
+
+// ── Ingest ───────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct ScanRequest {
+    pub path: String,
+    /// Opt-in. The default is a copy that leaves the user's originals untouched.
+    #[serde(default)]
+    pub delete_source: bool,
+}
+
+async fn start_scan(
+    State(state): State<AppState>,
+    Json(req): Json<ScanRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let root = PathBuf::from(&req.path);
+    if !root.is_dir() {
+        return Err(ApiError::bad_request(format!(
+            "{} is not a directory the server can read",
+            req.path
+        )));
+    }
+
+    let job_id = ingest::start_scan(state, root, req.delete_source)
+        .await
+        .map_err(ApiError::Internal)?;
+    // 202: the work continues after the response; follow it over SSE.
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job_id": job_id }))))
+}
+
+/// Accept uploaded FITS files.
+///
+/// Each field is streamed to a staging file rather than buffered: a 26 MP 16-bit
+/// frame is 50 MB, and ten concurrent uploads must not become half a gigabyte of
+/// resident memory.
+async fn upload(
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let job_id = ingest::start_upload_job(&state)
+        .await
+        .map_err(ApiError::Internal)?;
+    let staging = state.config.staging_dir();
+    tokio::fs::create_dir_all(&staging)
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))?;
+
+    let mut results = Vec::new();
+    let mut total = 0i64;
+
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("malformed upload: {e}")))?
+    {
+        let filename = field
+            .file_name()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "upload.fits".to_string());
+
+        let staged = staging.join(format!("{}.upload", uuid::Uuid::new_v4()));
+        let mut file = tokio::fs::File::create(&staged)
+            .await
+            .map_err(|e| ApiError::Internal(e.into()))?;
+
+        let mut written = 0usize;
+        let limit = state.config.max_upload_bytes();
+        let mut too_big = false;
+        while let Some(chunk) = field
+            .chunk()
+            .await
+            .map_err(|e| ApiError::bad_request(format!("upload interrupted: {e}")))?
+        {
+            written += chunk.len();
+            if written > limit {
+                too_big = true;
+                break;
+            }
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| ApiError::Internal(e.into()))?;
+        }
+        file.flush().await.ok();
+        drop(file);
+
+        if too_big {
+            tokio::fs::remove_file(&staged).await.ok();
+            results.push(json!({
+                "file": filename,
+                "outcome": "failed",
+                "detail": format!("exceeds the {} MiB upload limit", state.config.max_upload_mib),
+            }));
+            total += 1;
+            continue;
+        }
+
+        total += 1;
+        let outcome = ingest::ingest_uploaded_file(&state, job_id, &staged, &filename).await;
+        // The staged copy is ours, so it is always cleaned up.
+        tokio::fs::remove_file(&staged).await.ok();
+
+        results.push(match outcome {
+            Ok(ingest::ItemOutcome::Imported { frame_id }) => {
+                json!({ "file": filename, "outcome": "imported", "frame_id": frame_id })
+            }
+            Ok(ingest::ItemOutcome::Duplicate { frame_id }) => {
+                json!({ "file": filename, "outcome": "duplicate", "frame_id": frame_id })
+            }
+            Ok(ingest::ItemOutcome::Skipped { reason }) => {
+                json!({ "file": filename, "outcome": "skipped", "detail": reason })
+            }
+            Ok(ingest::ItemOutcome::Failed { stage, error }) => {
+                json!({ "file": filename, "outcome": "failed", "stage": stage, "detail": error })
+            }
+            Err(e) => json!({ "file": filename, "outcome": "failed", "detail": e.to_string() }),
+        });
+    }
+
+    sqlx::query("UPDATE ingest_jobs SET total = ? WHERE id = ?")
+        .bind(total)
+        .bind(job_id)
+        .execute(&state.db.write)
+        .await?;
+    ingest::finish_upload_job(&state, job_id)
+        .await
+        .map_err(ApiError::Internal)?;
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "job_id": job_id, "results": results })),
+    ))
+}
+
+async fn list_jobs(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
+    let rows = sqlx::query("SELECT * FROM ingest_jobs ORDER BY created_at DESC LIMIT 50")
+        .fetch_all(&state.db.read)
+        .await?;
+    Ok(Json(rows_to_json(rows)))
+}
+
+async fn get_job(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<ingest::JobProgress>> {
+    let p = ingest::job_progress(&state, id)
+        .await
+        .map_err(|_| ApiError::not_found("job"))?;
+    Ok(Json(p))
+}
+
+async fn cancel_job(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    let cancelled = state.ingest.cancel(id);
+    Ok(Json(json!({ "cancelled": cancelled })))
+}
+
+async fn job_items(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Vec<Value>>> {
+    // Failures first: on a large import that is the only part worth reading.
+    let rows = sqlx::query(
+        "SELECT * FROM ingest_items WHERE job_id = ?
+         ORDER BY CASE state WHEN 'failed' THEN 0 WHEN 'skipped' THEN 1 ELSE 2 END, id
+         LIMIT 2000",
+    )
+    .bind(id)
+    .fetch_all(&state.db.read)
+    .await?;
+    Ok(Json(rows_to_json(rows)))
+}
+
+/// Live progress. Server-to-client only, and an `EventSource` reconnects by
+/// itself, which is why this is SSE rather than a WebSocket.
+async fn job_events(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let mut rx = state.ingest.subscribe();
+    let initial = ingest::job_progress(&state, id).await.ok();
+
+    let stream = async_stream::stream! {
+        if let Some(p) = initial {
+            if let Ok(e) = Event::default().json_data(&p) {
+                yield Ok(e);
+            }
+        }
+        loop {
+            match rx.recv().await {
+                Ok(p) if p.job_id == id => {
+                    let terminal = matches!(p.state.as_str(), "done" | "failed" | "cancelled");
+                    if let Ok(e) = Event::default().json_data(&p) {
+                        yield Ok(e);
+                    }
+                    if terminal {
+                        break;
+                    }
+                }
+                Ok(_) => continue,
+                // Lagged means this client fell behind; the next event resyncs
+                // it, since every event carries the full snapshot.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+    };
+
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+// ── Stats ────────────────────────────────────────────────────────────────────
+
+async fn integration(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT * FROM v_integration_summary ORDER BY target_name, panel_index, filter_name",
+    )
+    .fetch_all(&state.db.read)
+    .await?;
+    Ok(Json(rows_to_json(rows)))
+}
+
+async fn overview(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let row = sqlx::query(
+        "SELECT
+            (SELECT COUNT(*) FROM frames WHERE frame_type='light')    AS lights,
+            (SELECT COUNT(*) FROM frames WHERE frame_type='dark')     AS darks,
+            (SELECT COUNT(*) FROM frames WHERE frame_type='flat')     AS flats,
+            (SELECT COUNT(*) FROM frames WHERE frame_type='bias')     AS bias,
+            (SELECT COUNT(*) FROM frames WHERE frame_type='darkflat') AS darkflats,
+            (SELECT COUNT(*) FROM targets)  AS targets,
+            (SELECT COUNT(*) FROM sessions) AS sessions,
+            (SELECT COUNT(*) FROM frames WHERE needs_review = 1) AS needs_review,
+            (SELECT COUNT(*) FROM frames WHERE thumb_state = 'pending') AS thumbs_pending,
+            (SELECT COUNT(*) FROM frames WHERE stats_state = 'pending') AS stats_pending,
+            (SELECT COALESCE(SUM(exposure_s),0) FROM frames
+               WHERE frame_type='light' AND is_rejected = 0) AS total_integration_s,
+            (SELECT COALESCE(SUM(file_size),0) FROM frames) AS total_bytes",
+    )
+    .fetch_one(&state.db.read)
+    .await?;
+    Ok(Json(row_to_json(&row)))
+}
+
+/// Frames the importer was not confident about.
+async fn review_queue(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT * FROM v_frames_full WHERE needs_review = 1
+         ORDER BY auto_confidence ASC, date_obs_utc DESC LIMIT 500",
+    )
+    .fetch_all(&state.db.read)
+    .await?;
+    Ok(Json(rows_to_json(rows)))
+}

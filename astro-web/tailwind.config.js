@@ -1,0 +1,85 @@
+/** @type {import('tailwindcss').Config} */
+// Tailwind scans the Rust sources for class strings. Every theme value is an
+// indirection onto a CSS custom property so the palette lives in one place
+// (styles/tokens.css) and can be re-themed without touching any .rs file.
+module.exports = {
+  content: ["./src/**/*.rs"],
+  theme: {
+    extend: {
+      colors: {
+        "bg":              "var(--bg)",
+        "bg-elev-1":       "var(--bg-elev-1)",
+        "bg-elev-2":       "var(--bg-elev-2)",
+        "bg-elev-3":       "var(--bg-elev-3)",
+        "bg-input":        "var(--bg-input)",
+        "bg-panel":        "var(--bg-panel)",
+        "bg-hover":        "var(--bg-hover)",
+        "text":            "var(--text)",
+        "text-dim":        "var(--text-dim)",
+        "text-muted":      "var(--text-muted)",
+        "text-faint":      "var(--text-faint)",
+        "accent":          "var(--accent)",
+        "accent-dim":      "var(--accent-dim)",
+        "accent-soft":     "var(--accent-soft)",
+        "night":           "var(--night)",
+        "state-ok":        "var(--state-ok)",
+        "state-warn":      "var(--state-warn)",
+        "state-err":       "var(--state-err)",
+        "state-info":      "var(--state-info)",
+        "border-base":     "var(--border)",
+        "border-strong":   "var(--border-strong)",
+        "border-input":    "var(--border-input)",
+        "border-accent":   "var(--border-accent)",
+        // Narrowband / broadband filter identity colours, used by chips and bars.
+        "f-lum":           "var(--f-lum)",
+        "f-red":           "var(--f-red)",
+        "f-green":         "var(--f-green)",
+        "f-blue":          "var(--f-blue)",
+        "f-ha":            "var(--f-ha)",
+        "f-oiii":          "var(--f-oiii)",
+        "f-sii":           "var(--f-sii)",
+        "f-none":          "var(--f-none)",
+      },
+      spacing: {
+        "sp-0": "var(--sp-0)",
+        "sp-1": "var(--sp-1)",
+        "sp-2": "var(--sp-2)",
+        "sp-3": "var(--sp-3)",
+        "sp-4": "var(--sp-4)",
+        "sp-5": "var(--sp-5)",
+        "sp-6": "var(--sp-6)",
+        "sp-7": "var(--sp-7)",
+      },
+      borderRadius: {
+        "sm":   "var(--r-sm)",
+        "md":   "var(--r-md)",
+        "lg":   "var(--r-lg)",
+        "xl":   "var(--r-xl)",
+        "pill": "var(--r-pill)",
+      },
+      fontFamily: {
+        "ui":   ["var(--font-ui)"],
+        "mono": ["var(--font-mono)"],
+      },
+      fontSize: {
+        "xs":   "var(--fs-xs)",
+        "sm":   "var(--fs-sm)",
+        "md":   "var(--fs-md)",
+        "base": "var(--fs-base)",
+        "lg":   "var(--fs-lg)",
+        "xl":   "var(--fs-xl)",
+        "2xl":  "var(--fs-2xl)",
+      },
+      boxShadow: {
+        "1":    "var(--shadow-1)",
+        "2":    "var(--shadow-2)",
+        "ring": "var(--ring)",
+      },
+      transitionDuration: {
+        "fast": "var(--dur-fast)",
+        "base": "var(--dur-base)",
+      },
+    },
+  },
+  plugins: [],
+};

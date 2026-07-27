@@ -1,0 +1,17 @@
+/* Single home for media queries, so responsive behaviour is auditable in one
+   place rather than scattered across `md:` prefixes in every component. */
+
+/* Narrow viewports: the library filter sidebar collapses to a drawer and the
+   thumbnail grid drops to a tighter minimum cell. */
+@media (max-width: 900px) {
+    :root {
+        --sp-5: 16px;
+        --sp-6: 24px;
+    }
+}
+
+@media (max-width: 640px) {
+    :root {
+        --fs-base: 13px;
+    }
+}

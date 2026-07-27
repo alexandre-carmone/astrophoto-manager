@@ -1,0 +1,158 @@
+/* Reset + the handful of component primitives that are reused often enough that
+   repeating their utility strings in every view! would be noise. Everything else
+   is inline Tailwind in the .rs sources.
+
+   Note: tailwind.input.css deliberately omits @tailwind base, so this file owns
+   the reset entirely. */
+
+*,
+*::before,
+*::after {
+    box-sizing: border-box;
+}
+
+html,
+body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+}
+
+body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-ui);
+    font-size: var(--fs-base);
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+}
+
+#app {
+    height: 100%;
+}
+
+h1, h2, h3, h4, p, figure {
+    margin: 0;
+}
+
+button {
+    font: inherit;
+    color: inherit;
+    background: none;
+    border: none;
+    cursor: pointer;
+}
+
+input, select, textarea {
+    font: inherit;
+    color: inherit;
+}
+
+a {
+    color: var(--accent);
+    text-decoration: none;
+}
+
+img {
+    display: block;
+    max-width: 100%;
+}
+
+::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+}
+::-webkit-scrollbar-track {
+    background: var(--bg);
+}
+::-webkit-scrollbar-thumb {
+    background: var(--bg-elev-3);
+    border-radius: var(--r-pill);
+    border: 2px solid var(--bg);
+}
+::-webkit-scrollbar-thumb:hover {
+    background: var(--border-strong);
+}
+
+/* ── Primitives ───────────────────────────────────────────────────────────── */
+
+.panel {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
+}
+
+.btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+    background: var(--bg-elev-2);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    color: var(--text-dim);
+    font-size: var(--fs-md);
+    white-space: nowrap;
+    transition: background var(--dur-fast), color var(--dur-fast), border-color var(--dur-fast);
+}
+.btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text);
+}
+.btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+.btn--primary {
+    background: var(--accent-soft);
+    border-color: var(--border-accent);
+    color: var(--accent);
+}
+.btn--primary:hover:not(:disabled) {
+    background: var(--accent);
+    color: var(--bg);
+}
+.btn--danger:hover:not(:disabled) {
+    border-color: var(--state-err);
+    color: var(--state-err);
+}
+
+.input {
+    width: 100%;
+    padding: var(--sp-2) var(--sp-3);
+    background: var(--bg-input);
+    border: 1px solid var(--border-input);
+    border-radius: var(--r-md);
+    font-size: var(--fs-md);
+    outline: none;
+    transition: border-color var(--dur-fast), box-shadow var(--dur-fast);
+}
+.input:focus {
+    border-color: var(--accent-dim);
+    box-shadow: var(--ring);
+}
+.input::placeholder {
+    color: var(--text-faint);
+}
+
+.badge {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1);
+    padding: 1px var(--sp-2);
+    border-radius: var(--r-pill);
+    border: 1px solid var(--border);
+    background: var(--bg-elev-1);
+    font-family: var(--font-mono);
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    white-space: nowrap;
+}
+
+.section-title {
+    font-size: var(--fs-xs);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+}

@@ -1,0 +1,21 @@
+[build]
+target = "index.html"
+dist = "dist"
+
+# styles/tailwind.css is *generated* by the pre_build hook below; watching it
+# would make every rebuild trigger another rebuild.
+[watch]
+ignore = ["dist", "target", "styles/tailwind.css"]
+
+[[hooks]]
+stage = "pre_build"
+command = "bin/tailwindcss"
+command_arguments = [
+    "--config",
+    "tailwind.config.js",
+    "--input",
+    "styles/tailwind.input.css",
+    "--output",
+    "styles/tailwind.css",
+    "--minify",
+]

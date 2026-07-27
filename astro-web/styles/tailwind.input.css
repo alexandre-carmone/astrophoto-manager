@@ -1,0 +1,18 @@
+/* No @tailwind base — base.css owns the reset. We still have to re-declare the
+   transform variable defaults that preflight would normally inject, otherwise
+   utilities like `-translate-x-1/2` emit a shorthand
+   `transform: translate(var(--tw-translate-x), …)` whose vars are undefined,
+   which invalidates the whole declaration and silently does nothing. */
+*,
+::before,
+::after {
+    --tw-translate-x: 0;
+    --tw-translate-y: 0;
+    --tw-rotate: 0;
+    --tw-skew-x: 0;
+    --tw-skew-y: 0;
+    --tw-scale-x: 1;
+    --tw-scale-y: 1;
+}
+
+@tailwind utilities;

@@ -1,0 +1,50 @@
+[package]
+name = "astro-server"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "astro-server"
+path = "src/main.rs"
+
+[dependencies]
+astro-core = { path = "../astro-core" }
+
+axum = { version = "0.7", features = ["multipart"] }
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["rt"] }
+tower-http = { version = "0.5", features = ["fs", "trace"] }
+futures-util = "0.3"
+
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "sqlite",
+    "migrate",
+    "macros",
+    "chrono",
+] }
+async-stream = "0.3"
+
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+chrono-tz = "0.10"
+
+clap = { version = "4", features = ["derive", "env"] }
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+blake3 = "1"
+walkdir = "2"
+memmap2 = "0.9"
+rayon = "1"
+num_cpus = "1"
+uuid = { version = "1", features = ["v4"] }
+strsim = "0.11"
+deunicode = "1"
+
+[dev-dependencies]
+tempfile = "3"

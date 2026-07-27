@@ -1,0 +1,10 @@
+/target
+/astro-web/dist
+/astro-web/bin
+/astro-web/styles/tailwind.css
+/library
+*.db
+*.db-wal
+*.db-shm
+.direnv
+result

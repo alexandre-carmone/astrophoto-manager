@@ -1,0 +1,17 @@
+[workspace]
+members = ["astro-core", "astro-server", "astro-web"]
+# astro-web is a wasm32 crate built exclusively by Trunk; keeping it out of the
+# default set means a bare `cargo build` at the root never tries to compile it
+# for the host target.
+default-members = ["astro-core", "astro-server"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }

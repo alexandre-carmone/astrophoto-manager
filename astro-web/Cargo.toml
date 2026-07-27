@@ -1,0 +1,55 @@
+[package]
+name = "astro-web"
+version.workspace = true
+edition.workspace = true
+
+# wasm32 crate — excluded from native `cargo build` via workspace default-members.
+# Build with: cd astro-web && trunk build --release
+# Dev:        cd astro-web && trunk watch   (plus `just dev-server` in another shell)
+
+[[bin]]
+name = "astro-web"
+path = "src/main.rs"
+
+[dependencies]
+# default-features = false drops the native pixel pipeline; we only want the DTOs
+# and the calibration scoring rules so match explanations stay typed in the UI.
+astro-core = { path = "../astro-core", default-features = false }
+
+leptos = { version = "0.7", features = ["csr"] }
+leptos_meta = "0.7"
+
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
+gloo-net = "0.6"
+gloo-timers = { version = "0.3", features = ["futures"] }
+futures = "0.3"
+
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlSelectElement",
+    "Storage",
+    "Location",
+    "Event",
+    "MouseEvent",
+    "KeyboardEvent",
+    "InputEvent",
+    "EventSource",
+    "MessageEvent",
+    "File",
+    "FileList",
+    "FormData",
+    "DragEvent",
+    "DataTransfer",
+    "console",
+] }

@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <title>Astrophoto Manager</title>
+    <!-- Order matters: tokens define the custom properties, base consumes them for
+         the reset and primitives, tailwind utilities read them too, responsive
+         overrides win last. -->
+    <link data-trunk rel="css" href="styles/tokens.css" />
+    <link data-trunk rel="css" href="styles/base.css" />
+    <link data-trunk rel="css" href="styles/tailwind.css" />
+    <link data-trunk rel="css" href="styles/responsive.css" />
+    <!-- Trunk replaces this with the built WASM entry point -->
+    <link data-trunk rel="rust" data-wasm-opt="z" />
+</head>
+<body>
+    <div id="app"></div>
+</body>
+</html>
