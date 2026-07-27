@@ -1,6 +1,7 @@
 //! Astrophoto Manager frontend — Leptos CSR.
 
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
 
 mod api;
 mod components;
@@ -9,7 +10,21 @@ use components::common::{Load, Tab, fetch_into};
 
 fn main() {
     console_error_panic_hook::set_once();
-    leptos::mount::mount_to_body(App);
+
+    // Mount *into* `#app`, not onto `<body>`.
+    //
+    // `mount_to_body` appends the app as a sibling of the `<div id="app">`
+    // placeholder rather than replacing it. Both carry `height: 100%`, so the
+    // empty placeholder fills the viewport and the entire UI lands exactly one
+    // screen below the fold — which presents as a black page until you scroll.
+    let root = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("app"))
+        .expect("index.html must contain <div id=\"app\">")
+        .unchecked_into::<web_sys::HtmlElement>();
+
+    // `mount_to` hands back a handle that unmounts the app when dropped.
+    leptos::mount::mount_to(root, App).forget();
 }
 
 #[component]

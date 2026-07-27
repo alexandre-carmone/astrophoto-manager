@@ -16,6 +16,10 @@ body {
     margin: 0;
     padding: 0;
     height: 100%;
+    /* The app is a fixed-height shell whose panes scroll individually, so the
+       document itself must never scroll. This also means a layout mistake shows
+       up as clipped content rather than as content pushed silently off-screen. */
+    overflow: hidden;
 }
 
 body {
@@ -56,6 +60,13 @@ a {
 img {
     display: block;
     max-width: 100%;
+}
+
+/* Firefox ignores the ::-webkit-scrollbar rules below and would otherwise draw
+   light-themed scrollbars against a near-black UI. */
+* {
+    scrollbar-color: var(--bg-elev-3) var(--bg);
+    scrollbar-width: thin;
 }
 
 ::-webkit-scrollbar {

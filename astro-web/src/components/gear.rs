@@ -73,6 +73,15 @@ fn TrainList(trains: RwSignal<Load<Vec<Value>>>, selected: RwSignal<Option<i64>>
                         let frames = api::i(t, "frame_count").unwrap_or(0);
                         let flats = api::i(t, "flat_count").unwrap_or(0);
                         let focal = api::f(t, "effective_focal_length_mm");
+                        // An auto-created train is named "<scope> + <camera>", so
+                        // spelling the components out again would just repeat the
+                        // heading. Only show them once the user renames the train.
+                        let components = format!(
+                            "{} + {}",
+                            api::s(t, "telescope_name"),
+                            api::s(t, "camera_name")
+                        );
+                        let subtitle = (components != name).then_some(components);
 
                         view! {
                             <button
@@ -96,9 +105,9 @@ fn TrainList(trains: RwSignal<Load<Vec<Value>>>, selected: RwSignal<Option<i64>>
                                         <span class="badge font-mono">{format!("{f:.0} mm")}</span>
                                     })}
                                 </div>
-                                <div class="mt-sp-2 text-xs text-text-muted">
-                                    {api::s(t, "telescope_name")}" + "{api::s(t, "camera_name")}
-                                </div>
+                                {subtitle.map(|c| view! {
+                                    <div class="mt-sp-2 text-xs text-text-muted">{c}</div>
+                                })}
                             </button>
                         }
                     }).collect_view()}
@@ -210,10 +219,13 @@ fn FilterList(equipment: RwSignal<Load<Value>>) -> impl IntoView {
                         let name = api::s(f, "name");
                         let kind = api::s(f, "kind");
                         let color = api::filter_color(&kind);
+                        // The kind is only worth showing when it differs from the
+                        // name; otherwise the chip reads "Ha Ha".
+                        let suffix = (kind != name).then_some(kind.clone());
                         view! {
                             <span class=format!("badge {color}")>
                                 {name}
-                                <span class="text-text-faint">{kind}</span>
+                                {suffix.map(|k| view! { <span class="text-text-faint">{k}</span> })}
                             </span>
                         }
                     }).collect_view()}

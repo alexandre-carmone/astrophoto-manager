@@ -230,9 +230,12 @@ fn Sidebar(
 
             <div class=SECTION>
                 <label class=LABEL>"Date range"</label>
+                // min-w-0 on the children: a date input's intrinsic minimum width
+                // exceeds half the sidebar, and without this the flex row refuses
+                // to shrink and pushes a horizontal scrollbar into the sidebar.
                 <div class="flex gap-sp-2">
                     <input
-                        type="date" class="input"
+                        type="date" class="input min-w-0"
                         prop:value=move || filters.get().date_from
                         on:input=move |ev| {
                             let v = event_target_value(&ev);
@@ -240,7 +243,7 @@ fn Sidebar(
                         }
                     />
                     <input
-                        type="date" class="input"
+                        type="date" class="input min-w-0"
                         prop:value=move || filters.get().date_to
                         on:input=move |ev| {
                             let v = event_target_value(&ev);
