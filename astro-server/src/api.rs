@@ -992,6 +992,9 @@ pub struct ScanRequest {
     /// Opt-in. The default is a copy that leaves the user's originals untouched.
     #[serde(default)]
     pub delete_source: bool,
+    /// Optional user-asserted facts that take precedence over the headers.
+    #[serde(flatten)]
+    pub overrides: ingest::ImportOverrides,
 }
 
 async fn start_scan(
@@ -1005,8 +1008,13 @@ async fn start_scan(
             req.path
         )));
     }
+    // Validate here as well as in the pipeline so a bad date is a 400 rather
+    // than a job that starts and then fails on every file.
+    req.overrides
+        .validate()
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
-    let job_id = ingest::start_scan(state, root, req.delete_source)
+    let job_id = ingest::start_scan(state, root, req.delete_source, req.overrides)
         .await
         .map_err(ApiError::Internal)?;
     // 202: the work continues after the response; follow it over SSE.
@@ -1020,9 +1028,16 @@ async fn start_scan(
 /// resident memory.
 async fn upload(
     State(state): State<AppState>,
+    // Overrides ride on the query string rather than as multipart fields: a
+    // browser sends parts in DOM order, so a field placed after the files would
+    // only arrive after they had already been ingested.
+    Query(overrides): Query<ingest::ImportOverrides>,
     mut multipart: Multipart,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let job_id = ingest::start_upload_job(&state)
+    overrides
+        .validate()
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let job_id = ingest::start_upload_job(&state, overrides)
         .await
         .map_err(ApiError::Internal)?;
     let staging = state.config.staging_dir();

@@ -585,18 +585,22 @@ pub async fn get_or_create_train(
 
 /// Assign a light to a mosaic panel, creating panel 0 if the target has none.
 ///
-/// New panels are **never** created automatically beyond the first. Users reframe
-/// targets between sessions all the time — a rotator change, better framing, a
-/// different focal length — and that is not a mosaic. Auto-splitting would turn
-/// one target's integration total into two silently. Instead a frame that falls
-/// outside every known panel is attached to the nearest one and flagged, and the
-/// UI offers "these are N panels" / "merge, same framing" as an explicit choice.
+/// New panels are never created automatically *unless* `allow_new_panels` is set.
+/// Users reframe targets between sessions all the time — a rotator change, better
+/// framing, a different focal length — and that is not a mosaic; auto-splitting
+/// would silently turn one target's integration total into two. So by default a
+/// frame that falls outside every known panel attaches to the nearest one and is
+/// flagged for review.
+///
+/// `allow_new_panels` is the user answering that question in advance, by ticking
+/// "this is a mosaic" on the import form.
 pub async fn assign_panel(
     db: &Db,
     target_id: i64,
     ra: Option<f64>,
     dec: Option<f64>,
     fov_deg: Option<f64>,
+    allow_new_panels: bool,
 ) -> Result<(i64, bool)> {
     let fraction: f64 = db.setting("mosaic_panel_fov_fraction", 0.30).await;
     // A dither is tens of pixels; a mosaic step is at least 0.8 x FOV since
@@ -612,19 +616,8 @@ pub async fn assign_panel(
     .await?;
 
     if panels.is_empty() {
-        let row = sqlx::query(
-            "INSERT INTO mosaic_panels (target_id, panel_index, ra_j2000_deg, dec_j2000_deg, radius_deg, is_auto)
-             VALUES (?, 0, ?, ?, ?, 1)
-             ON CONFLICT(target_id, panel_index) DO UPDATE SET panel_index = panel_index
-             RETURNING id",
-        )
-        .bind(target_id)
-        .bind(ra)
-        .bind(dec)
-        .bind(tolerance)
-        .fetch_one(&db.write)
-        .await?;
-        return Ok((row.get(0), false));
+        let id = create_panel(db, target_id, 0, ra, dec, tolerance).await?;
+        return Ok((id, false));
     }
 
     let (Some(ra), Some(dec)) = (ra, dec) else {
@@ -656,12 +649,67 @@ pub async fn assign_panel(
                 .find(|p| p.get::<i64, _>(0) == id)
                 .and_then(|p| p.get::<Option<f64>, _>(4))
                 .unwrap_or(tolerance);
-            // Outside every panel: attach to the nearest and flag for review,
-            // rather than silently creating a panel the user did not ask for.
-            Ok((id, sep > radius.max(tolerance)))
+            if sep <= radius.max(tolerance) {
+                return Ok((id, false));
+            }
+            // Outside every known panel.
+            if allow_new_panels {
+                let next_index = panels
+                    .iter()
+                    .map(|p| p.get::<i64, _>(1))
+                    .max()
+                    .unwrap_or(-1)
+                    + 1;
+                let id =
+                    create_panel(db, target_id, next_index, Some(ra), Some(dec), tolerance).await?;
+                return Ok((id, false));
+            }
+            // Otherwise attach to the nearest and flag, rather than silently
+            // creating a panel the user did not ask for.
+            Ok((id, true))
         }
         None => Ok((panels[0].get(0), false)),
     }
+}
+
+/// Insert a panel and keep `targets.is_mosaic` in step with the panel count.
+async fn create_panel(
+    db: &Db,
+    target_id: i64,
+    panel_index: i64,
+    ra: Option<f64>,
+    dec: Option<f64>,
+    radius_deg: f64,
+) -> Result<i64> {
+    let row = sqlx::query(
+        "INSERT INTO mosaic_panels
+            (target_id, panel_index, ra_j2000_deg, dec_j2000_deg, radius_deg, is_auto)
+         VALUES (?, ?, ?, ?, ?, 1)
+         ON CONFLICT(target_id, panel_index) DO UPDATE SET panel_index = panel_index
+         RETURNING id",
+    )
+    .bind(target_id)
+    .bind(panel_index)
+    .bind(ra)
+    .bind(dec)
+    .bind(radius_deg)
+    .fetch_one(&db.write)
+    .await
+    .context("creating mosaic panel")?;
+
+    // is_mosaic is denormalized from COUNT(panels) > 1 so the library grid can
+    // filter on it without a correlated subquery; keep it truthful here.
+    sqlx::query(
+        "UPDATE targets SET is_mosaic =
+            (SELECT COUNT(*) > 1 FROM mosaic_panels WHERE target_id = ?)
+         WHERE id = ?",
+    )
+    .bind(target_id)
+    .bind(target_id)
+    .execute(&db.write)
+    .await?;
+
+    Ok(row.get(0))
 }
 
 #[cfg(test)]
@@ -1020,11 +1068,11 @@ mod tests {
         .await
         .unwrap();
 
-        let (p1, flag1) = assign_panel(&db, t, Some(10.68), Some(41.27), Some(1.0))
+        let (p1, flag1) = assign_panel(&db, t, Some(10.68), Some(41.27), Some(1.0), false)
             .await
             .unwrap();
         // A dither of a few arcseconds must land on the same panel.
-        let (p2, flag2) = assign_panel(&db, t, Some(10.6805), Some(41.2703), Some(1.0))
+        let (p2, flag2) = assign_panel(&db, t, Some(10.6805), Some(41.2703), Some(1.0), false)
             .await
             .unwrap();
         assert_eq!(p1, p2);
@@ -1051,11 +1099,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assign_panel(&db, t, Some(10.68), Some(41.27), Some(1.0))
+        assign_panel(&db, t, Some(10.68), Some(41.27), Some(1.0), false)
             .await
             .unwrap();
 
-        let (_, needs_review) = assign_panel(&db, t, Some(11.68), Some(41.27), Some(1.0))
+        let (_, needs_review) = assign_panel(&db, t, Some(11.68), Some(41.27), Some(1.0), false)
             .await
             .unwrap();
         assert!(needs_review);
@@ -1074,8 +1122,8 @@ mod tests {
         let t = get_or_create_target(&db, &parse_target_name("M 31").unwrap(), None, None)
             .await
             .unwrap();
-        let (p1, _) = assign_panel(&db, t, None, None, None).await.unwrap();
-        let (p2, _) = assign_panel(&db, t, None, None, None).await.unwrap();
+        let (p1, _) = assign_panel(&db, t, None, None, None, false).await.unwrap();
+        let (p2, _) = assign_panel(&db, t, None, None, None, false).await.unwrap();
         assert_eq!(p1, p2);
     }
 

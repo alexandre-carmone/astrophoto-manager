@@ -35,6 +35,18 @@ are mapped into columns with the vendor quirks handled (see
 which are not science data — focus runs, alignment exposures — are skipped rather
 than counted.
 
+**Import overrides** — three things genuinely cannot be read reliably from a
+header, so the import form lets you assert them instead. All optional:
+
+| Field | What it does |
+|---|---|
+| Target | Files every light in the import under one target, whatever `OBJECT` says. For when the header holds a sequence name, or nothing. Calibration frames are unaffected. |
+| Date (night of) | Assigns everything to that session, and lets frames with no `DATE-OBS` be imported at all. Each frame keeps its own timestamp where it has one. |
+| Mosaic | Pointings outside every known panel become new panels instead of being flagged for review. |
+
+They apply to the folder scan and to uploads alike, and are recorded on the job
+so the import history still explains itself weeks later.
+
 **Quality** — each light gets a stretched JPEG preview plus HFR, FWHM,
 eccentricity, star count and background statistics, computed by a pure-Rust star
 detector. These are deferred, so frames appear in the browser within seconds of a

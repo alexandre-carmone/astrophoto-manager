@@ -13,10 +13,82 @@ use wasm_bindgen::prelude::Closure;
 use crate::api;
 use crate::components::common::{Load, bump_revision, fetch_into};
 
+/// The optional facts a user can assert about an import, overriding the headers.
+///
+/// Shared by the folder scan and the uploader so both behave identically.
+#[derive(Clone, Copy)]
+struct Overrides {
+    target: RwSignal<String>,
+    night_of: RwSignal<String>,
+    mosaic: RwSignal<bool>,
+}
+
+impl Overrides {
+    fn new() -> Self {
+        Overrides {
+            target: RwSignal::new(String::new()),
+            night_of: RwSignal::new(String::new()),
+            mosaic: RwSignal::new(false),
+        }
+    }
+
+    /// Only send fields the user actually filled in — an empty string would
+    /// otherwise read as "force the target to nothing".
+    fn to_json(self) -> Value {
+        let mut map = serde_json::Map::new();
+        let target = self.target.get();
+        if !target.trim().is_empty() {
+            map.insert("target".into(), json!(target.trim()));
+        }
+        let night = self.night_of.get();
+        if !night.is_empty() {
+            map.insert("night_of".into(), json!(night));
+        }
+        if self.mosaic.get() {
+            map.insert("mosaic".into(), json!(true));
+        }
+        Value::Object(map)
+    }
+
+    fn to_query(self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let target = self.target.get();
+        if !target.trim().is_empty() {
+            parts.push(format!("target={}", encode(target.trim())));
+        }
+        let night = self.night_of.get();
+        if !night.is_empty() {
+            parts.push(format!("night_of={}", encode(&night)));
+        }
+        if self.mosaic.get() {
+            parts.push("mosaic=true".into());
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", parts.join("&"))
+        }
+    }
+}
+
+/// Percent-encode a query-string value. Target names really do contain spaces
+/// and `+`, so they cannot be passed through raw.
+fn encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 #[component]
 pub fn ImportTab() -> impl IntoView {
     let scan_path = RwSignal::new(String::new());
     let delete_source = RwSignal::new(false);
+    let overrides = Overrides::new();
     let active_job = RwSignal::new(None::<i64>);
     let progress = RwSignal::new(None::<Value>);
     let error = RwSignal::new(None::<String>);
@@ -66,7 +138,11 @@ pub fn ImportTab() -> impl IntoView {
         }
         error.set(None);
         progress.set(None);
-        let body = json!({ "path": path, "delete_source": delete_source.get() });
+        let mut body = overrides.to_json();
+        if let Some(map) = body.as_object_mut() {
+            map.insert("path".into(), json!(path));
+            map.insert("delete_source".into(), json!(delete_source.get()));
+        }
         leptos::task::spawn_local(async move {
             match api::post_json::<Value>("/api/ingest/scan", &body).await {
                 Ok(v) => active_job.set(api::i(&v, "job_id")),
@@ -126,7 +202,9 @@ pub fn ImportTab() -> impl IntoView {
                     })}
                 </section>
 
-                <UploadPanel />
+                <OverridesPanel overrides=overrides />
+
+                <UploadPanel overrides=overrides />
 
                 {move || progress.get().map(|p| view! {
                     <ProgressPanel progress=p on_cancel=cancel />
@@ -151,6 +229,11 @@ pub fn ImportTab() -> impl IntoView {
                             let skipped = api::i(j, "skipped").unwrap_or(0);
                             let failed = api::i(j, "failed").unwrap_or(0);
                             let root = api::opt_s(j, "root_path").unwrap_or_else(|| "upload".into());
+                            // Why frames landed where they did, for a job run
+                            // days ago with overrides you no longer remember.
+                            let ov_target = api::opt_s(j, "override_target");
+                            let ov_date = api::opt_s(j, "override_night_of");
+                            let ov_mosaic = api::b(j, "override_mosaic");
                             let color = match state.as_str() {
                                 "done" => "text-state-ok",
                                 "failed" | "cancelled" => "text-state-err",
@@ -162,6 +245,15 @@ pub fn ImportTab() -> impl IntoView {
                                     <span class=format!("badge {color}")>{state}</span>
                                     <span class="badge">{kind}</span>
                                     <span class="text-text-muted truncate flex-1">{root}</span>
+                                    {ov_target.map(|t| view! {
+                                        <span class="badge text-accent shrink-0">"as "{t}</span>
+                                    })}
+                                    {ov_date.map(|d| view! {
+                                        <span class="badge text-accent shrink-0">{d}</span>
+                                    })}
+                                    {ov_mosaic.then(|| view! {
+                                        <span class="badge text-accent shrink-0">"mosaic"</span>
+                                    })}
                                     <span class="text-text-dim font-mono text-xs shrink-0">
                                         {imported}" new"
                                         {(duplicates > 0).then(|| format!(", {duplicates} dup"))}
@@ -181,6 +273,95 @@ pub fn ImportTab() -> impl IntoView {
                 </section>
             </div>
         </div>
+    }
+}
+
+/// Optional user-asserted facts, applied to both the scan and the uploader.
+///
+/// These exist because three things cannot be read reliably from a FITS header,
+/// and each field says which problem it solves rather than just naming itself —
+/// otherwise "Target" looks like a filter rather than an override.
+#[component]
+fn OverridesPanel(overrides: Overrides) -> impl IntoView {
+    let any_set = move || {
+        !overrides.target.get().trim().is_empty()
+            || !overrides.night_of.get().is_empty()
+            || overrides.mosaic.get()
+    };
+
+    view! {
+        <section class="panel p-sp-4">
+            <div class="flex items-baseline gap-sp-2 mb-sp-1">
+                <h2 class="section-title">"Override what the headers say"</h2>
+                {move || any_set().then(|| view! {
+                    <span class="badge text-accent">"active"</span>
+                })}
+            </div>
+            <p class="text-xs text-text-faint mb-sp-4">
+                "All optional. Anything left blank is read from the FITS headers as usual. \
+                 These apply to the folder scan and to uploads alike."
+            </p>
+
+            <div class="grid gap-sp-4" style="grid-template-columns: 1fr 1fr">
+                <div>
+                    <label class="text-xs text-text-muted mb-sp-1 block">"Target"</label>
+                    <input
+                        class="input"
+                        placeholder="e.g. M 31"
+                        prop:value=move || overrides.target.get()
+                        on:input=move |ev| overrides.target.set(event_target_value(&ev))
+                    />
+                    <p class="mt-sp-1 text-xs text-text-faint">
+                        "Files every light in this import under one target, whatever OBJECT says. \
+                         Use it when the header holds a sequence name, or nothing. \
+                         Darks, flats and bias are unaffected."
+                    </p>
+                </div>
+
+                <div>
+                    <label class="text-xs text-text-muted mb-sp-1 block">"Date (night of)"</label>
+                    <input
+                        type="date"
+                        class="input"
+                        prop:value=move || overrides.night_of.get()
+                        on:input=move |ev| overrides.night_of.set(event_target_value(&ev))
+                    />
+                    <p class="mt-sp-1 text-xs text-text-faint">
+                        "Assigns everything to this session. Also lets frames with no DATE-OBS \
+                         be imported at all. Each frame keeps its own timestamp where it has one."
+                    </p>
+                </div>
+            </div>
+
+            <label class="mt-sp-4 flex items-start gap-sp-2 cursor-pointer">
+                <input
+                    type="checkbox"
+                    class="mt-[3px]"
+                    prop:checked=move || overrides.mosaic.get()
+                    on:change=move |ev| overrides.mosaic.set(event_target_checked(&ev))
+                />
+                <span class="text-sm text-text-dim">
+                    "These frames are a mosaic"
+                    <span class="block text-xs text-text-faint">
+                        "Pointings that fall outside every known panel become new panels. \
+                         Without this they are attached to the nearest panel and flagged for \
+                         review, because reframing a target between sessions looks identical \
+                         to a mosaic and should not silently split its integration total."
+                    </span>
+                </span>
+            </label>
+
+            {move || any_set().then(|| view! {
+                <button
+                    class="btn mt-sp-3"
+                    on:click=move |_| {
+                        overrides.target.set(String::new());
+                        overrides.night_of.set(String::new());
+                        overrides.mosaic.set(false);
+                    }
+                >"Clear overrides"</button>
+            })}
+        </section>
     }
 }
 
@@ -252,7 +433,7 @@ where
 
 /// Drag-and-drop upload for one-off files.
 #[component]
-fn UploadPanel() -> impl IntoView {
+fn UploadPanel(overrides: Overrides) -> impl IntoView {
     let dragging = RwSignal::new(false);
     let uploading = RwSignal::new(false);
     let results = RwSignal::new(Vec::<Value>::new());
@@ -270,8 +451,11 @@ fn UploadPanel() -> impl IntoView {
         uploading.set(true);
         results.set(Vec::new());
 
+        // Overrides go on the query string: a browser sends multipart parts in
+        // DOM order, so a field after the files would arrive too late to apply.
+        let url = format!("/api/ingest/upload{}", overrides.to_query());
         leptos::task::spawn_local(async move {
-            let outcome = gloo_net::http::Request::post("/api/ingest/upload")
+            let outcome = gloo_net::http::Request::post(&url)
                 .body(form)
                 .map_err(|e| e.to_string());
             let response = match outcome {

@@ -47,6 +47,62 @@ use crate::AppState;
 use crate::library::{self, PathParts};
 use crate::resolve;
 
+/// User-supplied facts that take precedence over what the headers say.
+///
+/// Every field is optional. They exist because three things genuinely cannot be
+/// read reliably from a FITS header: `OBJECT` is often a sequence name or blank,
+/// `DATE-OBS` is occasionally absent altogether, and whether a set of pointings
+/// is a mosaic or just the same target reframed is not decidable from
+/// coordinates. When the user already knows, asserting it beats guessing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImportOverrides {
+    /// Forces the target for every *light* in the job. Calibration frames are
+    /// unaffected — darks and bias belong to a camera, flats to a train.
+    pub target: Option<String>,
+    /// Local civil date of the evening, `YYYY-MM-DD`. Forces session assignment,
+    /// and supplies an observation date for frames whose header has none.
+    pub night_of: Option<String>,
+    /// Allow new mosaic panels to be created for pointings that fall outside
+    /// every known panel, instead of flagging them for review.
+    #[serde(default)]
+    pub mosaic: bool,
+}
+
+impl ImportOverrides {
+    /// Reject a malformed date up front rather than letting it silently fail to
+    /// parse deep inside the pipeline for every file in the job.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(d) = &self.night_of {
+            let ok = d.len() == 10
+                && d.as_bytes()[4] == b'-'
+                && d.as_bytes()[7] == b'-'
+                && d.chars().filter(char::is_ascii_digit).count() == 8;
+            if !ok {
+                anyhow::bail!("date must be in YYYY-MM-DD form, got {d:?}");
+            }
+        }
+        Ok(())
+    }
+
+    async fn load(pool: &sqlx::SqlitePool, job_id: i64) -> Self {
+        let row = sqlx::query(
+            "SELECT override_target, override_night_of, override_mosaic
+             FROM ingest_jobs WHERE id = ?",
+        )
+        .bind(job_id)
+        .fetch_optional(pool)
+        .await;
+        match row {
+            Ok(Some(r)) => ImportOverrides {
+                target: r.get(0),
+                night_of: r.get(1),
+                mosaic: r.get::<i64, _>(2) == 1,
+            },
+            _ => ImportOverrides::default(),
+        }
+    }
+}
+
 /// A progress snapshot, pushed to the UI over SSE and returned by the polling
 /// endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,13 +192,24 @@ pub async fn run_deferred_worker(state: AppState, mut rx: mpsc::UnboundedReceive
 ///
 /// Returns immediately with the job id; the caller replies `202 Accepted` and
 /// the UI follows along over SSE.
-pub async fn start_scan(state: AppState, root: PathBuf, delete_source: bool) -> Result<i64> {
+pub async fn start_scan(
+    state: AppState,
+    root: PathBuf,
+    delete_source: bool,
+    overrides: ImportOverrides,
+) -> Result<i64> {
+    overrides.validate()?;
     let row = sqlx::query(
-        "INSERT INTO ingest_jobs (kind, root_path, delete_source, state)
-         VALUES ('scan', ?, ?, 'queued') RETURNING id",
+        "INSERT INTO ingest_jobs
+            (kind, root_path, delete_source, state,
+             override_target, override_night_of, override_mosaic)
+         VALUES ('scan', ?, ?, 'queued', ?, ?, ?) RETURNING id",
     )
     .bind(root.to_string_lossy().to_string())
     .bind(delete_source as i64)
+    .bind(&overrides.target)
+    .bind(&overrides.night_of)
+    .bind(overrides.mosaic as i64)
     .fetch_one(&state.db.write)
     .await?;
     let job_id: i64 = row.get(0);
@@ -156,7 +223,8 @@ pub async fn start_scan(state: AppState, root: PathBuf, delete_source: bool) -> 
         .insert(job_id, token.clone());
 
     tokio::spawn(async move {
-        if let Err(e) = run_scan(state.clone(), job_id, root, delete_source, token).await {
+        if let Err(e) = run_scan(state.clone(), job_id, root, delete_source, overrides, token).await
+        {
             tracing::error!(job_id, error = %e, "scan job failed");
             let _ = sqlx::query(
                 "UPDATE ingest_jobs SET state = 'failed', error = ?,
@@ -175,12 +243,18 @@ pub async fn start_scan(state: AppState, root: PathBuf, delete_source: bool) -> 
 }
 
 /// Create an upload job. Files arrive one at a time via [`ingest_uploaded_file`].
-pub async fn start_upload_job(state: &AppState) -> Result<i64> {
+pub async fn start_upload_job(state: &AppState, overrides: ImportOverrides) -> Result<i64> {
+    overrides.validate()?;
     let row = sqlx::query(
-        "INSERT INTO ingest_jobs (kind, delete_source, state, started_at)
-         VALUES ('upload', 1, 'running', strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+        "INSERT INTO ingest_jobs
+            (kind, delete_source, state, started_at,
+             override_target, override_night_of, override_mosaic)
+         VALUES ('upload', 1, 'running', strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?, ?, ?)
          RETURNING id",
     )
+    .bind(&overrides.target)
+    .bind(&overrides.night_of)
+    .bind(overrides.mosaic as i64)
     .fetch_one(&state.db.write)
     .await?;
     Ok(row.get(0))
@@ -196,7 +270,8 @@ pub async fn ingest_uploaded_file(
     staged: &Path,
     original_name: &str,
 ) -> Result<ItemOutcome> {
-    let outcome = process_file(state, job_id, staged, Some(original_name), true).await;
+    let overrides = ImportOverrides::load(&state.db.read, job_id).await;
+    let outcome = process_file(state, job_id, staged, Some(original_name), true, &overrides).await;
     record_outcome(state, job_id, staged, &outcome).await?;
     publish(&state.clone(), job_id).await.ok();
     outcome
@@ -219,6 +294,7 @@ async fn run_scan(
     job_id: i64,
     root: PathBuf,
     delete_source: bool,
+    overrides: ImportOverrides,
     token: CancellationToken,
 ) -> Result<()> {
     if !root.is_dir() {
@@ -262,7 +338,7 @@ async fn run_scan(
             return Ok(());
         }
 
-        let outcome = process_file(&state, job_id, &path, None, delete_source).await;
+        let outcome = process_file(&state, job_id, &path, None, delete_source, &overrides).await;
         // One bad file never aborts a scan: record it, count it, keep going.
         if let Err(e) = record_outcome(&state, job_id, &path, &outcome).await {
             tracing::warn!(path = %path.display(), error = %e, "could not record ingest outcome");
@@ -427,6 +503,7 @@ async fn process_file(
     source: &Path,
     original_name: Option<&str>,
     delete_source: bool,
+    overrides: &ImportOverrides,
 ) -> Outcome {
     // ── hash ─────────────────────────────────────────────────────────────────
     let source_owned = source.to_path_buf();
@@ -517,15 +594,26 @@ async fn process_file(
             reason: "could not determine whether this is a light, dark, flat or bias".into(),
         });
     };
-    let Some(date_obs) = meta.date_obs_utc.clone() else {
-        return Ok(ItemOutcome::Failed {
-            stage: "parsing",
-            error: "no usable DATE-OBS; the frame cannot be placed in a session".into(),
-        });
+    // A frame with no DATE-OBS normally cannot be placed in a session at all.
+    // An explicit date makes it importable: noon UTC on the stated night is a
+    // deliberately neutral stand-in, and `night_of` is forced separately below
+    // rather than derived from it.
+    let date_obs = match meta.date_obs_utc.clone() {
+        Some(d) => d,
+        None => match &overrides.night_of {
+            Some(night) => format!("{night}T12:00:00.000Z"),
+            None => {
+                return Ok(ItemOutcome::Failed {
+                    stage: "parsing",
+                    error: "no usable DATE-OBS; set a date on the import form to file these frames anyway"
+                        .into(),
+                });
+            }
+        },
     };
 
     // ── resolve ──────────────────────────────────────────────────────────────
-    let resolved = match resolve_context(state, &meta, frame_type, &date_obs).await {
+    let resolved = match resolve_context(state, &meta, frame_type, &date_obs, overrides).await {
         Ok(r) => r,
         Err(e) => {
             return Ok(ItemOutcome::Failed {
@@ -644,6 +732,8 @@ struct Resolved {
     pixel_scale_asec: Option<f64>,
     fov_w_deg: Option<f64>,
     fov_h_deg: Option<f64>,
+    /// The header's confidence, credited back for anything the user overrode.
+    confidence: f64,
     needs_review: bool,
 }
 
@@ -652,6 +742,7 @@ async fn resolve_context(
     meta: &FrameMeta,
     frame_type: FrameType,
     date_obs: &str,
+    overrides: &ImportOverrides,
 ) -> Result<Resolved> {
     let db = &state.db;
 
@@ -663,7 +754,13 @@ async fn resolve_context(
     let observed: DateTime<Utc> = date_obs
         .parse()
         .with_context(|| format!("parsing observation time {date_obs}"))?;
-    let night_of = resolve::night_of(observed, &tz);
+    // An explicit date is the user asserting which night these frames belong to,
+    // which is exactly what a session is. It overrides the noon-boundary rule
+    // rather than feeding into it.
+    let night_of = overrides
+        .night_of
+        .clone()
+        .unwrap_or_else(|| resolve::night_of(observed, &tz));
     let session_id = resolve::get_or_create_session(db, &night_of, site_id, date_obs).await?;
 
     // Plate scale: prefer what a plate solve measured over what the header
@@ -725,9 +822,17 @@ async fn resolve_context(
         (None, None)
     };
 
-    let mut needs_review = meta.needs_review();
+    // Credit back the uncertainty the user resolved for us. A frame imported
+    // *because* the date was supplied should not then be queued to ask about
+    // that very date.
+    let mut confidence = meta.confidence;
+    if overrides.night_of.is_some() && meta.date_obs_utc.is_none() {
+        confidence = (confidence + headers::MISSING_DATE_PENALTY).min(1.0);
+    }
+    let mut needs_review = confidence < FrameMeta::REVIEW_THRESHOLD;
+
     let (target_id, target_name, panel_id, panel_index) = if frame_type == FrameType::Light {
-        resolve_target(state, meta, fov_w_deg, fov_h_deg, &mut needs_review).await?
+        resolve_target(state, meta, fov_w_deg, fov_h_deg, overrides, &mut needs_review).await?
     } else {
         (None, None, None, None)
     };
@@ -747,6 +852,7 @@ async fn resolve_context(
         pixel_scale_asec,
         fov_w_deg,
         fov_h_deg,
+        confidence,
         needs_review,
     })
 }
@@ -756,17 +862,34 @@ async fn resolve_target(
     meta: &FrameMeta,
     fov_w_deg: Option<f64>,
     fov_h_deg: Option<f64>,
+    overrides: &ImportOverrides,
     needs_review: &mut bool,
 ) -> Result<(Option<i64>, Option<String>, Option<i64>, Option<i64>)> {
     let db = &state.db;
 
-    // Name first, because it is what the user typed into their sequence.
+    // An explicit target wins outright. This is the escape hatch for the single
+    // least trustworthy field in a FITS header: OBJECT is routinely a sequence
+    // name, a blank, or the target with the filter and panel baked into it.
     let mut target_id = None;
-    if let Some(raw) = &meta.object_text {
+    if let Some(raw) = &overrides.target {
         if let Some(name) = resolve::parse_target_name(raw) {
-            let id = resolve::get_or_create_target(db, &name, meta.ra_j2000_deg, meta.dec_j2000_deg)
-                .await?;
-            target_id = Some(id);
+            target_id = Some(
+                resolve::get_or_create_target(db, &name, meta.ra_j2000_deg, meta.dec_j2000_deg)
+                    .await?,
+            );
+        }
+    }
+
+    // Otherwise the header's name, because it is what the user typed into their
+    // sequence.
+    if target_id.is_none() {
+        if let Some(raw) = &meta.object_text {
+            if let Some(name) = resolve::parse_target_name(raw) {
+                let id =
+                    resolve::get_or_create_target(db, &name, meta.ra_j2000_deg, meta.dec_j2000_deg)
+                        .await?;
+                target_id = Some(id);
+            }
         }
     }
 
@@ -806,6 +929,9 @@ async fn resolve_target(
         meta.ra_j2000_deg,
         meta.dec_j2000_deg,
         fov,
+        // Ticking "this is a mosaic" is the user answering, in advance, the
+        // question the panel clustering would otherwise have to ask them.
+        overrides.mosaic,
     )
     .await?;
     if panel_flag {
@@ -909,7 +1035,7 @@ async fn insert_frame(
     .bind(&meta.object_text)
     .bind(&meta.imagetyp_text)
     .bind(&meta.filter_text)
-    .bind(meta.confidence)
+    .bind(r.confidence)
     .bind(r.needs_review as i64)
     .fetch_one(&mut *tx)
     .await
@@ -1289,7 +1415,21 @@ mod tests {
         }
 
         async fn scan_from(&self, root: PathBuf, delete_source: bool) -> Result<i64> {
-            let job_id = start_scan(self.state.clone(), root, delete_source).await?;
+            self.scan_with(root, delete_source, ImportOverrides::default())
+                .await
+        }
+
+        async fn scan_overridden(&self, overrides: ImportOverrides) -> Result<i64> {
+            self.scan_with(self.source.clone(), false, overrides).await
+        }
+
+        async fn scan_with(
+            &self,
+            root: PathBuf,
+            delete_source: bool,
+            overrides: ImportOverrides,
+        ) -> Result<i64> {
+            let job_id = start_scan(self.state.clone(), root, delete_source, overrides).await?;
             // start_scan spawns the job; wait for it to reach a terminal state.
             for _ in 0..600 {
                 let p = job_progress(&self.state, job_id).await?;
@@ -1978,6 +2118,263 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state, "failed");
+    }
+
+    // ── Import overrides ─────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn an_explicit_target_overrides_a_useless_object_header() {
+        // The classic case: OBJECT holds the sequence name, not the object.
+        let h = Harness::new().await;
+        let mut c = light("2026-07-25T22:00:00.000", "Ha", "300.0");
+        for (k, v) in c.iter_mut() {
+            if *k == "OBJECT" {
+                *v = "'Sequence 4'".to_string();
+            }
+        }
+        h.write_frame("l.fits", &as_cards(&c));
+
+        h.scan_overridden(ImportOverrides {
+            target: Some("M 31".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let name: String = sqlx::query_scalar(
+            "SELECT t.name FROM frames f JOIN targets t ON t.id = f.target_id",
+        )
+        .fetch_one(&h.state.db.read)
+        .await
+        .unwrap();
+        assert_eq!(name, "M 31");
+        // The bogus header name must not have created a target of its own.
+        assert_eq!(h.count("SELECT COUNT(*) FROM targets").await, 1);
+    }
+
+    #[tokio::test]
+    async fn an_explicit_target_does_not_touch_calibration_frames() {
+        // Darks belong to a camera and flats to a train; giving them a target
+        // would be meaningless and would break the schema's CHECK constraint.
+        let h = Harness::new().await;
+        let d = calibration("Dark", "2026-07-25T23:00:00.000", "300.0");
+        h.write_frame("d.fits", &as_cards(&d));
+        let mut f = light("2026-07-26T05:00:00.000", "Ha", "2.0");
+        f[0] = ("IMAGETYP", "'Flat Frame'".to_string());
+        h.write_frame("f.fits", &as_cards(&f));
+
+        h.scan_overridden(ImportOverrides {
+            target: Some("M 31".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let leaked = h
+            .count(
+                "SELECT COUNT(*) FROM frames
+                 WHERE frame_type <> 'light' AND target_id IS NOT NULL",
+            )
+            .await;
+        assert_eq!(leaked, 0);
+    }
+
+    #[tokio::test]
+    async fn an_explicit_date_forces_the_session_regardless_of_the_header() {
+        let h = Harness::new().await;
+        let c = light("2026-07-25T22:00:00.000", "Ha", "300.0");
+        h.write_frame("l.fits", &as_cards(&c));
+
+        h.scan_overridden(ImportOverrides {
+            night_of: Some("2026-01-02".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let night: String = sqlx::query_scalar("SELECT night_of FROM sessions")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+        assert_eq!(night, "2026-01-02");
+
+        // The per-frame timestamp is real data and must survive untouched.
+        let obs: String = sqlx::query_scalar("SELECT date_obs_utc FROM frames")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+        assert_eq!(obs, "2026-07-25T22:00:00.000Z");
+    }
+
+    #[tokio::test]
+    async fn an_explicit_date_rescues_frames_with_no_date_obs() {
+        // Without a date these are unimportable; with one they can be filed.
+        let h = Harness::new().await;
+        let mut c = light("ignored", "Ha", "300.0");
+        c.retain(|(k, _)| *k != "DATE-OBS");
+        h.write_frame("l.fits", &as_cards(&c));
+
+        let job = h.scan().await.unwrap();
+        assert_eq!(h.progress(job).await.failed, 1, "no date, no import");
+
+        let job = h
+            .scan_overridden(ImportOverrides {
+                night_of: Some("2026-07-25".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let p = h.progress(job).await;
+        assert_eq!((p.imported, p.failed), (1, 0), "{p:?}");
+
+        let night: String = sqlx::query_scalar("SELECT night_of FROM sessions")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+        assert_eq!(night, "2026-07-25");
+
+        // And it must not then be queued to ask about the very date supplied.
+        assert_eq!(
+            h.count("SELECT COUNT(*) FROM frames WHERE needs_review = 1").await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_date_is_rejected_before_the_job_starts() {
+        let h = Harness::new().await;
+        let err = h
+            .scan_overridden(ImportOverrides {
+                night_of: Some("25/07/2026".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("YYYY-MM-DD"), "{err}");
+        assert_eq!(h.count("SELECT COUNT(*) FROM ingest_jobs").await, 0);
+    }
+
+    #[tokio::test]
+    async fn mosaic_mode_creates_a_panel_per_pointing() {
+        // Two pointings a degree apart. Without the flag this is a reframe and
+        // gets flagged; with it, it is a two-panel mosaic.
+        let h = Harness::new().await;
+        for (i, (ra, dec)) in [("'00 42 44.3'", "'+41 16 09'"), ("'00 48 00.0'", "'+41 16 09'")]
+            .iter()
+            .enumerate()
+        {
+            let mut c = light(&format!("2026-07-25T22:{i}0:00.000"), "Ha", "300.0");
+            for (k, v) in c.iter_mut() {
+                if *k == "OBJCTRA" {
+                    *v = ra.to_string();
+                }
+                if *k == "OBJCTDEC" {
+                    *v = dec.to_string();
+                }
+            }
+            h.write_frame(&format!("l{i}.fits"), &as_cards(&c));
+        }
+
+        h.scan_overridden(ImportOverrides {
+            mosaic: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let panels = h.count("SELECT COUNT(*) FROM mosaic_panels").await;
+        assert_eq!(panels, 2, "each distinct pointing should get its own panel");
+
+        let is_mosaic: i64 = sqlx::query_scalar("SELECT is_mosaic FROM targets")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+        assert_eq!(is_mosaic, 1);
+
+        // Both frames placed, neither flagged.
+        let flagged = h.count("SELECT COUNT(*) FROM frames WHERE needs_review = 1").await;
+        assert_eq!(flagged, 0);
+        let unplaced = h
+            .count("SELECT COUNT(*) FROM frames WHERE frame_type='light' AND panel_id IS NULL")
+            .await;
+        assert_eq!(unplaced, 0);
+    }
+
+    #[tokio::test]
+    async fn without_mosaic_mode_a_second_pointing_is_flagged_not_split() {
+        let h = Harness::new().await;
+        for (i, ra) in ["'00 42 44.3'", "'00 48 00.0'"].iter().enumerate() {
+            let mut c = light(&format!("2026-07-25T22:{i}0:00.000"), "Ha", "300.0");
+            for (k, v) in c.iter_mut() {
+                if *k == "OBJCTRA" {
+                    *v = ra.to_string();
+                }
+            }
+            h.write_frame(&format!("l{i}.fits"), &as_cards(&c));
+        }
+
+        h.scan().await.unwrap();
+
+        assert_eq!(h.count("SELECT COUNT(*) FROM mosaic_panels").await, 1);
+        assert_eq!(
+            h.count("SELECT COUNT(*) FROM frames WHERE needs_review = 1").await,
+            1,
+            "the off-centre frame should ask rather than split the target"
+        );
+    }
+
+    #[tokio::test]
+    async fn dithering_does_not_create_panels_even_in_mosaic_mode() {
+        // A dither is a few arcseconds; the panel tolerance is a fraction of the
+        // field of view, so it must stay well inside one panel.
+        let h = Harness::new().await;
+        for (i, ra) in ["'00 42 44.3'", "'00 42 44.9'", "'00 42 43.7'"].iter().enumerate() {
+            let mut c = light(&format!("2026-07-25T22:{i}0:00.000"), "Ha", "300.0");
+            for (k, v) in c.iter_mut() {
+                if *k == "OBJCTRA" {
+                    *v = ra.to_string();
+                }
+            }
+            h.write_frame(&format!("l{i}.fits"), &as_cards(&c));
+        }
+
+        h.scan_overridden(ImportOverrides {
+            mosaic: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(h.count("SELECT COUNT(*) FROM mosaic_panels").await, 1);
+    }
+
+    #[tokio::test]
+    async fn overrides_are_recorded_on_the_job() {
+        // The import history should explain why frames were filed as they were.
+        let h = Harness::new().await;
+        let c = light("2026-07-25T22:00:00.000", "Ha", "300.0");
+        h.write_frame("l.fits", &as_cards(&c));
+
+        let job = h
+            .scan_overridden(ImportOverrides {
+                target: Some("M 31".into()),
+                night_of: Some("2026-07-25".into()),
+                mosaic: true,
+            })
+            .await
+            .unwrap();
+
+        let row = sqlx::query(
+            "SELECT override_target, override_night_of, override_mosaic
+             FROM ingest_jobs WHERE id = ?",
+        )
+        .bind(job)
+        .fetch_one(&h.state.db.read)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<Option<String>, _>(0).as_deref(), Some("M 31"));
+        assert_eq!(row.get::<Option<String>, _>(1).as_deref(), Some("2026-07-25"));
+        assert_eq!(row.get::<i64, _>(2), 1);
     }
 
     #[tokio::test]

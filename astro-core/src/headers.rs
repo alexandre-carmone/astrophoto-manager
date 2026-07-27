@@ -92,6 +92,13 @@ impl FrameMeta {
     }
 }
 
+/// Confidence deducted when a frame carries no usable observation time.
+///
+/// Exposed so the caller can give it back when the user supplies the date
+/// explicitly: queueing a frame for review to ask about something they have
+/// already told us is just noise.
+pub const MISSING_DATE_PENALTY: f64 = 0.5;
+
 /// Extract every mapped field from a parsed header.
 ///
 /// `path_hint` is the file's path; it is only consulted when `IMAGETYP` is
@@ -374,7 +381,10 @@ fn extract_time(header: &Header, m: &mut FrameMeta) {
             }
         }
         None => {
-            m.warn(0.5, "no DATE-OBS; session assignment will be unreliable");
+            m.warn(
+                MISSING_DATE_PENALTY,
+                "no DATE-OBS; session assignment will be unreliable",
+            );
         }
     }
 }
