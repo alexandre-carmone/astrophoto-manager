@@ -21,6 +21,7 @@ struct Overrides {
     target: RwSignal<String>,
     night_of: RwSignal<String>,
     mosaic: RwSignal<bool>,
+    panel: RwSignal<String>,
 }
 
 impl Overrides {
@@ -29,7 +30,12 @@ impl Overrides {
             target: RwSignal::new(String::new()),
             night_of: RwSignal::new(String::new()),
             mosaic: RwSignal::new(false),
+            panel: RwSignal::new(String::new()),
         }
+    }
+
+    fn panel_number(self) -> Option<i64> {
+        self.panel.get().trim().parse().ok()
     }
 
     /// Only send fields the user actually filled in — an empty string would
@@ -47,6 +53,9 @@ impl Overrides {
         if self.mosaic.get() {
             map.insert("mosaic".into(), json!(true));
         }
+        if let Some(n) = self.panel_number() {
+            map.insert("panel".into(), json!(n));
+        }
         Value::Object(map)
     }
 
@@ -62,6 +71,9 @@ impl Overrides {
         }
         if self.mosaic.get() {
             parts.push("mosaic=true".into());
+        }
+        if let Some(n) = self.panel_number() {
+            parts.push(format!("panel={n}"));
         }
         if parts.is_empty() {
             String::new()
@@ -234,6 +246,7 @@ pub fn ImportTab() -> impl IntoView {
                             let ov_target = api::opt_s(j, "override_target");
                             let ov_date = api::opt_s(j, "override_night_of");
                             let ov_mosaic = api::b(j, "override_mosaic");
+                            let ov_panel = api::i(j, "override_panel");
                             let color = match state.as_str() {
                                 "done" => "text-state-ok",
                                 "failed" | "cancelled" => "text-state-err",
@@ -250,6 +263,9 @@ pub fn ImportTab() -> impl IntoView {
                                     })}
                                     {ov_date.map(|d| view! {
                                         <span class="badge text-accent shrink-0">{d}</span>
+                                    })}
+                                    {ov_panel.map(|p| view! {
+                                        <span class="badge text-accent shrink-0">"panel "{p}</span>
                                     })}
                                     {ov_mosaic.then(|| view! {
                                         <span class="badge text-accent shrink-0">"mosaic"</span>
@@ -287,6 +303,7 @@ fn OverridesPanel(overrides: Overrides) -> impl IntoView {
         !overrides.target.get().trim().is_empty()
             || !overrides.night_of.get().is_empty()
             || overrides.mosaic.get()
+            || !overrides.panel.get().trim().is_empty()
     };
 
     view! {
@@ -333,23 +350,52 @@ fn OverridesPanel(overrides: Overrides) -> impl IntoView {
                 </div>
             </div>
 
-            <label class="mt-sp-4 flex items-start gap-sp-2 cursor-pointer">
-                <input
-                    type="checkbox"
-                    class="mt-[3px]"
-                    prop:checked=move || overrides.mosaic.get()
-                    on:change=move |ev| overrides.mosaic.set(event_target_checked(&ev))
-                />
-                <span class="text-sm text-text-dim">
-                    "These frames are a mosaic"
-                    <span class="block text-xs text-text-faint">
-                        "Pointings that fall outside every known panel become new panels. \
-                         Without this they are attached to the nearest panel and flagged for \
-                         review, because reframing a target between sessions looks identical \
-                         to a mosaic and should not silently split its integration total."
-                    </span>
-                </span>
-            </label>
+            <div class="mt-sp-4 pt-sp-4 border-t border-border-base">
+                <div class="section-title mb-sp-1">"Mosaic"</div>
+                <p class="text-xs text-text-faint mb-sp-3">
+                    "Panel numbers are read from OBJECT automatically — both the KStars \
+                     mosaic tool's "<span class="font-mono">"M 31-2"</span>" and N.I.N.A.'s "
+                    <span class="font-mono">"M 31 Panel 2"</span>". The controls below are only \
+                     needed when your capture software records neither."
+                </p>
+
+                <div class="grid gap-sp-4" style="grid-template-columns: 1fr 1fr">
+                    <div>
+                        <label class="text-xs text-text-muted mb-sp-1 block">"Panel number"</label>
+                        <input
+                            class="input"
+                            type="number"
+                            min="0"
+                            placeholder="from the header"
+                            prop:value=move || overrides.panel.get()
+                            on:input=move |ev| overrides.panel.set(event_target_value(&ev))
+                        />
+                        <p class="mt-sp-1 text-xs text-text-faint">
+                            "Puts every light in this import on one panel. For the layout where \
+                             each panel was captured into its own folder."
+                        </p>
+                    </div>
+
+                    <label class="flex items-start gap-sp-2 cursor-pointer">
+                        <input
+                            type="checkbox"
+                            class="mt-[3px]"
+                            prop:checked=move || overrides.mosaic.get()
+                            on:change=move |ev| overrides.mosaic.set(event_target_checked(&ev))
+                        />
+                        <span class="text-sm text-text-dim">
+                            "Split panels by pointing"
+                            <span class="block text-xs text-text-faint">
+                                "A last resort for frames with no panel number anywhere. \
+                                 Pointings outside every known panel become new panels. Off by \
+                                 default because reframing a target between sessions looks \
+                                 identical to a mosaic, and splitting it would silently divide \
+                                 the target's integration total."
+                            </span>
+                        </span>
+                    </label>
+                </div>
+            </div>
 
             {move || any_set().then(|| view! {
                 <button
@@ -358,6 +404,7 @@ fn OverridesPanel(overrides: Overrides) -> impl IntoView {
                         overrides.target.set(String::new());
                         overrides.night_of.set(String::new());
                         overrides.mosaic.set(false);
+                        overrides.panel.set(String::new());
                     }
                 >"Clear overrides"</button>
             })}

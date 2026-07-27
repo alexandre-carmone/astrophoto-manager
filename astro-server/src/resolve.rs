@@ -35,6 +35,14 @@ pub struct TargetName {
     pub norm: String,
     pub catalog: Option<String>,
     pub number: Option<String>,
+    /// Mosaic panel number carried in the name, when there is one.
+    ///
+    /// Capture software records this and it is far more reliable than inferring
+    /// panels from where the telescope was pointing — which cannot tell a mosaic
+    /// apart from the same target reframed.
+    pub panel: Option<i64>,
+    /// The panel text as written, e.g. `"Panel 2"`, for display.
+    pub panel_label: Option<String>,
 }
 
 /// Catalogue prefixes we canonicalize. Ordered longest-first so `SH2` is tried
@@ -61,8 +69,10 @@ pub fn parse_target_name(raw: &str) -> Option<TargetName> {
         return None;
     }
 
-    // Strip a trailing panel marker: 'M31 Panel 2', 'M31-pane1', 'M31 tile 03'.
-    let mut body = strip_panel_suffix(trimmed);
+    // Split off a mosaic panel marker: 'M31 Panel 2', 'M31-pane1', 'M31 tile 03',
+    // or the Ekos mosaic tool's 'M 31-1'. The number is kept, not discarded — it
+    // is the most reliable panel information available.
+    let (mut body, panel, panel_label) = split_panel_marker(trimmed);
     // Then a trailing filter token: 'M31_L', 'NGC 7000 - Ha'.
     body = strip_filter_suffix(&body);
 
@@ -89,6 +99,8 @@ pub fn parse_target_name(raw: &str) -> Option<TargetName> {
                     norm: canonical,
                     catalog: Some(cat.to_string()),
                     number: Some(number.to_string()),
+                    panel,
+                    panel_label,
                 });
             }
         }
@@ -99,29 +111,78 @@ pub fn parse_target_name(raw: &str) -> Option<TargetName> {
         norm,
         catalog: None,
         number: None,
+        panel,
+        panel_label,
     })
 }
 
-fn strip_panel_suffix(s: &str) -> String {
+/// Split a mosaic panel marker off a target name, returning the remaining name,
+/// the panel number, and the marker as written.
+///
+/// Two forms are recognised:
+///
+/// 1. An explicit keyword — `M31 Panel 2`, `M31-pane1`, `M31 tile 03` — which is
+///    what N.I.N.A.'s framing wizard and most planning tools produce.
+/// 2. A trailing `-<n>` or `_<n>` **only when the head is already a complete
+///    catalogue designation** — `M 31-1`, `NGC 7000-3` — which is what the KStars
+///    mosaic tool produces.
+///
+/// That second condition is doing real work: `Sh2-240` is a catalogue
+/// designation whose hyphen belongs to the name, not panel 240 of `SH2`. The
+/// head `Sh2` has no number of its own, so it is not a complete designation and
+/// the suffix is left alone. `M 31` does have one, so `-1` is a panel.
+fn split_panel_marker(s: &str) -> (String, Option<i64>, Option<String>) {
     let lower = s.to_ascii_lowercase();
+
     for marker in ["panel", "pane", "tile", "mosaic"] {
         if let Some(pos) = lower.rfind(marker) {
             let tail = &lower[pos + marker.len()..];
-            let tail_clean: String = tail
+            let digits: String = tail
                 .chars()
                 .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_' && *c != '#')
                 .collect();
-            // Only strip when what follows is purely a number — 'Pelican Nebula'
+            // Only split when what follows is purely a number — 'Pelican Nebula'
             // must not lose its tail to the 'pane' in 'Pelican'.
-            if !tail_clean.is_empty() && tail_clean.chars().all(|c| c.is_ascii_digit()) {
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
                 let head = s[..pos].trim_end_matches([' ', '-', '_', '#']);
                 if !head.trim().is_empty() {
-                    return head.trim().to_string();
+                    let n = digits.parse::<i64>().ok();
+                    return (
+                        head.trim().to_string(),
+                        n,
+                        n.map(|n| format!("Panel {n}")),
+                    );
                 }
             }
         }
     }
-    s.to_string()
+
+    // The KStars mosaic-tool form: a complete designation followed by -<n>.
+    if let Some(pos) = s.rfind(['-', '_']) {
+        let (head, tail) = s.split_at(pos);
+        let digits = &tail[1..];
+        if !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+            && is_complete_designation(head)
+        {
+            if let Ok(n) = digits.parse::<i64>() {
+                return (head.trim().to_string(), Some(n), Some(format!("Panel {n}")));
+            }
+        }
+    }
+
+    (s.to_string(), None, None)
+}
+
+/// Whether a string is a catalogue designation on its own — a known prefix
+/// followed by digits, like `M 31` or `NGC 7000`.
+fn is_complete_designation(s: &str) -> bool {
+    let norm = normalize_key(s);
+    CATALOGS.iter().any(|cat| {
+        norm.strip_prefix(cat)
+            .map(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false)
+    })
 }
 
 fn strip_filter_suffix(s: &str) -> String {
@@ -583,6 +644,13 @@ pub async fn get_or_create_train(
 
 // ── Mosaic panels ────────────────────────────────────────────────────────────
 
+/// A panel identified by number rather than by where the telescope was pointing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanelRef {
+    pub index: i64,
+    pub label: Option<String>,
+}
+
 /// Assign a light to a mosaic panel, creating panel 0 if the target has none.
 ///
 /// New panels are never created automatically *unless* `allow_new_panels` is set.
@@ -601,11 +669,22 @@ pub async fn assign_panel(
     dec: Option<f64>,
     fov_deg: Option<f64>,
     allow_new_panels: bool,
+    explicit_panel: Option<PanelRef>,
 ) -> Result<(i64, bool)> {
     let fraction: f64 = db.setting("mosaic_panel_fov_fraction", 0.30).await;
     // A dither is tens of pixels; a mosaic step is at least 0.8 x FOV since
     // panels overlap 10-20%. 0.30 x FOV sits comfortably between the two.
     let tolerance = fov_deg.map(|f| f * fraction).unwrap_or(0.25).max(0.02);
+
+    // A panel number recorded by the capture software is authoritative: it says
+    // what the imaging plan actually was, which no amount of coordinate
+    // clustering can recover. It also needs no "this is a mosaic" confirmation —
+    // an explicit panel number *is* that confirmation.
+    if let Some(p) = explicit_panel {
+        let id = create_panel(db, target_id, p.index, ra, dec, tolerance, p.label.as_deref())
+            .await?;
+        return Ok((id, false));
+    }
 
     let panels = sqlx::query(
         "SELECT id, panel_index, ra_j2000_deg, dec_j2000_deg, radius_deg
@@ -616,7 +695,7 @@ pub async fn assign_panel(
     .await?;
 
     if panels.is_empty() {
-        let id = create_panel(db, target_id, 0, ra, dec, tolerance).await?;
+        let id = create_panel(db, target_id, 0, ra, dec, tolerance, None).await?;
         return Ok((id, false));
     }
 
@@ -660,8 +739,16 @@ pub async fn assign_panel(
                     .max()
                     .unwrap_or(-1)
                     + 1;
-                let id =
-                    create_panel(db, target_id, next_index, Some(ra), Some(dec), tolerance).await?;
+                let id = create_panel(
+                    db,
+                    target_id,
+                    next_index,
+                    Some(ra),
+                    Some(dec),
+                    tolerance,
+                    None,
+                )
+                .await?;
                 return Ok((id, false));
             }
             // Otherwise attach to the nearest and flag, rather than silently
@@ -680,12 +767,18 @@ async fn create_panel(
     ra: Option<f64>,
     dec: Option<f64>,
     radius_deg: f64,
+    label: Option<&str>,
 ) -> Result<i64> {
     let row = sqlx::query(
         "INSERT INTO mosaic_panels
-            (target_id, panel_index, ra_j2000_deg, dec_j2000_deg, radius_deg, is_auto)
-         VALUES (?, ?, ?, ?, ?, 1)
-         ON CONFLICT(target_id, panel_index) DO UPDATE SET panel_index = panel_index
+            (target_id, panel_index, ra_j2000_deg, dec_j2000_deg, radius_deg, is_auto, label)
+         VALUES (?, ?, ?, ?, ?, 1, ?)
+         ON CONFLICT(target_id, panel_index) DO UPDATE SET
+             -- Backfill from whichever frame first carries the information; a
+             -- panel created from a name alone has no coordinates yet.
+             ra_j2000_deg  = COALESCE(mosaic_panels.ra_j2000_deg,  excluded.ra_j2000_deg),
+             dec_j2000_deg = COALESCE(mosaic_panels.dec_j2000_deg, excluded.dec_j2000_deg),
+             label         = COALESCE(mosaic_panels.label,         excluded.label)
          RETURNING id",
     )
     .bind(target_id)
@@ -693,6 +786,7 @@ async fn create_panel(
     .bind(ra)
     .bind(dec)
     .bind(radius_deg)
+    .bind(label)
     .fetch_one(&db.write)
     .await
     .context("creating mosaic panel")?;
@@ -751,10 +845,67 @@ mod tests {
     }
 
     #[test]
-    fn a_panel_marker_in_the_object_name_is_stripped() {
-        assert_eq!(parse_target_name("M31 Panel 2").unwrap().norm, "M31");
-        assert_eq!(parse_target_name("M31-pane1").unwrap().norm, "M31");
-        assert_eq!(parse_target_name("M31 tile 03").unwrap().norm, "M31");
+    fn a_panel_marker_is_split_off_and_its_number_kept() {
+        // The number is the whole point: it is what the capture software knew
+        // about the imaging plan, and no amount of coordinate clustering can
+        // recover it.
+        for (raw, panel) in [
+            ("M31 Panel 2", 2),
+            ("M31-pane1", 1),
+            ("M31 tile 03", 3),
+            ("M31 mosaic 4", 4),
+            ("M31 Panel #5", 5),
+        ] {
+            let t = parse_target_name(raw).unwrap();
+            assert_eq!(t.norm, "M31", "failed on {raw:?}");
+            assert_eq!(t.panel, Some(panel), "failed on {raw:?}");
+        }
+        assert_eq!(
+            parse_target_name("M31 Panel 2").unwrap().panel_label.as_deref(),
+            Some("Panel 2")
+        );
+    }
+
+    #[test]
+    fn the_kstars_mosaic_naming_is_understood() {
+        // The KStars mosaic tool names its scheduler jobs '<target>-<n>', which
+        // becomes OBJECT. Read naively this produced a target called 'M 311'.
+        for (raw, norm, panel) in [
+            ("M 31-1", "M31", 1),
+            ("M 31-2", "M31", 2),
+            ("M31-3", "M31", 3),
+            ("NGC 7000-3", "NGC7000", 3),
+            ("IC 434-12", "IC434", 12),
+        ] {
+            let t = parse_target_name(raw).unwrap();
+            assert_eq!(t.norm, norm, "failed on {raw:?}");
+            assert_eq!(t.panel, Some(panel), "failed on {raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_hyphen_that_belongs_to_the_catalogue_name_is_not_a_panel() {
+        // The counterpart to the test above, and the reason panel splitting is
+        // gated on the head already being a complete designation: Sh2-240 is a
+        // catalogue number, not panel 240 of SH2.
+        let t = parse_target_name("Sh2-240").unwrap();
+        assert_eq!(t.norm, "SH2240");
+        assert_eq!(t.panel, None);
+
+        let t = parse_target_name("LDN-1622").unwrap();
+        assert_eq!(t.norm, "LDN1622");
+        assert_eq!(t.panel, None);
+
+        // A non-catalogue name keeps its suffix too, rather than guessing.
+        let t = parse_target_name("Heart Nebula-2").unwrap();
+        assert_eq!(t.panel, None);
+    }
+
+    #[test]
+    fn a_plain_target_has_no_panel() {
+        assert_eq!(parse_target_name("M 31").unwrap().panel, None);
+        assert_eq!(parse_target_name("Andromeda Galaxy").unwrap().panel, None);
+        assert_eq!(parse_target_name("M31_L").unwrap().panel, None);
     }
 
     #[test]
@@ -1068,11 +1219,11 @@ mod tests {
         .await
         .unwrap();
 
-        let (p1, flag1) = assign_panel(&db, t, Some(10.68), Some(41.27), Some(1.0), false)
+        let (p1, flag1) = assign_panel(&db, t, Some(10.68), Some(41.27), Some(1.0), false, None)
             .await
             .unwrap();
         // A dither of a few arcseconds must land on the same panel.
-        let (p2, flag2) = assign_panel(&db, t, Some(10.6805), Some(41.2703), Some(1.0), false)
+        let (p2, flag2) = assign_panel(&db, t, Some(10.6805), Some(41.2703), Some(1.0), false, None)
             .await
             .unwrap();
         assert_eq!(p1, p2);
@@ -1099,11 +1250,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assign_panel(&db, t, Some(10.68), Some(41.27), Some(1.0), false)
+        assign_panel(&db, t, Some(10.68), Some(41.27), Some(1.0), false, None)
             .await
             .unwrap();
 
-        let (_, needs_review) = assign_panel(&db, t, Some(11.68), Some(41.27), Some(1.0), false)
+        let (_, needs_review) = assign_panel(&db, t, Some(11.68), Some(41.27), Some(1.0), false, None)
             .await
             .unwrap();
         assert!(needs_review);
@@ -1117,13 +1268,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_explicit_panel_number_is_authoritative_over_coordinates() {
+        // Two frames at the *same* pointing but with different panel numbers.
+        // Clustering would merge them; the recorded number must not be ignored.
+        let db = Db::open_in_memory().await.unwrap();
+        let t = get_or_create_target(
+            &db,
+            &parse_target_name("M 31").unwrap(),
+            Some(10.68),
+            Some(41.27),
+        )
+        .await
+        .unwrap();
+
+        let p1 = assign_panel(
+            &db,
+            t,
+            Some(10.68),
+            Some(41.27),
+            Some(1.0),
+            false,
+            Some(PanelRef {
+                index: 1,
+                label: Some("Panel 1".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let p2 = assign_panel(
+            &db,
+            t,
+            Some(10.68),
+            Some(41.27),
+            Some(1.0),
+            false,
+            Some(PanelRef {
+                index: 2,
+                label: Some("Panel 2".into()),
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_ne!(p1.0, p2.0);
+        assert!(!p1.1 && !p2.1, "an explicit number needs no review");
+
+        // And it does not require the mosaic flag: a panel number *is* the
+        // declaration that this is a mosaic.
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM mosaic_panels WHERE target_id = ?")
+                .bind(t)
+                .fetch_one(&db.read)
+                .await
+                .unwrap();
+        assert_eq!(count, 2);
+
+        let (is_mosaic,): (i64,) = sqlx::query_as("SELECT is_mosaic FROM targets WHERE id = ?")
+            .bind(t)
+            .fetch_one(&db.read)
+            .await
+            .unwrap();
+        assert_eq!(is_mosaic, 1);
+    }
+
+    #[tokio::test]
+    async fn repeating_a_panel_number_reuses_the_same_panel() {
+        let db = Db::open_in_memory().await.unwrap();
+        let t = get_or_create_target(&db, &parse_target_name("M 31").unwrap(), None, None)
+            .await
+            .unwrap();
+        let r = || {
+            Some(PanelRef {
+                index: 3,
+                label: Some("Panel 3".into()),
+            })
+        };
+        let a = assign_panel(&db, t, None, None, None, false, r()).await.unwrap();
+        // A later frame carries coordinates the first one lacked; they should be
+        // backfilled onto the existing panel rather than lost.
+        let b = assign_panel(&db, t, Some(10.68), Some(41.27), None, false, r())
+            .await
+            .unwrap();
+        assert_eq!(a.0, b.0);
+
+        let (ra,): (Option<f64>,) =
+            sqlx::query_as("SELECT ra_j2000_deg FROM mosaic_panels WHERE id = ?")
+                .bind(a.0)
+                .fetch_one(&db.read)
+                .await
+                .unwrap();
+        assert_eq!(ra, Some(10.68));
+    }
+
+    #[tokio::test]
     async fn a_frame_without_pointing_falls_back_to_the_first_panel() {
         let db = Db::open_in_memory().await.unwrap();
         let t = get_or_create_target(&db, &parse_target_name("M 31").unwrap(), None, None)
             .await
             .unwrap();
-        let (p1, _) = assign_panel(&db, t, None, None, None, false).await.unwrap();
-        let (p2, _) = assign_panel(&db, t, None, None, None, false).await.unwrap();
+        let (p1, _) = assign_panel(&db, t, None, None, None, false, None).await.unwrap();
+        let (p2, _) = assign_panel(&db, t, None, None, None, false, None).await.unwrap();
         assert_eq!(p1, p2);
     }
 
@@ -1148,3 +1392,4 @@ mod tests {
         assert_eq!(resolve_site(&db, None, None).await.unwrap(), 1);
     }
 }
+

@@ -66,6 +66,10 @@ pub struct ImportOverrides {
     /// every known panel, instead of flagging them for review.
     #[serde(default)]
     pub mosaic: bool,
+    /// Forces every light in the job into this mosaic panel. For the common
+    /// layout where each panel was captured into its own directory, and for
+    /// capture software that does not record the panel in `OBJECT` at all.
+    pub panel: Option<i64>,
 }
 
 impl ImportOverrides {
@@ -86,7 +90,7 @@ impl ImportOverrides {
 
     async fn load(pool: &sqlx::SqlitePool, job_id: i64) -> Self {
         let row = sqlx::query(
-            "SELECT override_target, override_night_of, override_mosaic
+            "SELECT override_target, override_night_of, override_mosaic, override_panel
              FROM ingest_jobs WHERE id = ?",
         )
         .bind(job_id)
@@ -97,6 +101,7 @@ impl ImportOverrides {
                 target: r.get(0),
                 night_of: r.get(1),
                 mosaic: r.get::<i64, _>(2) == 1,
+                panel: r.get(3),
             },
             _ => ImportOverrides::default(),
         }
@@ -202,14 +207,15 @@ pub async fn start_scan(
     let row = sqlx::query(
         "INSERT INTO ingest_jobs
             (kind, root_path, delete_source, state,
-             override_target, override_night_of, override_mosaic)
-         VALUES ('scan', ?, ?, 'queued', ?, ?, ?) RETURNING id",
+             override_target, override_night_of, override_mosaic, override_panel)
+         VALUES ('scan', ?, ?, 'queued', ?, ?, ?, ?) RETURNING id",
     )
     .bind(root.to_string_lossy().to_string())
     .bind(delete_source as i64)
     .bind(&overrides.target)
     .bind(&overrides.night_of)
     .bind(overrides.mosaic as i64)
+    .bind(overrides.panel)
     .fetch_one(&state.db.write)
     .await?;
     let job_id: i64 = row.get(0);
@@ -248,13 +254,14 @@ pub async fn start_upload_job(state: &AppState, overrides: ImportOverrides) -> R
     let row = sqlx::query(
         "INSERT INTO ingest_jobs
             (kind, delete_source, state, started_at,
-             override_target, override_night_of, override_mosaic)
-         VALUES ('upload', 1, 'running', strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?, ?, ?)
+             override_target, override_night_of, override_mosaic, override_panel)
+         VALUES ('upload', 1, 'running', strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?, ?, ?, ?)
          RETURNING id",
     )
     .bind(&overrides.target)
     .bind(&overrides.night_of)
     .bind(overrides.mosaic as i64)
+    .bind(overrides.panel)
     .fetch_one(&state.db.write)
     .await?;
     Ok(row.get(0))
@@ -871,8 +878,16 @@ async fn resolve_target(
     // least trustworthy field in a FITS header: OBJECT is routinely a sequence
     // name, a blank, or the target with the filter and panel baked into it.
     let mut target_id = None;
+    // The panel number the name carried, if any. Kept separately from the target
+    // so an overridden target still picks up the header's panel.
+    let mut panel_from_name: Option<resolve::PanelRef> = None;
+
     if let Some(raw) = &overrides.target {
         if let Some(name) = resolve::parse_target_name(raw) {
+            panel_from_name = name.panel.map(|index| resolve::PanelRef {
+                index,
+                label: name.panel_label.clone(),
+            });
             target_id = Some(
                 resolve::get_or_create_target(db, &name, meta.ra_j2000_deg, meta.dec_j2000_deg)
                     .await?,
@@ -881,14 +896,20 @@ async fn resolve_target(
     }
 
     // Otherwise the header's name, because it is what the user typed into their
-    // sequence.
-    if target_id.is_none() {
-        if let Some(raw) = &meta.object_text {
-            if let Some(name) = resolve::parse_target_name(raw) {
-                let id =
+    // sequence — and it is where capture software records the mosaic panel.
+    if let Some(raw) = &meta.object_text {
+        if let Some(name) = resolve::parse_target_name(raw) {
+            if panel_from_name.is_none() {
+                panel_from_name = name.panel.map(|index| resolve::PanelRef {
+                    index,
+                    label: name.panel_label.clone(),
+                });
+            }
+            if target_id.is_none() {
+                target_id = Some(
                     resolve::get_or_create_target(db, &name, meta.ra_j2000_deg, meta.dec_j2000_deg)
-                        .await?;
-                target_id = Some(id);
+                        .await?,
+                );
             }
         }
     }
@@ -922,6 +943,16 @@ async fn resolve_target(
         .await?
         .get(0);
 
+    // Precedence: what the user said, then what the capture software recorded,
+    // then — only as a last resort — clustering by where the scope was pointing.
+    let explicit_panel = overrides
+        .panel
+        .map(|index| resolve::PanelRef {
+            index,
+            label: Some(format!("Panel {index}")),
+        })
+        .or(panel_from_name);
+
     let fov = fov_w_deg.zip(fov_h_deg).map(|(w, h)| w.min(h));
     let (panel_id, panel_flag) = resolve::assign_panel(
         db,
@@ -932,6 +963,7 @@ async fn resolve_target(
         // Ticking "this is a mosaic" is the user answering, in advance, the
         // question the panel clustering would otherwise have to ask them.
         overrides.mosaic,
+        explicit_panel,
     )
     .await?;
     if panel_flag {
@@ -2349,6 +2381,158 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn panel_numbers_are_read_from_the_object_header() {
+        // The KStars mosaic tool writes 'M 31-1', 'M 31-2'. No mosaic flag, no
+        // override — the header already says everything needed.
+        let h = Harness::new().await;
+        for i in 1..=3 {
+            let mut c = light(&format!("2026-07-25T22:{i}0:00.000"), "Ha", "300.0");
+            for (k, v) in c.iter_mut() {
+                if *k == "OBJECT" {
+                    *v = format!("'M 31-{i}'");
+                }
+            }
+            h.write_frame(&format!("p{i}.fits"), &as_cards(&c));
+        }
+        h.scan().await.unwrap();
+
+        // One target, not three bogus ones (M 311, M 312, M 313).
+        assert_eq!(h.count("SELECT COUNT(*) FROM targets").await, 1);
+        let name: String = sqlx::query_scalar("SELECT name FROM targets")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+        assert_eq!(name, "M 31");
+
+        let panels: Vec<i64> =
+            sqlx::query_scalar("SELECT panel_index FROM mosaic_panels ORDER BY panel_index")
+                .fetch_all(&h.state.db.read)
+                .await
+                .unwrap();
+        assert_eq!(panels, vec![1, 2, 3]);
+
+        // Each frame landed on its own panel, none flagged.
+        let placed: Vec<i64> = sqlx::query_scalar(
+            "SELECT p.panel_index FROM frames f JOIN mosaic_panels p ON p.id = f.panel_id
+             ORDER BY p.panel_index",
+        )
+        .fetch_all(&h.state.db.read)
+        .await
+        .unwrap();
+        assert_eq!(placed, vec![1, 2, 3]);
+        assert_eq!(
+            h.count("SELECT COUNT(*) FROM frames WHERE needs_review = 1").await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn the_nina_panel_naming_is_read_too() {
+        let h = Harness::new().await;
+        for i in 1..=2 {
+            let mut c = light(&format!("2026-07-25T22:{i}0:00.000"), "Ha", "300.0");
+            for (k, v) in c.iter_mut() {
+                if *k == "OBJECT" {
+                    *v = format!("'M 31 Panel {i}'");
+                }
+            }
+            h.write_frame(&format!("p{i}.fits"), &as_cards(&c));
+        }
+        h.scan().await.unwrap();
+
+        assert_eq!(h.count("SELECT COUNT(*) FROM targets").await, 1);
+        let labels: Vec<String> =
+            sqlx::query_scalar("SELECT label FROM mosaic_panels ORDER BY panel_index")
+                .fetch_all(&h.state.db.read)
+                .await
+                .unwrap();
+        assert_eq!(labels, vec!["Panel 1", "Panel 2"]);
+    }
+
+    #[tokio::test]
+    async fn an_explicit_panel_override_wins_over_the_header() {
+        // The per-panel-directory workflow: the folder knows which panel it is
+        // even when the header does not, and the user says so on the form.
+        let h = Harness::new().await;
+        let c = light("2026-07-25T22:00:00.000", "Ha", "300.0");
+        h.write_frame("l.fits", &as_cards(&c));
+
+        h.scan_overridden(ImportOverrides {
+            panel: Some(7),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let idx: i64 = sqlx::query_scalar(
+            "SELECT p.panel_index FROM frames f JOIN mosaic_panels p ON p.id = f.panel_id",
+        )
+        .fetch_one(&h.state.db.read)
+        .await
+        .unwrap();
+        assert_eq!(idx, 7);
+    }
+
+    #[tokio::test]
+    async fn a_panel_in_the_header_survives_a_target_override() {
+        // Overriding the target must not throw away the panel the header knew.
+        let h = Harness::new().await;
+        for i in 1..=2 {
+            let mut c = light(&format!("2026-07-25T22:{i}0:00.000"), "Ha", "300.0");
+            for (k, v) in c.iter_mut() {
+                if *k == "OBJECT" {
+                    *v = format!("'Seq-thing Panel {i}'");
+                }
+            }
+            h.write_frame(&format!("p{i}.fits"), &as_cards(&c));
+        }
+
+        h.scan_overridden(ImportOverrides {
+            target: Some("M 31".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let name: String = sqlx::query_scalar("SELECT name FROM targets")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+        assert_eq!(name, "M 31");
+        let panels: Vec<i64> =
+            sqlx::query_scalar("SELECT panel_index FROM mosaic_panels ORDER BY panel_index")
+                .fetch_all(&h.state.db.read)
+                .await
+                .unwrap();
+        assert_eq!(panels, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_target_with_a_hyphenated_catalogue_name_is_not_split_into_panels() {
+        // Sh2-240 is one target, not panel 240 of SH2.
+        let h = Harness::new().await;
+        let mut c = light("2026-07-25T22:00:00.000", "Ha", "300.0");
+        for (k, v) in c.iter_mut() {
+            if *k == "OBJECT" {
+                *v = "'Sh2-240'".to_string();
+            }
+        }
+        h.write_frame("l.fits", &as_cards(&c));
+        h.scan().await.unwrap();
+
+        let name: String = sqlx::query_scalar("SELECT name FROM targets")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+        assert_eq!(name, "Sh2-240");
+        let idx: i64 = sqlx::query_scalar("SELECT panel_index FROM mosaic_panels")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+        assert_eq!(idx, 0, "a single-panel target keeps panel 0");
+    }
+
+    #[tokio::test]
     async fn overrides_are_recorded_on_the_job() {
         // The import history should explain why frames were filed as they were.
         let h = Harness::new().await;
@@ -2360,12 +2544,13 @@ mod tests {
                 target: Some("M 31".into()),
                 night_of: Some("2026-07-25".into()),
                 mosaic: true,
+                panel: None,
             })
             .await
             .unwrap();
 
         let row = sqlx::query(
-            "SELECT override_target, override_night_of, override_mosaic
+            "SELECT override_target, override_night_of, override_mosaic, override_panel
              FROM ingest_jobs WHERE id = ?",
         )
         .bind(job)

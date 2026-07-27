@@ -42,7 +42,8 @@ header, so the import form lets you assert them instead. All optional:
 |---|---|
 | Target | Files every light in the import under one target, whatever `OBJECT` says. For when the header holds a sequence name, or nothing. Calibration frames are unaffected. |
 | Date (night of) | Assigns everything to that session, and lets frames with no `DATE-OBS` be imported at all. Each frame keeps its own timestamp where it has one. |
-| Mosaic | Pointings outside every known panel become new panels instead of being flagged for review. |
+| Panel number | Puts every light on one mosaic panel, for the layout where each panel was captured into its own folder. |
+| Split panels by pointing | Last resort for frames with no panel number anywhere: pointings outside every known panel become new panels. |
 
 They apply to the folder scan and to uploads alike, and are recorded on the job
 so the import history still explains itself weeks later.
@@ -69,9 +70,16 @@ data/darks/ASI2600MM-Pro/b1x1_g100_o30/300s_m10C/…   ← reusable
 data/darks/session/2026-07-25/ASI178MM/…             ← that night only
 ```
 
-**Mosaics** — every light belongs to a panel; a simple target just has one. New
-panels are never created automatically beyond the first, because reframing a
-target between sessions is common and is not a mosaic.
+**Mosaics** — every light belongs to a panel; a simple target just has one. The
+panel number is read from `OBJECT`, which is where capture software records it:
+the KStars mosaic tool writes `M 31-2`, N.I.N.A.'s framing wizard writes
+`M 31 Panel 2`. That is far more reliable than inferring panels from where the
+telescope was pointing, which cannot distinguish a mosaic from the same target
+reframed — so pointing-based splitting is off unless you ask for it.
+
+The `-<n>` form is only read as a panel when what precedes it is already a
+complete catalogue designation, so `Sh2-240` stays one target rather than
+becoming panel 240 of `SH2`.
 
 ## Building
 
