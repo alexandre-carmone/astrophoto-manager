@@ -90,8 +90,17 @@ pub fn f(v: &Value, key: &str) -> Option<f64> {
     }
 }
 
+/// Truthiness of a field.
+///
+/// Handles real JSON booleans as well as SQLite's 0/1 integers: rows fetched
+/// from the database arrive as integers, but values serialized from Rust structs
+/// arrive as `true`/`false`, and treating the latter as "missing" silently
+/// inverts them.
 pub fn b(v: &Value, key: &str) -> bool {
-    matches!(i(v, key), Some(n) if n != 0)
+    match v.get(key) {
+        Some(Value::Bool(b)) => *b,
+        _ => matches!(i(v, key), Some(n) if n != 0),
+    }
 }
 
 // ── Formatting ───────────────────────────────────────────────────────────────
@@ -195,6 +204,19 @@ mod tests {
         assert_eq!(f(&v, "c"), Some(1.5));
         assert_eq!(i(&v, "d"), None);
         assert_eq!(i(&v, "missing"), None);
+    }
+
+    #[test]
+    fn booleans_come_from_both_sqlite_integers_and_real_json_bools() {
+        // Database rows give 0/1; values serialized from Rust structs give
+        // true/false. Missing the latter would render every candidate as
+        // rejected.
+        let v = serde_json::json!({ "a": 1, "b": 0, "c": true, "d": false });
+        assert!(b(&v, "a"));
+        assert!(!b(&v, "b"));
+        assert!(b(&v, "c"));
+        assert!(!b(&v, "d"));
+        assert!(!b(&v, "missing"));
     }
 
     #[test]

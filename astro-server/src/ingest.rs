@@ -736,6 +736,9 @@ struct Resolved {
     target_name: Option<String>,
     panel_id: Option<i64>,
     panel_index: Option<i64>,
+    /// Panel a flat set belongs to. Recorded on the calibration group rather
+    /// than the frame, since a panel is a property of the set.
+    group_panel_id: Option<i64>,
     pixel_scale_asec: Option<f64>,
     fov_w_deg: Option<f64>,
     fov_h_deg: Option<f64>,
@@ -838,10 +841,21 @@ async fn resolve_context(
     }
     let mut needs_review = confidence < FrameMeta::REVIEW_THRESHOLD;
 
-    let (target_id, target_name, panel_id, panel_index) = if frame_type == FrameType::Light {
-        resolve_target(state, meta, fov_w_deg, fov_h_deg, overrides, &mut needs_review).await?
-    } else {
-        (None, None, None, None)
+    // Flats resolve a panel too, when their name carries one — people who shoot
+    // per-panel flats want them matched per panel. The panel is recorded on the
+    // calibration *group* rather than the frame row, so only lights ever carry a
+    // target or panel of their own.
+    let (target_id, target_name, panel_id, panel_index) =
+        if matches!(frame_type, FrameType::Light | FrameType::Flat) {
+            resolve_target(state, meta, fov_w_deg, fov_h_deg, overrides, &mut needs_review).await?
+        } else {
+            (None, None, None, None)
+        };
+
+    let (frame_target_id, frame_panel_id, group_panel_id) = match frame_type {
+        FrameType::Light => (target_id, panel_id, None),
+        FrameType::Flat => (None, None, panel_id),
+        _ => (None, None, None),
     };
 
     Ok(Resolved {
@@ -852,10 +866,11 @@ async fn resolve_context(
         train_name,
         filter_id,
         filter_name,
-        target_id,
+        target_id: frame_target_id,
         target_name,
-        panel_id,
+        panel_id: frame_panel_id,
         panel_index,
+        group_panel_id,
         pixel_scale_asec,
         fov_w_deg,
         fov_h_deg,
@@ -1157,11 +1172,13 @@ async fn upsert_calibration_group(
     let row = sqlx::query(
         "INSERT INTO calibration_groups
             (group_type, calib_sig, camera_id, session_id, optical_train_id, filter_id,
-             exposure_s, set_temp_c, frame_count, first_obs_utc, last_obs_utc, rotation_deg)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+             exposure_s, set_temp_c, frame_count, first_obs_utc, last_obs_utc, rotation_deg,
+             panel_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
          ON CONFLICT (group_type, calib_sig, COALESCE(session_id, -1),
                       COALESCE(optical_train_id, -1), COALESCE(filter_id, -1),
-                      COALESCE(exposure_s, -1.0), COALESCE(set_temp_c, -999.0))
+                      COALESCE(exposure_s, -1.0), COALESCE(set_temp_c, -999.0),
+                      COALESCE(panel_id, -1))
          DO UPDATE SET
              frame_count   = calibration_groups.frame_count + 1,
              first_obs_utc = MIN(calibration_groups.first_obs_utc, excluded.first_obs_utc),
@@ -1179,6 +1196,7 @@ async fn upsert_calibration_group(
     .bind(date_obs)
     .bind(date_obs)
     .bind(meta.rotation_deg)
+    .bind(r.group_panel_id)
     .fetch_one(&mut *tx)
     .await
     .context("upserting calibration group")?;
@@ -2530,6 +2548,286 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(idx, 0, "a single-panel target keeps panel 0");
+    }
+
+    // ── Per-panel flats ──────────────────────────────────────────────────────
+
+    /// Two panels of lights, each with its own flat set, all named the way the
+    /// KStars mosaic tool names them.
+    async fn per_panel_session(h: &Harness) {
+        for panel in 1..=2 {
+            for i in 0..2 {
+                let mut c = light(&format!("2026-07-25T2{panel}:{i}0:00.000"), "Ha", "300.0");
+                for (k, v) in c.iter_mut() {
+                    if *k == "OBJECT" {
+                        *v = format!("'M 31-{panel}'");
+                    }
+                }
+                h.write_frame(&format!("light_{panel}_{i}.fits"), &as_cards(&c));
+            }
+            let mut f = light(&format!("2026-07-26T0{panel}:00:00.000"), "Ha", "2.0");
+            f[0] = ("IMAGETYP", "'Flat Frame'".to_string());
+            for (k, v) in f.iter_mut() {
+                if *k == "OBJECT" {
+                    *v = format!("'M 31-{panel}'");
+                }
+            }
+            h.write_frame(&format!("flat_{panel}.fits"), &as_cards(&f));
+        }
+    }
+
+    #[tokio::test]
+    async fn flats_carry_their_panel_onto_the_calibration_group() {
+        let h = Harness::new().await;
+        per_panel_session(&h).await;
+        h.scan().await.unwrap();
+
+        // One flat group per panel, each tagged with it.
+        let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
+            "SELECT id, panel_id FROM calibration_groups WHERE group_type = 'flat'
+             ORDER BY id",
+        )
+        .fetch_all(&h.state.db.read)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2, "each panel's flats form their own set");
+        assert!(rows.iter().all(|(_, p)| p.is_some()));
+        assert_ne!(rows[0].1, rows[1].1);
+
+        // The flat frames themselves stay free of a target or panel: only lights
+        // carry those, and a panel is a property of the set.
+        let leaked = h
+            .count(
+                "SELECT COUNT(*) FROM frames
+                 WHERE frame_type = 'flat' AND (target_id IS NOT NULL OR panel_id IS NOT NULL)",
+            )
+            .await;
+        assert_eq!(leaked, 0);
+    }
+
+    #[tokio::test]
+    async fn each_panels_lights_get_their_own_panels_flats() {
+        let h = Harness::new().await;
+        per_panel_session(&h).await;
+        h.scan().await.unwrap();
+        crate::matcher::run(&h.state.db, None).await.unwrap();
+
+        // Every light's flat assignment must point at the group tagged with that
+        // light's own panel.
+        let mismatched = h
+            .count(
+                "SELECT COUNT(*) FROM frames f
+                 JOIN calibration_assignments a
+                   ON a.light_frame_id = f.id AND a.role = 'flat'
+                 JOIN calibration_groups g ON g.id = a.group_id
+                 WHERE f.frame_type = 'light' AND g.panel_id IS NOT f.panel_id",
+            )
+            .await;
+        assert_eq!(mismatched, 0);
+
+        let matched = h
+            .count("SELECT COUNT(*) FROM calibration_assignments WHERE role = 'flat'")
+            .await;
+        assert_eq!(matched, 4, "all four lights should get a flat");
+    }
+
+    #[tokio::test]
+    async fn a_panel_without_its_own_flats_still_gets_calibrated() {
+        // Most people shoot one flat set for a whole mosaic. Panel agreement is a
+        // preference, so a panel with no flats of its own borrows a neighbour's
+        // rather than going uncalibrated.
+        let h = Harness::new().await;
+        for panel in 1..=2 {
+            let mut c = light(&format!("2026-07-25T2{panel}:00:00.000"), "Ha", "300.0");
+            for (k, v) in c.iter_mut() {
+                if *k == "OBJECT" {
+                    *v = format!("'M 31-{panel}'");
+                }
+            }
+            h.write_frame(&format!("light_{panel}.fits"), &as_cards(&c));
+        }
+        // Flats for panel 1 only.
+        let mut f = light("2026-07-26T01:00:00.000", "Ha", "2.0");
+        f[0] = ("IMAGETYP", "'Flat Frame'".to_string());
+        for (k, v) in f.iter_mut() {
+            if *k == "OBJECT" {
+                *v = "'M 31-1'".to_string();
+            }
+        }
+        h.write_frame("flat.fits", &as_cards(&f));
+
+        h.scan().await.unwrap();
+        crate::matcher::run(&h.state.db, None).await.unwrap();
+
+        assert_eq!(
+            h.count("SELECT COUNT(*) FROM calibration_assignments WHERE role = 'flat'")
+                .await,
+            2,
+            "both panels' lights should get a flat"
+        );
+    }
+
+    // ── Manual pinning ───────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_flat_rejected_for_age_can_be_pinned_by_hand() {
+        // The case that motivates the feature: the optics have not moved, but the
+        // flats are older than the automatic age limit.
+        let h = Harness::new().await;
+        let c = light("2026-08-20T22:00:00.000", "Ha", "300.0");
+        h.write_frame("l.fits", &as_cards(&c));
+        let mut f = light("2026-07-25T05:00:00.000", "Ha", "2.0"); // ~26 days earlier
+        f[0] = ("IMAGETYP", "'Flat Frame'".to_string());
+        h.write_frame("f.fits", &as_cards(&f));
+        h.scan().await.unwrap();
+
+        let report = crate::matcher::run(&h.state.db, None).await.unwrap();
+        assert!(
+            report.unmatched.iter().any(|u| u.role == "flat"),
+            "the flat should be too old to match automatically"
+        );
+
+        let light_id: i64 =
+            sqlx::query_scalar("SELECT id FROM frames WHERE frame_type = 'light'")
+                .fetch_one(&h.state.db.read)
+                .await
+                .unwrap();
+        let group_id: i64 =
+            sqlx::query_scalar("SELECT id FROM calibration_groups WHERE group_type = 'flat'")
+                .fetch_one(&h.state.db.read)
+                .await
+                .unwrap();
+
+        // The candidate list must show it, with the reason it was turned down.
+        let cands = crate::matcher::candidates_for_light(
+            &h.state.db,
+            light_id,
+            astro_core::model::CalibRole::Flat,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cands.len(), 1);
+        assert!(!cands[0].eligible);
+        assert!(
+            cands[0].reason.as_deref().unwrap_or("").contains("day limit"),
+            "{:?}",
+            cands[0].reason
+        );
+
+        crate::matcher::assign_manual(
+            &h.state.db,
+            astro_core::model::CalibRole::Flat,
+            None,
+            Some(group_id),
+            &[light_id],
+        )
+        .await
+        .unwrap();
+
+        let (gid, pinned): (i64, i64) = sqlx::query_as(
+            "SELECT group_id, is_pinned FROM calibration_assignments WHERE role = 'flat'",
+        )
+        .fetch_one(&h.state.db.read)
+        .await
+        .unwrap();
+        assert_eq!(gid, group_id);
+        assert_eq!(pinned, 1);
+
+        // And it survives the automatic matcher running again.
+        crate::matcher::run(&h.state.db, None).await.unwrap();
+        let still: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM calibration_assignments WHERE role='flat' AND is_pinned=1",
+        )
+        .fetch_one(&h.state.db.read)
+        .await
+        .unwrap();
+        assert_eq!(still, 1);
+    }
+
+    #[tokio::test]
+    async fn unpinning_hands_the_choice_back_to_the_matcher() {
+        let h = Harness::new().await;
+        let c = light("2026-07-25T22:00:00.000", "Ha", "300.0");
+        h.write_frame("l.fits", &as_cards(&c));
+        let mut f = light("2026-07-26T05:00:00.000", "Ha", "2.0");
+        f[0] = ("IMAGETYP", "'Flat Frame'".to_string());
+        h.write_frame("f.fits", &as_cards(&f));
+        h.scan().await.unwrap();
+
+        let light_id: i64 =
+            sqlx::query_scalar("SELECT id FROM frames WHERE frame_type = 'light'")
+                .fetch_one(&h.state.db.read)
+                .await
+                .unwrap();
+        let group_id: i64 =
+            sqlx::query_scalar("SELECT id FROM calibration_groups WHERE group_type = 'flat'")
+                .fetch_one(&h.state.db.read)
+                .await
+                .unwrap();
+
+        crate::matcher::assign_manual(
+            &h.state.db,
+            astro_core::model::CalibRole::Flat,
+            None,
+            Some(group_id),
+            &[light_id],
+        )
+        .await
+        .unwrap();
+        let cleared = crate::matcher::unpin(
+            &h.state.db,
+            astro_core::model::CalibRole::Flat,
+            &[light_id],
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleared, 1);
+
+        // Automatic matching fills it back in, unpinned.
+        crate::matcher::run(&h.state.db, None).await.unwrap();
+        let (n, pinned): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(MAX(is_pinned), 0)
+             FROM calibration_assignments WHERE role = 'flat'",
+        )
+        .fetch_one(&h.state.db.read)
+        .await
+        .unwrap();
+        assert_eq!((n, pinned), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_selector_with_no_criteria_is_refused() {
+        // An empty selector would pin one flat set across the entire library.
+        let h = Harness::new().await;
+        let err = crate::matcher::LightSelector::default()
+            .resolve(&h.state.db.read)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("refusing"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_selector_can_scope_an_assignment_to_a_whole_class() {
+        // Pinning one frame at a time across 300 subs would be unusable.
+        let h = Harness::new().await;
+        for i in 0..4 {
+            let c = light(&format!("2026-07-25T22:{i}0:00.000"), "Ha", "300.0");
+            h.write_frame(&format!("l{i}.fits"), &as_cards(&c));
+        }
+        h.scan().await.unwrap();
+
+        let target_id: i64 = sqlx::query_scalar("SELECT id FROM targets")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+        let ids = crate::matcher::LightSelector {
+            target_id: Some(target_id),
+            ..Default::default()
+        }
+        .resolve(&h.state.db.read)
+        .await
+        .unwrap();
+        assert_eq!(ids.len(), 4);
     }
 
     #[tokio::test]

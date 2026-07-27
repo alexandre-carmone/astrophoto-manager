@@ -61,6 +61,241 @@ struct ClassRow {
     description: String,
 }
 
+/// Which lights a manual assignment applies to.
+///
+/// Either an explicit list, or the coverage class the user was looking at —
+/// picking a flat set for one frame at a time would be unusable across 300 subs.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct LightSelector {
+    pub light_frame_ids: Option<Vec<i64>>,
+    pub target_id: Option<i64>,
+    pub filter_id: Option<i64>,
+    pub optical_train_id: Option<i64>,
+    pub panel_id: Option<i64>,
+    pub exposure_s: Option<f64>,
+}
+
+impl LightSelector {
+    /// Resolve to concrete frame ids.
+    ///
+    /// Deliberately refuses to match everything when no criteria are given: an
+    /// empty selector pinning one flat set across the whole library would be a
+    /// very unpleasant surprise.
+    pub async fn resolve(&self, pool: &SqlitePool) -> Result<Vec<i64>> {
+        if let Some(ids) = &self.light_frame_ids {
+            return Ok(ids.clone());
+        }
+        if self.target_id.is_none()
+            && self.filter_id.is_none()
+            && self.optical_train_id.is_none()
+            && self.panel_id.is_none()
+        {
+            anyhow::bail!("refusing to apply to every light; narrow it by target, filter or train");
+        }
+
+        let rows = sqlx::query(
+            "SELECT id FROM frames
+             WHERE frame_type = 'light'
+               AND (?1 IS NULL OR target_id = ?1)
+               AND (?2 IS NULL OR filter_id = ?2)
+               AND (?3 IS NULL OR optical_train_id = ?3)
+               AND (?4 IS NULL OR panel_id = ?4)
+               AND (?5 IS NULL OR ABS(exposure_s - ?5) < 0.01)",
+        )
+        .bind(self.target_id)
+        .bind(self.filter_id)
+        .bind(self.optical_train_id)
+        .bind(self.panel_id)
+        .bind(self.exposure_s)
+        .fetch_all(pool)
+        .await?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+}
+
+/// Pin a chosen calibration set to a group of lights.
+///
+/// The choice is recorded as manual *and* pinned, so a later re-match — which
+/// happens automatically whenever calibration frames are imported or a train
+/// event is recorded — leaves it alone.
+pub async fn assign_manual(
+    db: &Db,
+    role: CalibRole,
+    master_id: Option<i64>,
+    group_id: Option<i64>,
+    light_frame_ids: &[i64],
+) -> Result<i64> {
+    if master_id.is_some() == group_id.is_some() {
+        anyhow::bail!("specify exactly one of master_id or group_id");
+    }
+
+    let mut tx = db.write.begin().await?;
+    let mut written = 0;
+    for &frame_id in light_frame_ids {
+        let result = sqlx::query(
+            "INSERT INTO calibration_assignments
+                (light_frame_id, role, master_id, group_id, score, reasons_json,
+                 is_manual, is_pinned, matcher_version)
+             VALUES (?, ?, ?, ?, 0,
+                     '[{\"name\":\"manual\",\"penalty\":0.0,\"detail\":\"chosen by hand\"}]',
+                     1, 1, ?)
+             ON CONFLICT(light_frame_id, role) DO UPDATE SET
+                master_id = excluded.master_id, group_id = excluded.group_id,
+                score = 0, reasons_json = excluded.reasons_json,
+                is_manual = 1, is_pinned = 1,
+                matched_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+        )
+        .bind(frame_id)
+        .bind(role.as_str())
+        .bind(master_id)
+        .bind(group_id)
+        .bind(MATCHER_VERSION)
+        .execute(&mut *tx)
+        .await?;
+        written += result.rows_affected() as i64;
+    }
+    tx.commit().await?;
+    Ok(written)
+}
+
+/// Drop a manual pin so automatic matching takes over again.
+pub async fn unpin(db: &Db, role: CalibRole, light_frame_ids: &[i64]) -> Result<i64> {
+    let mut tx = db.write.begin().await?;
+    let mut cleared = 0;
+    for &frame_id in light_frame_ids {
+        let result = sqlx::query(
+            "DELETE FROM calibration_assignments
+             WHERE light_frame_id = ? AND role = ? AND is_pinned = 1",
+        )
+        .bind(frame_id)
+        .bind(role.as_str())
+        .execute(&mut *tx)
+        .await?;
+        cleared += result.rows_affected() as i64;
+    }
+    tx.commit().await?;
+    Ok(cleared)
+}
+
+/// Every candidate for a role, scored, including the rejected ones.
+///
+/// The rejected entries are the point: choosing by hand usually means the
+/// automatic answer was "nothing", and the user needs to see what was available
+/// and why each was turned down before overruling it.
+#[derive(Debug, Serialize)]
+pub struct CandidateView {
+    pub kind: String,
+    pub id: i64,
+    pub eligible: bool,
+    pub score: Option<f64>,
+    pub reason: Option<String>,
+    pub frame_count: i64,
+    pub exposure_s: Option<f64>,
+    pub set_temp_c: Option<f64>,
+    pub panel_id: Option<i64>,
+    pub session_id: Option<i64>,
+    pub obs_day: f64,
+}
+
+/// List the candidates for the class a light belongs to.
+pub async fn candidates_for_light(
+    db: &Db,
+    light_frame_id: i64,
+    role: CalibRole,
+) -> Result<Vec<CandidateView>> {
+    let cfg = db.match_config().await;
+    let class = class_for_light(db, light_frame_id).await?;
+    let cands = load_candidates(&db.read, &class, role).await?;
+    let events = match class.optical_train_id {
+        Some(id) if role == CalibRole::Flat => load_train_events(&db.read, id).await?,
+        _ => Vec::new(),
+    };
+
+    Ok(rank(&class, cands, role, &cfg, &events)
+        .into_iter()
+        .map(|s| CandidateView {
+            kind: match s.candidate.kind {
+                CandidateKind::Master => "master".into(),
+                CandidateKind::Group => "group".into(),
+            },
+            id: s.candidate.id,
+            eligible: s.eligibility.is_eligible(),
+            score: s.eligibility.score(),
+            reason: match &s.eligibility {
+                Eligibility::Rejected { why, .. } => Some(why.clone()),
+                Eligibility::Eligible { rules, .. } => rules
+                    .iter()
+                    .filter_map(|r| r.detail.clone())
+                    .next()
+                    .or_else(|| (!rules.is_empty()).then(|| "usable".into())),
+            },
+            frame_count: s.candidate.frame_count,
+            exposure_s: s.candidate.exposure_s,
+            set_temp_c: s.candidate.set_temp_c,
+            panel_id: s.candidate.panel_id,
+            session_id: s.candidate.session_id,
+            obs_day: s.candidate.obs_day,
+        })
+        .collect())
+}
+
+/// Build the calibration class a single light belongs to.
+async fn class_for_light(db: &Db, light_frame_id: i64) -> Result<CalibClass> {
+    let r = sqlx::query(
+        "SELECT f.camera_id, f.bin_x, f.bin_y, f.gain, f.offset_adu,
+                f.width_px, f.height_px, f.readout_mode, f.roi_x, f.roi_y,
+                f.exposure_s, f.set_temp_c, f.ccd_temp_c, f.temp_source,
+                f.optical_train_id, f.filter_id, f.session_id, f.panel_id,
+                f.date_obs_utc, f.rotation_deg,
+                c.is_cooled, c.has_amp_glow, c.dark_max_age_days
+         FROM frames f JOIN cameras c ON c.id = f.camera_id
+         WHERE f.id = ?",
+    )
+    .bind(light_frame_id)
+    .fetch_one(&db.read)
+    .await?;
+
+    let roi = match (
+        r.get::<Option<i64>, _>("roi_x"),
+        r.get::<Option<i64>, _>("roi_y"),
+    ) {
+        (Some(x), Some(y)) => Some(Roi {
+            x: x as u32,
+            y: y as u32,
+        }),
+        _ => None,
+    };
+
+    Ok(CalibClass {
+        signature: CalibSignature {
+            camera_id: r.get("camera_id"),
+            bin_x: r.get::<i64, _>("bin_x") as u32,
+            bin_y: r.get::<i64, _>("bin_y") as u32,
+            gain: r.get("gain"),
+            offset_adu: r.get("offset_adu"),
+            width_px: r.get::<i64, _>("width_px") as u32,
+            height_px: r.get::<i64, _>("height_px") as u32,
+            readout_mode: r.get("readout_mode"),
+        },
+        roi,
+        exposure_s: r.get("exposure_s"),
+        set_temp_c: r.get("set_temp_c"),
+        ccd_temp_c: r.get("ccd_temp_c"),
+        temp_is_setpoint: r.get::<String, _>("temp_source") == "set",
+        optical_train_id: r.get("optical_train_id"),
+        filter_id: r.get("filter_id"),
+        session_id: r.get("session_id"),
+        panel_id: r.get("panel_id"),
+        obs_day: to_days(&r.get::<String, _>("date_obs_utc")),
+        rotation_deg: r.get("rotation_deg"),
+        camera_is_cooled: r.get::<i64, _>("is_cooled") == 1,
+        camera_has_amp_glow: r.get::<i64, _>("has_amp_glow") == 1,
+        camera_dark_max_age_days: r
+            .get::<Option<i64>, _>("dark_max_age_days")
+            .map(|v| v as f64),
+    })
+}
+
 /// Re-match every light, or only those for one target.
 pub async fn run(db: &Db, target_id: Option<i64>) -> Result<MatchReport> {
     let cfg = db.match_config().await;
@@ -120,7 +355,7 @@ async fn load_classes(db: &Db, target_id: Option<i64>) -> Result<Vec<ClassRow>> 
     let sql = "
         SELECT f.calib_sig, f.exposure_s,
                ROUND(COALESCE(f.set_temp_c, -999.0) * 2) / 2 AS temp_bucket,
-               f.optical_train_id, f.filter_id, f.session_id,
+               f.optical_train_id, f.filter_id, f.session_id, f.panel_id,
                f.camera_id, f.bin_x, f.bin_y, f.gain, f.offset_adu,
                f.width_px, f.height_px, f.readout_mode,
                f.roi_x, f.roi_y, f.temp_source,
@@ -140,7 +375,7 @@ async fn load_classes(db: &Db, target_id: Option<i64>) -> Result<Vec<ClassRow>> 
         WHERE f.frame_type = 'light' AND f.is_rejected = 0
           AND (?1 IS NULL OR f.target_id = ?1)
         GROUP BY f.calib_sig, f.exposure_s, temp_bucket,
-                 f.optical_train_id, f.filter_id, f.session_id";
+                 f.optical_train_id, f.filter_id, f.session_id, f.panel_id";
 
     let rows = sqlx::query(sql).bind(target_id).fetch_all(&db.read).await?;
 
@@ -197,6 +432,7 @@ async fn load_classes(db: &Db, target_id: Option<i64>) -> Result<Vec<ClassRow>> 
                 optical_train_id: r.get("optical_train_id"),
                 filter_id: r.get("filter_id"),
                 session_id: r.get("session_id"),
+                panel_id: r.get("panel_id"),
                 obs_day: to_days(&first_obs),
                 rotation_deg: r.get("rotation"),
                 camera_is_cooled: r.get::<i64, _>("is_cooled") == 1,
@@ -239,7 +475,7 @@ async fn load_candidates(
     let masters = sqlx::query(
         "SELECT id, calib_sig, camera_id, bin_x, bin_y, gain, offset_adu,
                 width_px, height_px, readout_mode,
-                exposure_s, set_temp_c, optical_train_id, filter_id, session_id,
+                exposure_s, set_temp_c, optical_train_id, filter_id, session_id, panel_id,
                 COALESCE(obs_start_utc, created_at) AS obs,
                 COALESCE(source_frame_count, 0) AS n,
                 rotation_deg, is_scalable, mean_level_adu, valid_from, valid_until
@@ -256,7 +492,7 @@ async fn load_candidates(
 
     let groups = sqlx::query(
         "SELECT g.id, g.calib_sig, g.camera_id, g.exposure_s, g.set_temp_c,
-                g.optical_train_id, g.filter_id, g.session_id,
+                g.optical_train_id, g.filter_id, g.session_id, g.panel_id,
                 COALESCE(g.first_obs_utc, g.created_at) AS obs,
                 g.frame_count, g.rotation_deg, g.mean_level_adu,
                 (SELECT AVG(ccd_temp_c) FROM frames f WHERE f.calibration_group_id = g.id) AS ccd_temp,
@@ -297,6 +533,7 @@ async fn load_candidates(
             optical_train_id: r.get("optical_train_id"),
             filter_id: r.get("filter_id"),
             session_id: r.get("session_id"),
+            panel_id: r.get("panel_id"),
             obs_day: to_days(&obs),
             frame_count: r.get("n"),
             rotation_deg: r.get("rotation_deg"),
@@ -332,6 +569,7 @@ async fn load_candidates(
             optical_train_id: r.get("optical_train_id"),
             filter_id: r.get("filter_id"),
             session_id: r.get("session_id"),
+            panel_id: r.get("panel_id"),
             obs_day: to_days(&obs),
             frame_count: r.get("frame_count"),
             rotation_deg: r.get("rotation_deg"),

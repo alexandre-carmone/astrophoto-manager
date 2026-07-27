@@ -46,6 +46,9 @@ pub fn router() -> Router<AppState> {
         .route("/api/calibration/groups", get(list_calibration_groups))
         .route("/api/calibration/match", post(run_match))
         .route("/api/calibration/coverage", get(coverage))
+        .route("/api/calibration/candidates", get(list_candidates))
+        .route("/api/calibration/assign", post(assign_calibration))
+        .route("/api/calibration/unpin", post(unpin_calibration))
         .route("/api/ingest/scan", post(start_scan))
         .route("/api/ingest/upload", post(upload))
         .route("/api/ingest/jobs", get(list_jobs))
@@ -705,7 +708,8 @@ async fn regroup_darks(state: &AppState, camera_id: i64, is_cooled: bool) -> Api
              VALUES ('dark', ?, ?, ?, ?, ?, 1, ?, ?)
              ON CONFLICT (group_type, calib_sig, COALESCE(session_id, -1),
                           COALESCE(optical_train_id, -1), COALESCE(filter_id, -1),
-                          COALESCE(exposure_s, -1.0), COALESCE(set_temp_c, -999.0))
+                          COALESCE(exposure_s, -1.0), COALESCE(set_temp_c, -999.0),
+                          COALESCE(panel_id, -1))
              DO UPDATE SET
                 frame_count   = calibration_groups.frame_count + 1,
                 first_obs_utc = MIN(calibration_groups.first_obs_utc, excluded.first_obs_utc),
@@ -957,14 +961,109 @@ async fn run_match(
     Ok(Json(report))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct CandidateQuery {
+    /// Any light from the class you want candidates for.
+    pub light_frame_id: i64,
+    pub role: String,
+}
+
+/// Every calibration set that could serve a light, scored, rejections included.
+async fn list_candidates(
+    State(state): State<AppState>,
+    Query(q): Query<CandidateQuery>,
+) -> ApiResult<Json<Vec<matcher::CandidateView>>> {
+    let role = parse_role(&q.role)?;
+    let out = matcher::candidates_for_light(&state.db, q.light_frame_id, role)
+        .await
+        .map_err(ApiError::Internal)?;
+    Ok(Json(out))
+}
+
+fn parse_role(raw: &str) -> ApiResult<astro_core::model::CalibRole> {
+    raw.parse()
+        .map_err(|_| ApiError::bad_request(format!("unknown calibration role {raw:?}")))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AssignRequest {
+    pub role: String,
+    pub master_id: Option<i64>,
+    pub group_id: Option<i64>,
+    #[serde(flatten)]
+    pub selector: matcher::LightSelector,
+}
+
+/// Pin a calibration set to a group of lights by hand.
+///
+/// The override for when the automatic answer is wrong or absent — a flat
+/// rejected for being three weeks old when the optics genuinely have not moved,
+/// say. The pin survives every later re-match.
+async fn assign_calibration(
+    State(state): State<AppState>,
+    Json(req): Json<AssignRequest>,
+) -> ApiResult<Json<Value>> {
+    let role = parse_role(&req.role)?;
+    let lights = req
+        .selector
+        .resolve(&state.db.read)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    if lights.is_empty() {
+        return Err(ApiError::bad_request("no lights matched that selection"));
+    }
+
+    let written = matcher::assign_manual(&state.db, role, req.master_id, req.group_id, &lights)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    Ok(Json(json!({ "assigned": written, "lights": lights.len() })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UnpinRequest {
+    pub role: String,
+    #[serde(flatten)]
+    pub selector: matcher::LightSelector,
+}
+
+/// Remove a manual pin and let automatic matching decide again.
+async fn unpin_calibration(
+    State(state): State<AppState>,
+    Json(req): Json<UnpinRequest>,
+) -> ApiResult<Json<Value>> {
+    let role = parse_role(&req.role)?;
+    let lights = req
+        .selector
+        .resolve(&state.db.read)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    let cleared = matcher::unpin(&state.db, role, &lights)
+        .await
+        .map_err(ApiError::Internal)?;
+    // Fill the gap straight away rather than leaving those lights uncalibrated.
+    let report = matcher::run(&state.db, None)
+        .await
+        .map_err(ApiError::Internal)?;
+    Ok(Json(json!({ "unpinned": cleared, "rematch": report })))
+}
+
 /// Which lights have which calibration, and which do not.
 async fn coverage(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
     let rows = sqlx::query(
         "SELECT COALESCE(t.name, 'unsorted') AS target_name,
                 COALESCE(fi.name, '-')       AS filter_name,
                 COALESCE(ot.name, '-')       AS train_name,
+                f.target_id, f.filter_id, f.optical_train_id, f.panel_id,
+                p.panel_index,
                 f.exposure_s,
+                -- Any frame from the class; the UI uses it to ask for candidates
+                -- and to scope a manual assignment back to the whole class.
+                MIN(f.id) AS sample_frame_id,
                 COUNT(*) AS light_count,
+                SUM(CASE WHEN EXISTS (SELECT 1 FROM calibration_assignments a
+                        WHERE a.light_frame_id = f.id AND a.is_pinned = 1) THEN 1 ELSE 0 END) AS pinned,
                 SUM(CASE WHEN EXISTS (SELECT 1 FROM calibration_assignments a
                         WHERE a.light_frame_id = f.id AND a.role='bias') THEN 1 ELSE 0 END) AS with_bias,
                 SUM(CASE WHEN EXISTS (SELECT 1 FROM calibration_assignments a
@@ -975,9 +1074,10 @@ async fn coverage(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> 
          LEFT JOIN targets t  ON t.id  = f.target_id
          LEFT JOIN filters fi ON fi.id = f.filter_id
          LEFT JOIN optical_trains ot ON ot.id = f.optical_train_id
+         LEFT JOIN mosaic_panels  p  ON p.id  = f.panel_id
          WHERE f.frame_type = 'light' AND f.is_rejected = 0
-         GROUP BY f.target_id, f.filter_id, f.optical_train_id, f.exposure_s
-         ORDER BY target_name, filter_name",
+         GROUP BY f.target_id, f.filter_id, f.optical_train_id, f.panel_id, f.exposure_s
+         ORDER BY target_name, p.panel_index, filter_name",
     )
     .fetch_all(&state.db.read)
     .await?;

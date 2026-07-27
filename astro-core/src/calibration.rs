@@ -117,6 +117,8 @@ pub struct CalibClass {
     pub optical_train_id: Option<i64>,
     pub filter_id: Option<i64>,
     pub session_id: Option<i64>,
+    /// Mosaic panel these lights belong to, when they are part of a mosaic.
+    pub panel_id: Option<i64>,
     /// Julian-day-style decimal days, so age arithmetic is a subtraction.
     pub obs_day: f64,
     pub rotation_deg: Option<f64>,
@@ -142,6 +144,8 @@ pub struct Candidate {
     pub optical_train_id: Option<i64>,
     pub filter_id: Option<i64>,
     pub session_id: Option<i64>,
+    /// Mosaic panel this set was shot for, when the capture recorded one.
+    pub panel_id: Option<i64>,
     pub obs_day: f64,
     pub frame_count: i64,
     pub rotation_deg: Option<f64>,
@@ -576,6 +580,23 @@ pub fn score_flat(
         );
     }
 
+    // ── Mosaic panel ─────────────────────────────────────────────────────────
+    // A strong preference, not a requirement. A flat set describes the optical
+    // train, so unless the camera moved between panels — which the rotation rule
+    // above already catches — one set is usable across all of them. Refusing to
+    // calibrate a panel whose own flats were never shot would be worse than
+    // using a neighbour's and saying so. A flat with no panel recorded is a
+    // general flat and costs nothing.
+    if let (Some(light_panel), Some(flat_panel)) = (class.panel_id, cand.panel_id) {
+        if light_panel != flat_panel {
+            rules.push(Rule::detailed(
+                "different_panel",
+                12.0,
+                "shot for a different mosaic panel",
+            ));
+        }
+    }
+
     // Same-session flats cost nothing; direction does not matter, since flats
     // shot at dawn after a night's lights are exactly as good as dusk flats.
     match (class.session_id, cand.session_id) {
@@ -841,6 +862,7 @@ mod tests {
             optical_train_id: Some(1),
             filter_id: Some(2),
             session_id: Some(10),
+            panel_id: None,
             obs_day: 1000.0,
             rotation_deg: Some(45.0),
             camera_is_cooled: true,
@@ -861,6 +883,7 @@ mod tests {
             optical_train_id: Some(1),
             filter_id: Some(2),
             session_id: Some(10),
+            panel_id: None,
             obs_day: 1000.0,
             frame_count: 30,
             rotation_deg: Some(45.0),
@@ -1243,6 +1266,47 @@ mod tests {
         c.obs_day = 999.7;
         let before = score_flat(&class, &c, &MatchConfig::default(), &[]);
         assert_eq!(after.score(), before.score());
+    }
+
+    #[test]
+    fn a_flat_from_the_same_panel_is_preferred_over_one_from_another() {
+        let mut class = cooled_class();
+        class.panel_id = Some(2);
+
+        let mut same = candidate();
+        same.id = 1;
+        same.panel_id = Some(2);
+        let mut other = candidate();
+        other.id = 2;
+        other.panel_id = Some(1);
+
+        let ranked = rank(
+            &class,
+            vec![other, same],
+            CalibRole::Flat,
+            &MatchConfig::default(),
+            &[],
+        );
+        assert_eq!(ranked[0].candidate.id, 1);
+        // The other panel's flats stay usable — they are just second choice.
+        assert!(ranked[1].eligibility.is_eligible());
+        match &ranked[1].eligibility {
+            Eligibility::Eligible { rules, .. } => {
+                assert!(rules.iter().any(|r| r.name == "different_panel"));
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_flat_with_no_panel_recorded_is_a_general_flat() {
+        // Most people shoot one flat set for the whole mosaic. That must not be
+        // penalised against a light that does know its panel.
+        let mut class = cooled_class();
+        class.panel_id = Some(2);
+        let c = candidate(); // panel_id: None
+        let e = score_flat(&class, &c, &MatchConfig::default(), &[]);
+        assert_eq!(e.score(), Some(0.0), "{e:?}");
     }
 
     #[test]

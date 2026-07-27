@@ -81,6 +81,19 @@ The `-<n>` form is only read as a panel when what precedes it is already a
 complete catalogue designation, so `Sh2-240` stays one target rather than
 becoming panel 240 of `SH2`.
 
+Flats carry a panel too, when their name has one, so per-panel flat sets are
+matched per panel. It is a strong preference rather than a requirement: a flat
+set describes the optical train, so unless the camera moved between panels
+(which the rotation rule catches) one set works everywhere — and a panel whose
+own flats were never shot borrows a neighbour's rather than going uncalibrated.
+
+**Overriding a match** — in the Calibration tab, clicking any coverage cell lists
+every candidate for that role, scored, *including the rejected ones and the rule
+that rejected them*. Picking one pins it to every light in that row and it
+survives later re-matching, until you press "Back to automatic". This is the way
+out of cases the rules get wrong — flats older than the age limit when the optics
+genuinely have not moved, say.
+
 ## Building
 
 Needs `rustup`, `cargo` and `just`.

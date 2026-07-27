@@ -159,6 +159,9 @@ fn ReportBanner(report: Value) -> impl IntoView {
 /// Which lights have which calibration roles covered.
 #[component]
 fn CoverageTable(coverage: RwSignal<Load<Vec<Value>>>) -> impl IntoView {
+    // The (row index, role) whose candidate picker is open, if any.
+    let picking = RwSignal::new(None::<(usize, String)>);
+
     view! {
         {move || match coverage.get() {
             Load::Ready(rows) if rows.is_empty() => view! {
@@ -170,6 +173,7 @@ fn CoverageTable(coverage: RwSignal<Load<Vec<Value>>>) -> impl IntoView {
                         <thead>
                             <tr class="text-left text-xs text-text-muted border-b border-border-base">
                                 <th class="py-sp-2 pr-sp-3">"Target"</th>
+                                <th class="py-sp-2 pr-sp-3">"Panel"</th>
                                 <th class="py-sp-2 pr-sp-3">"Filter"</th>
                                 <th class="py-sp-2 pr-sp-3">"Train"</th>
                                 <th class="py-sp-2 pr-sp-3 text-right">"Exp"</th>
@@ -180,33 +184,58 @@ fn CoverageTable(coverage: RwSignal<Load<Vec<Value>>>) -> impl IntoView {
                             </tr>
                         </thead>
                         <tbody>
-                            {rows.iter().map(|r| {
+                            {rows.iter().enumerate().map(|(idx, r)| {
                                 let total = api::i(r, "light_count").unwrap_or(0);
+                                let panel = api::i(r, "panel_index");
+                                let pinned = api::i(r, "pinned").unwrap_or(0);
+                                let row = r.clone();
                                 view! {
                                     <tr class="border-b border-border-base hover:bg-bg-hover">
                                         <td class="py-sp-2 pr-sp-3">{api::s(r, "target_name")}</td>
+                                        <td class="py-sp-2 pr-sp-3 font-mono text-text-muted">
+                                            {panel.map(|p| p.to_string()).unwrap_or("—".into())}
+                                        </td>
                                         <td class="py-sp-2 pr-sp-3">
                                             <span class=format!("font-mono {}",
                                                 api::filter_color(&api::s(r, "filter_name")))>
                                                 {api::s(r, "filter_name")}
                                             </span>
                                         </td>
-                                        <td class="py-sp-2 pr-sp-3 text-text-muted truncate max-w-[200px]">
+                                        <td class="py-sp-2 pr-sp-3 text-text-muted truncate max-w-[180px]">
                                             {api::s(r, "train_name")}
                                         </td>
                                         <td class="py-sp-2 pr-sp-3 text-right font-mono">
                                             {api::f(r, "exposure_s").map(api::format_exposure)}
                                         </td>
-                                        <td class="py-sp-2 pr-sp-3 text-right font-mono">{total}</td>
-                                        <CoverageCell have=api::i(r, "with_bias").unwrap_or(0) total=total />
-                                        <CoverageCell have=api::i(r, "with_dark").unwrap_or(0) total=total />
-                                        <CoverageCell have=api::i(r, "with_flat").unwrap_or(0) total=total />
+                                        <td class="py-sp-2 pr-sp-3 text-right font-mono">
+                                            {total}
+                                            {(pinned > 0).then(|| view! {
+                                                <span class="badge ml-sp-1 text-accent">"pinned"</span>
+                                            })}
+                                        </td>
+                                        <CoverageCell row=row.clone() idx=idx role="bias"
+                                            have=api::i(r, "with_bias").unwrap_or(0)
+                                            total=total picking=picking />
+                                        <CoverageCell row=row.clone() idx=idx role="dark"
+                                            have=api::i(r, "with_dark").unwrap_or(0)
+                                            total=total picking=picking />
+                                        <CoverageCell row=row idx=idx role="flat"
+                                            have=api::i(r, "with_flat").unwrap_or(0)
+                                            total=total picking=picking />
                                     </tr>
                                 }
                             }).collect_view()}
                         </tbody>
                     </table>
                 </div>
+
+                {move || picking.get().map(|(idx, role)| {
+                    let rows = coverage.get();
+                    let row = rows.ready().and_then(|rs| rs.get(idx).cloned());
+                    row.map(|row| view! {
+                        <CandidatePicker row=row role=role picking=picking />
+                    })
+                })}
             }.into_any(),
             Load::Failed(e) => view! { <div class="text-sm text-state-err">{e}</div> }.into_any(),
             _ => view! { <div class="text-sm text-text-faint">"Loading…"</div> }.into_any(),
@@ -214,9 +243,170 @@ fn CoverageTable(coverage: RwSignal<Load<Vec<Value>>>) -> impl IntoView {
     }
 }
 
-/// Full / partial / missing, in one glanceable cell.
+/// Choose a calibration set by hand for one coverage class.
+///
+/// Rejected candidates are listed alongside the eligible ones with the rule that
+/// turned them down, because choosing by hand usually means the automatic answer
+/// was "nothing" — and the reason is what tells you whether overruling it is
+/// safe.
 #[component]
-fn CoverageCell(have: i64, total: i64) -> impl IntoView {
+fn CandidatePicker(
+    row: Value,
+    role: String,
+    picking: RwSignal<Option<(usize, String)>>,
+) -> impl IntoView {
+    let candidates = RwSignal::new(Load::<Vec<Value>>::Idle);
+    let busy = RwSignal::new(false);
+    let sample = api::i(&row, "sample_frame_id").unwrap_or(0);
+    let role_for_fetch = role.clone();
+
+    Effect::new(move |_| {
+        fetch_into(
+            candidates,
+            format!("/api/calibration/candidates?light_frame_id={sample}&role={role_for_fetch}"),
+        );
+    });
+
+    // Scope the assignment to the whole class the row represents, not one frame.
+    let selector = {
+        let mut m = serde_json::Map::new();
+        for key in ["target_id", "filter_id", "optical_train_id", "panel_id"] {
+            if let Some(v) = api::i(&row, key) {
+                m.insert(key.into(), json!(v));
+            }
+        }
+        if let Some(e) = api::f(&row, "exposure_s") {
+            m.insert("exposure_s".into(), json!(e));
+        }
+        Value::Object(m)
+    };
+
+    let apply = {
+        let role = role.clone();
+        let selector = selector.clone();
+        move |kind: String, id: i64| {
+            busy.set(true);
+            let mut body = selector.clone();
+            if let Some(m) = body.as_object_mut() {
+                m.insert("role".into(), json!(role));
+                m.insert(
+                    if kind == "master" { "master_id" } else { "group_id" }.into(),
+                    json!(id),
+                );
+            }
+            leptos::task::spawn_local(async move {
+                let _ = api::post_json::<Value>("/api/calibration/assign", &body).await;
+                busy.set(false);
+                picking.set(None);
+                bump_revision();
+            });
+        }
+    };
+
+    let unpin = {
+        let role = role.clone();
+        let selector = selector.clone();
+        move |_| {
+            busy.set(true);
+            let mut body = selector.clone();
+            if let Some(m) = body.as_object_mut() {
+                m.insert("role".into(), json!(role));
+            }
+            leptos::task::spawn_local(async move {
+                let _ = api::post_json::<Value>("/api/calibration/unpin", &body).await;
+                busy.set(false);
+                picking.set(None);
+                bump_revision();
+            });
+        }
+    };
+
+    view! {
+        <div class="panel mt-sp-3 p-sp-4">
+            <div class="flex items-center gap-sp-2 mb-sp-1">
+                <span class="section-title">"Choose a "{role.clone()}" set"</span>
+                <span class="text-xs text-text-muted">
+                    {api::s(&row, "target_name")}" · "{api::s(&row, "filter_name")}
+                </span>
+                <button class="btn ml-auto" on:click=unpin disabled=move || busy.get()>
+                    "Back to automatic"
+                </button>
+                <button class="btn" on:click=move |_| picking.set(None)>"Close"</button>
+            </div>
+            <p class="text-xs text-text-faint mb-sp-3">
+                "Applies to every light in this row and stays put through later re-matching."
+            </p>
+
+            {move || match candidates.get() {
+                Load::Ready(list) if list.is_empty() => view! {
+                    <div class="text-sm text-text-faint">
+                        "Nothing of this type exists for this camera and settings at all."
+                    </div>
+                }.into_any(),
+                Load::Ready(list) => view! {
+                    <div class="space-y-sp-1">
+                        {list.iter().map(|c| {
+                            let kind = api::s(c, "kind");
+                            let id = api::i(c, "id").unwrap_or(0);
+                            let eligible = api::b(c, "eligible");
+                            let score = api::f(c, "score");
+                            let reason = api::opt_s(c, "reason");
+                            let n = api::i(c, "frame_count").unwrap_or(0);
+                            let exp = api::f(c, "exposure_s");
+                            let temp = api::f(c, "set_temp_c");
+                            let apply = apply.clone();
+                            let k = kind.clone();
+                            view! {
+                                <div class="flex items-center gap-sp-2 py-sp-2 border-b border-border-base">
+                                    <span class=format!("badge {}",
+                                        if eligible { "text-state-ok" } else { "text-state-err" })>
+                                        {if eligible { "usable" } else { "rejected" }}
+                                    </span>
+                                    <span class="badge">{kind}</span>
+                                    <span class="text-sm font-mono text-text-dim">{n}" frames"</span>
+                                    {exp.map(|e| view! {
+                                        <span class="badge font-mono">{api::format_exposure(e)}</span>
+                                    })}
+                                    {temp.map(|t| view! {
+                                        <span class="badge font-mono">{format!("{t:.0} °C")}</span>
+                                    })}
+                                    {reason.map(|r| view! {
+                                        <span class="text-xs text-text-faint truncate flex-1">{r}</span>
+                                    })}
+                                    {score.map(|s| view! {
+                                        <span class="badge font-mono ml-auto">{format!("{s:.1}")}</span>
+                                    })}
+                                    <button
+                                        class="btn btn--primary shrink-0"
+                                        disabled=move || busy.get()
+                                        on:click=move |_| apply(k.clone(), id)
+                                    >"Use this"</button>
+                                </div>
+                            }
+                        }).collect_view()}
+                    </div>
+                }.into_any(),
+                Load::Failed(e) => view! {
+                    <div class="text-sm text-state-err">{e}</div>
+                }.into_any(),
+                _ => view! { <div class="text-sm text-text-faint">"Loading…"</div> }.into_any(),
+            }}
+        </div>
+    }
+}
+
+/// Full / partial / missing, in one glanceable cell — and the way in to choosing
+/// a set by hand.
+#[component]
+fn CoverageCell(
+    row: Value,
+    idx: usize,
+    role: &'static str,
+    have: i64,
+    total: i64,
+    picking: RwSignal<Option<(usize, String)>>,
+) -> impl IntoView {
+    let _ = row;
     let (label, color) = if total == 0 {
         ("—".to_string(), "text-text-faint")
     } else if have >= total {
@@ -228,8 +418,21 @@ fn CoverageCell(have: i64, total: i64) -> impl IntoView {
         // worth seeing as a fraction rather than a bare cross.
         (format!("{have}/{total}"), "text-state-warn")
     };
+    let open = move || picking.get() == Some((idx, role.to_string()));
+
     view! {
-        <td class=format!("py-sp-2 pr-sp-3 text-center font-mono {color}")>{label}</td>
+        <td class="py-sp-2 pr-sp-3 text-center">
+            <button
+                class=move || format!(
+                    "font-mono px-sp-2 rounded-sm hover:bg-bg-elev-2 {color} {}",
+                    if open() { "bg-bg-elev-2" } else { "" })
+                title=format!("choose a {role} set by hand")
+                on:click=move |_| picking.update(|p| {
+                    let me = Some((idx, role.to_string()));
+                    *p = if *p == me { None } else { me };
+                })
+            >{label}</button>
+        </td>
     }
 }
 
