@@ -1,0 +1,20 @@
+# Build artifacts — rebuilt inside the image, and huge in the build context.
+target/
+astro-web/dist/
+astro-web/bin/
+astro-web/styles/tailwind.css
+
+# The local library must never leak into an image layer.
+library/
+*.db
+*.db-wal
+*.db-shm
+
+.git/
+.github/
+.direnv/
+result
+.claude/
+Dockerfile
+docker-compose.yml
+.dockerignore

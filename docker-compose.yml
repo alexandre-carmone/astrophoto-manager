@@ -1,0 +1,39 @@
+services:
+  astro:
+    # On the NAS, drop the `build:` block and just pull ASTRO_IMAGE from GHCR.
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${ASTRO_IMAGE:-astrophoto-manager:latest}
+    container_name: astrophoto-manager
+    restart: unless-stopped
+
+    ports:
+      - "${ASTRO_PORT:-8090}:8090"
+
+    volumes:
+      # The managed library: database, FITS tree, thumbnails. Point this at a
+      # NAS share with room to grow — it holds every ingested frame.
+      - ${ASTRO_LIBRARY_PATH:-./library}:/library
+      # Optional: a read-only drop folder to scan from (use /import as the
+      # scan path in the UI).
+      # - ${ASTRO_IMPORT_PATH:-./import}:/import:ro
+
+    environment:
+      ASTRO_HTTP_ADDR: 0.0.0.0:8090
+      ASTRO_LIBRARY_ROOT: /library
+      ASTRO_MAX_UPLOAD_MIB: ${ASTRO_MAX_UPLOAD_MIB:-512}
+      # Leave unset to use every core; NAS CPUs are usually happier capped.
+      ASTRO_CPU_WORKERS: ${ASTRO_CPU_WORKERS:-2}
+      RUST_LOG: ${RUST_LOG:-astro_server=info,tower_http=warn}
+      TZ: ${TZ:-Europe/Paris}
+
+    # Must match the owner of the library share. Synology/QNAP users: check
+    # with `id <user>` on the NAS.
+    user: "${PUID:-1000}:${PGID:-1000}"
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

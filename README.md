@@ -114,6 +114,35 @@ just dev-server  # cargo run, serving astro-web/dist
 Then `just check` for a fast typecheck of all three crates and `just test` for
 the suite.
 
+## Docker / NAS
+
+The image builds both halves (Trunk frontend, cargo server) and ships only the
+binary plus `dist/` on `debian:bookworm-slim`.
+
+```sh
+cp .env.example .env      # set ASTRO_LIBRARY_PATH, PUID/PGID for the NAS share
+docker compose up -d --build
+```
+
+Prebuilt `linux/amd64` and `linux/arm64` images are published to GHCR by
+`.github/workflows/docker.yml` on every push to `main` (`:latest`) and on `v*`
+tags (`:1.2.3`, `:1.2`). On the NAS, pull instead of building:
+
+```sh
+docker pull ghcr.io/OWNER/astrophoto-manager:latest
+```
+
+Set `ASTRO_IMAGE` in `.env` to that reference and drop the `build:` block from
+`docker-compose.yml`. Packages are private on first publish — make it public
+once under *Package settings → Change visibility* on GitHub, or the NAS cannot
+pull without credentials.
+
+The library lives on the `/library` volume — database, FITS tree, thumbnails —
+so the container itself is disposable. `PUID`/`PGID` must match the owner of
+that share, otherwise ingest fails on the first write. Building needs a few GB
+of RAM; on a low-power NAS build the image elsewhere and push it, or use
+`docker buildx build --platform linux/arm64`.
+
 ## Layout
 
 | Crate | What it is |
