@@ -125,8 +125,10 @@ docker compose up -d --build
 ```
 
 Prebuilt `linux/amd64` and `linux/arm64` images are published to GHCR by
-`.github/workflows/docker.yml` on every push to `main` (`:latest`) and on `v*`
-tags (`:1.2.3`, `:1.2`). On the NAS, pull instead of building:
+`.github/workflows/docker.yml`, which runs on `v*` tags only — `git tag v0.1.0
+&& git push --tags` cuts a release tagged `:0.1.0`, `:0.1` and `:latest`.
+Ordinary pushes to `main` publish nothing; use the workflow's *Run workflow*
+button for an off-tag build. On the NAS, pull instead of building:
 
 ```sh
 docker pull ghcr.io/OWNER/astrophoto-manager:latest
