@@ -7,6 +7,13 @@ dist = "dist"
 [watch]
 ignore = ["dist", "target", "styles/tailwind.css"]
 
+# Trunk's default binaryen (version_116) publishes no aarch64-linux archive, so
+# wasm-opt 404s when the image is built on an arm64 runner for a NAS. 117+ ship
+# one — except 120, which is missing it again. Pinned rather than left to the
+# default so a local build and a CI build optimise identically.
+[tools]
+wasm_opt = "version_123"
+
 [[hooks]]
 stage = "pre_build"
 command = "bin/tailwindcss"
