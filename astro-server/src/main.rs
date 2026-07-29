@@ -16,13 +16,16 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
 mod api;
+mod catalog;
 mod config;
 mod db;
 mod error;
+mod identify;
 mod ingest;
 mod library;
 mod matcher;
 mod resolve;
+mod solver;
 mod trash;
 
 use config::Config;
@@ -65,12 +68,40 @@ async fn main() -> Result<()> {
         config.staging_dir(),
         config.thumbs_dir(),
         config.quarantine_dir(),
+        config.solve_dir(),
     ] {
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("creating {}", dir.display()))?;
     }
 
     let db = Db::open(&config.db_path()).await?;
+
+    // Seed before anything can ask the catalogue a question. Free on every
+    // start but the first after a catalogue version bump.
+    let seeded = catalog::seed(&db).await.context("seeding the object catalogue")?;
+    if seeded > 0 {
+        tracing::info!(objects = seeded, "seeded the deep-sky catalogue");
+        // Targets created from an OBJECT card alone have a name and nothing
+        // else. Coordinates make them suggestible, and improve panel assignment
+        // for every future import.
+        match identify::enrich_targets(&db).await {
+            Ok(n) if n > 0 => tracing::info!(targets = n, "filled in target coordinates"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "could not enrich targets from the catalogue"),
+        }
+    }
+
+    // Say plainly whether solving is on. The alternative is leaving the user to
+    // infer it from frames that quietly never get coordinates.
+    match (config.solve_enabled, config.solver_available()) {
+        (true, true) => tracing::info!(astap = %config.astap_bin.display(), "plate solving enabled"),
+        (true, false) => tracing::info!(
+            astap = %config.astap_bin.display(),
+            "plate solving disabled: no solver found — header coordinates are still used"
+        ),
+        (false, _) => tracing::info!("plate solving disabled by configuration"),
+    }
+
     tracing::info!(
         library = %config.library_root.display(),
         database = %config.db_path().display(),
@@ -91,6 +122,24 @@ async fn main() -> Result<()> {
     }
 
     tokio::spawn(ingest::run_deferred_worker(state.clone(), deferred_rx));
+
+    // A fresh catalogue means every unclassified frame in the library deserves
+    // another look. Gated on `seeded` so this happens once, after the data
+    // changes, and every ordinary restart is free.
+    if seeded > 0 {
+        let state = state.clone();
+        tokio::spawn(async move {
+            match identify::backfill(&state, identify::Scope::All, &[]).await {
+                Ok(r) if r.examined > 0 => tracing::info!(
+                    examined = r.examined,
+                    suggested = r.suggested,
+                    "identified fields in the existing library"
+                ),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "backfilling field suggestions failed"),
+            }
+        });
+    }
 
     // Empty the trash of anything past its retention window, now and every hour
     // after. Hourly is far more often than a 30-day window needs, but it is what

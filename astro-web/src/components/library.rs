@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::api;
 use crate::components::common::{Field, FilterChip, Load, QualityChips, bump_revision, fetch_into};
+use crate::components::fields::SuggestionCard;
 
 /// Everything the sidebar can constrain. Held as one struct so a change to any
 /// field triggers exactly one refetch.
@@ -549,6 +550,19 @@ fn DetailPanel(
 
     let current_rating = api::i(&frame, "rating").unwrap_or(0);
 
+    // Re-queue just this frame. Cheap to offer, because it rides the same
+    // deferred queue an import uses.
+    let solve_again = move |_| {
+        leptos::task::spawn_local(async move {
+            let _ = api::post_json::<Value>(
+                "/api/frames/solve",
+                &json!({ "frame_ids": [id], "force": true }),
+            )
+            .await;
+            bump_revision();
+        });
+    };
+
     // Deletion is reversible, so it needs a confirm step but not a scary one:
     // the second click says where the frame is going and for how long.
     let confirming = RwSignal::new(false);
@@ -606,6 +620,46 @@ fn DetailPanel(
                     .map(|s| format!("{s:.2} \"/px")).unwrap_or_default() />
                 <Field label="Path" value=api::s(&frame, "path") />
             </div>
+
+            <div class="p-sp-3 border-b border-border-base">
+                <div class="section-title mb-sp-2">"Pointing"</div>
+                <div class="space-y-sp-1">
+                    <Field label="RA / Dec" value={
+                        match (api::f(&frame, "ra_j2000_deg"), api::f(&frame, "dec_j2000_deg")) {
+                            (Some(ra), Some(dec)) => api::format_ra_dec(ra, dec),
+                            _ => String::new(),
+                        }
+                    } />
+                    <Field label="Source" value={
+                        // Blank rather than "unknown" when there are no
+                        // coordinates at all: there is no source to name.
+                        if api::f(&frame, "ra_j2000_deg").is_some() {
+                            api::coord_source_label(
+                                &api::s(&frame, "coord_source"),
+                                api::opt_s(&frame, "solver").as_deref(),
+                            ).to_string()
+                        } else {
+                            String::new()
+                        }
+                    } />
+                    <Field label="Field of view" value={
+                        match (api::f(&frame, "fov_w_deg"), api::f(&frame, "fov_h_deg")) {
+                            (Some(w), Some(h)) => format!("{w:.2}° × {h:.2}°"),
+                            _ => String::new(),
+                        }
+                    } />
+                    <Field label="Rotation" value=api::f(&frame, "rotation_deg")
+                        .map(|r| format!("{r:.1}°")).unwrap_or_default() />
+                </div>
+                {(api::s(&frame, "solve_state") == "failed").then(|| view! {
+                    <div class="flex items-center gap-sp-2 pt-sp-2">
+                        <span class="badge text-state-warn">"solve failed"</span>
+                        <button class="btn ml-auto" on:click=solve_again>"Solve again"</button>
+                    </div>
+                })}
+            </div>
+
+            <SuggestionCard frame=frame.clone() />
 
             <div class="p-sp-3 border-b border-border-base">
                 <div class="section-title mb-sp-2">"Quality"</div>

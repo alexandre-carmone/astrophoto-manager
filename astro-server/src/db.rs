@@ -178,6 +178,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn identification_schema_is_in_place() {
+        let db = Db::open_in_memory().await.unwrap();
+
+        // The three tables the suggestion flow needs, proven by querying them
+        // rather than by reading sqlite_master: a typo in a column name is the
+        // failure that actually happens.
+        for sql in [
+            "SELECT id, designation, norm_key, rank FROM dso_catalog",
+            "SELECT alias, catalog_id FROM dso_alias",
+            "SELECT frame_id, catalog_id, target_id, source, score, alternatives, state
+             FROM frame_target_suggestions",
+            "SELECT solve_state, solver, solved_at FROM frames",
+            "SELECT suggestion_state, suggestion_designation, suggestion_score
+             FROM v_frames_full",
+        ] {
+            sqlx::query(sql).fetch_optional(&db.read).await.unwrap();
+        }
+
+        // A fresh catalogue version forces the first seed to run.
+        assert_eq!(db.setting("dso_catalog_version", -1i64).await, 0);
+        assert_eq!(db.setting("identify_min_score", 0.0).await, 0.25);
+    }
+
+    #[tokio::test]
     async fn settings_round_trip_with_a_fallback() {
         let db = Db::open_in_memory().await.unwrap();
         assert_eq!(db.setting("flat_max_age_days", 99.0).await, 14.0);

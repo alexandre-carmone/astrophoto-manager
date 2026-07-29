@@ -526,7 +526,8 @@ fn disambiguate_ra_units(header: &Header, ra: f64, m: &mut FrameMeta) -> f64 {
     ra
 }
 
-fn normalize_ra(ra: f64) -> f64 {
+/// Wrap a right ascension into `[0, 360)`.
+pub fn normalize_ra(ra: f64) -> f64 {
     let r = ra % 360.0;
     if r < 0.0 { r + 360.0 } else { r }
 }

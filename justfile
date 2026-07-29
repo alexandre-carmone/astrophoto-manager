@@ -28,6 +28,9 @@ check:
 test:
     cargo test -p astro-core
     cargo test -p astro-server
+    # astro-web's logic (formatting, the field views) is host-testable; only the
+    # Leptos rendering needs wasm, and that is what `just check` covers.
+    cargo test -p astro-web --target {{ arch() }}-unknown-linux-gnu
 
 # Dev loop: `just dev-wasm` in one terminal, `just dev-server` in another.
 dev-wasm: ensure-trunk
@@ -51,6 +54,35 @@ ensure-trunk:
 clean:
     cargo clean
     rm -rf astro-web/dist
+
+# Download ASTAP and the d05 star database for local development, mirroring what
+# the Docker image bakes in. Pass index="d50" for a deeper one (1.8 GB). Point ASTRO_ASTAP_BIN/ASTRO_ASTAP_INDEX_DIR at the
+# result, or export them from your shell rc.
+astap-dev dir="~/astap" index="d05":
+    mkdir -p {{dir}}
+    base=https://sourceforge.net/projects/astap-program/files; \
+    case "$(uname -m)" in \
+      x86_64)        arch=amd64 ;; \
+      aarch64|arm64) arch=aarch64 ;; \
+      armv7l)        arch=armhf ;; \
+      *) echo "no ASTAP build for $(uname -m)"; exit 1 ;; \
+    esac; \
+    curl -sSfL -o /tmp/astap.zip \
+      "$base/linux_installer/astap_command-line_version_Linux_$arch.zip/download"; \
+    unzip -j -o /tmp/astap.zip -d {{dir}}; \
+    chmod +x {{dir}}/astap_cli; \
+    curl -sSfL -o /tmp/index.zip \
+      "$base/star_databases/{{index}}_star_database.zip/download"; \
+    unzip -o /tmp/index.zip -d {{dir}}; \
+    rm -f /tmp/astap.zip /tmp/index.zip; \
+    {{dir}}/astap_cli | head -1
+    @echo "Now: export ASTRO_ASTAP_BIN={{dir}}/astap_cli ASTRO_ASTAP_INDEX_DIR={{dir}}"
+
+# Regenerate the bundled deep-sky catalogue from OpenNGC and VizieR.
+# The output is committed, so this is only run when refreshing the data —
+# builds and tests never touch the network. Bump catalog::CATALOG_VERSION after.
+dso-catalog cache="/tmp/dso-build":
+    python3 scripts/build_dso_catalog.py {{cache}}
 
 # Delete the library database. Does NOT touch imported FITS files.
 db-reset library_root="./library":

@@ -21,7 +21,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::{ingest, matcher, trash};
+use crate::{identify, ingest, matcher, trash};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -72,6 +72,12 @@ pub fn router() -> Router<AppState> {
         .route("/api/stats/integration", get(integration))
         .route("/api/stats/overview", get(overview))
         .route("/api/review", get(review_queue))
+        .route("/api/suggestions", get(list_suggestions))
+        .route("/api/suggestions/accept", post(accept_suggestion))
+        .route("/api/suggestions/reject", post(reject_suggestion))
+        .route("/api/suggestions/rescan", post(rescan_suggestions))
+        .route("/api/frames/solve", post(solve_frames))
+        .route("/api/catalog/search", get(search_catalog))
 }
 
 async fn health() -> Json<Value> {
@@ -347,7 +353,7 @@ async fn patch_frame(
     if classification_changed {
         // The canonical path is derived from exactly these fields, so the file
         // has to follow them.
-        relocate_frame(&state, id).await?;
+        relocate_frame(&state, id).await.map_err(ApiError::Internal)?;
         // What a frame may be calibrated with depends on its session, filter and
         // train, so a correction to any of them invalidates its assignments.
         matcher::run(&state.db, None)
@@ -369,7 +375,10 @@ async fn patch_frame(
 /// made is still right, and a frame whose row and file disagree is a smaller
 /// problem than refusing to record the correction at all. It is logged and the
 /// row keeps pointing at wherever the file actually is.
-async fn relocate_frame(state: &AppState, id: i64) -> ApiResult<()> {
+///
+/// Shared with `identify::accept`, which changes exactly the same fields and so
+/// owes the file the same move.
+pub(crate) async fn relocate_frame(state: &AppState, id: i64) -> anyhow::Result<()> {
     let Some(row) = sqlx::query("SELECT * FROM v_frames_full WHERE id = ?")
         .bind(id)
         .fetch_optional(&state.db.read)
@@ -1708,6 +1717,10 @@ async fn overview(State(state): State<AppState>) -> ApiResult<Json<Value>> {
             (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND needs_review = 1) AS needs_review,
             (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND thumb_state = 'pending') AS thumbs_pending,
             (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND stats_state = 'pending') AS stats_pending,
+            (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND solve_state = 'pending') AS solves_pending,
+            (SELECT COUNT(*) FROM frame_target_suggestions s JOIN frames f ON f.id = s.frame_id
+               WHERE s.state = 'open' AND f.deleted_at IS NULL AND f.target_id IS NULL)
+              AS suggestions_open,
             (SELECT COALESCE(SUM(exposure_s),0) FROM frames
                WHERE deleted_at IS NULL AND frame_type='light' AND is_rejected = 0) AS total_integration_s,
             (SELECT COALESCE(SUM(file_size),0) FROM frames WHERE deleted_at IS NULL) AS total_bytes",
@@ -1726,4 +1739,156 @@ async fn review_queue(State(state): State<AppState>) -> ApiResult<Json<Vec<Value
     .fetch_all(&state.db.read)
     .await?;
     Ok(Json(rows_to_json(rows)))
+}
+
+// ── Field identification ─────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct SuggestionQuery {
+    /// Restrict to one session. Absent reports across the whole library.
+    pub session_id: Option<i64>,
+}
+
+/// The unidentified frames of a session, gathered into one entry per object.
+///
+/// Grouped rather than listed per frame because a session holds several objects
+/// and the decision the user is making is per object: "these forty-two frames
+/// are M 31" is one click, forty-two times is not a feature.
+async fn list_suggestions(
+    State(state): State<AppState>,
+    Query(q): Query<SuggestionQuery>,
+) -> ApiResult<Json<Vec<identify::FieldGroup>>> {
+    let groups = identify::groups(&state, q.session_id)
+        .await
+        .map_err(ApiError::Internal)?;
+    Ok(Json(groups))
+}
+
+/// Accept a suggestion for one field's worth of frames.
+async fn accept_suggestion(
+    State(state): State<AppState>,
+    Json(req): Json<identify::AcceptRequest>,
+) -> ApiResult<Json<identify::AcceptOutcome>> {
+    if req.frame_ids.is_empty() {
+        return Err(ApiError::bad_request("no frames were given to accept"));
+    }
+    let outcome = identify::accept(&state, &req)
+        .await
+        .map_err(ApiError::Internal)?;
+    Ok(Json(outcome))
+}
+
+async fn reject_suggestion(
+    State(state): State<AppState>,
+    Json(body): Json<FrameIds>,
+) -> ApiResult<Json<Value>> {
+    let rejected = identify::reject(&state, &body.ids)
+        .await
+        .map_err(ApiError::Internal)?;
+    Ok(Json(json!({ "rejected": rejected })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RescanRequest {
+    pub session_id: Option<i64>,
+    #[serde(default)]
+    pub frame_ids: Vec<i64>,
+}
+
+impl RescanRequest {
+    fn scope(&self) -> identify::Scope {
+        match (self.frame_ids.is_empty(), self.session_id) {
+            (false, _) => identify::Scope::Frames,
+            (true, Some(id)) => identify::Scope::Session(id),
+            (true, None) => identify::Scope::All,
+        }
+    }
+}
+
+/// Recompute suggestions from coordinates already in the database.
+///
+/// Deliberately separate from re-solving: this is pure database work and returns
+/// immediately, where a re-solve is minutes to hours of subprocesses.
+async fn rescan_suggestions(
+    State(state): State<AppState>,
+    Json(req): Json<RescanRequest>,
+) -> ApiResult<Json<identify::BackfillReport>> {
+    let report = identify::backfill(&state, req.scope(), &req.frame_ids)
+        .await
+        .map_err(ApiError::Internal)?;
+    Ok(Json(report))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SolveRequest {
+    pub session_id: Option<i64>,
+    #[serde(default)]
+    pub frame_ids: Vec<i64>,
+    /// Re-solve frames that already carry a WCS. Off by default: a header solve
+    /// is authoritative, and replacing it is something to ask for explicitly.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Queue frames for plate solving.
+///
+/// Rides the existing deferred queue rather than introducing a second worker, so
+/// solving inherits its CPU limit and its restart recovery for free.
+async fn solve_frames(
+    State(state): State<AppState>,
+    Json(req): Json<SolveRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let mut sql = String::from(
+        "SELECT id FROM frames
+         WHERE frame_type = 'light' AND deleted_at IS NULL AND materialized = 1",
+    );
+    if !req.force {
+        sql.push_str(" AND coord_source <> 'wcs'");
+    }
+    if !req.frame_ids.is_empty() {
+        let list: Vec<String> = req.frame_ids.iter().map(i64::to_string).collect();
+        // Bound the list rather than binding N parameters: the ids come from a
+        // group the server itself produced, and they are integers by the time
+        // serde is done with them.
+        sql.push_str(&format!(" AND id IN ({})", list.join(",")));
+    } else if let Some(session_id) = req.session_id {
+        sql.push_str(&format!(" AND session_id = {session_id}"));
+    }
+
+    let rows = sqlx::query(&sql).fetch_all(&state.db.read).await?;
+    let ids: Vec<i64> = rows.iter().map(|r| r.get(0)).collect();
+    if ids.is_empty() {
+        return Ok((StatusCode::ACCEPTED, Json(json!({ "queued": 0 }))));
+    }
+
+    let list: Vec<String> = ids.iter().map(i64::to_string).collect();
+    sqlx::query(&format!(
+        "UPDATE frames SET solve_state = 'pending' WHERE id IN ({})",
+        list.join(",")
+    ))
+    .execute(&state.db.write)
+    .await?;
+
+    for id in &ids {
+        state.ingest.defer(*id);
+    }
+    Ok((StatusCode::ACCEPTED, Json(json!({ "queued": ids.len() }))))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CatalogQuery {
+    pub q: String,
+    pub limit: Option<i64>,
+}
+
+/// Look up catalogue objects by designation, alias or common name — what the
+/// rename box needs when the suggested answer is not the right one.
+async fn search_catalog(
+    State(state): State<AppState>,
+    Query(q): Query<CatalogQuery>,
+) -> ApiResult<Json<Vec<crate::catalog::CatalogEntry>>> {
+    let hits = crate::catalog::search(&state.db.read, &q.q, q.limit.unwrap_or(20))
+        .await
+        .map_err(ApiError::Internal)?;
+    Ok(Json(hits))
 }

@@ -45,7 +45,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 use crate::library::{self, PathParts};
-use crate::resolve;
+use crate::{identify, resolve, solver};
 
 /// User-supplied facts that take precedence over what the headers say.
 ///
@@ -1263,24 +1263,12 @@ async fn resolve_target(
         }
     }
 
-    // No usable name but a plate solve: try to recognise the field.
-    if target_id.is_none() {
-        if let (Some(ra), Some(dec)) = (meta.ra_j2000_deg, meta.dec_j2000_deg) {
-            if meta.coord_source.is_reliable() {
-                let radius = fov_w_deg
-                    .zip(fov_h_deg)
-                    .map(|(w, h)| 0.5 * (w * w + h * h).sqrt())
-                    .unwrap_or(0.5)
-                    .max(0.5);
-                target_id = resolve::find_target_by_position(&db.read, ra, dec, radius).await?;
-            }
-        }
-        if target_id.is_some() {
-            // Recognised by position alone: worth a human glance.
-            *needs_review = true;
-        }
-    }
-
+    // No usable name leaves the frame unclassified on purpose, even when it
+    // carries a plate solve. Where the telescope pointed is not the same fact as
+    // what the picture is of: a field holds several catalogued objects, and a
+    // reframing looks exactly like a different target. `identify::refresh` turns
+    // the pointing into a *suggestion* once the frame has an id, and the user
+    // accepts it — see `identify` for why that boundary is where it is.
     let Some(target_id) = target_id else {
         *needs_review = true;
         return Ok((None, None, None, None));
@@ -1537,12 +1525,22 @@ async fn upsert_calibration_group(
     Ok(row.get(0))
 }
 
-// ── Deferred work: thumbnails and quality stats ──────────────────────────────
+// ── Deferred work: plate solving, thumbnails, quality stats, identification ──
 
+/// Everything a frame needs after its row is committed, in one pass.
+///
+/// The three CPU-bound stages share a single permit, held for the whole frame.
+/// Plate solving is a subprocess; running it outside the semaphore would let one
+/// import spawn as many solvers as it has files and make the machine unusable —
+/// which is the exact thing the semaphore exists to prevent.
+///
+/// Each stage is gated on its own state column, so re-queueing a frame to solve
+/// it does not also redo thirty seconds of star detection.
 async fn process_deferred(state: &AppState, frame_id: i64) -> Result<()> {
     let row = sqlx::query(
         "SELECT f.path, f.content_hash, f.frame_type, f.bayer_pattern, f.row_order,
-                f.pixel_scale_asec, c.full_well_adu, f.thumb_state, f.stats_state
+                f.pixel_scale_asec, c.full_well_adu, f.thumb_state, f.stats_state,
+                f.solve_state
          FROM frames f JOIN cameras c ON c.id = f.camera_id
          WHERE f.id = ?",
     )
@@ -1556,13 +1554,43 @@ async fn process_deferred(state: &AppState, frame_id: i64) -> Result<()> {
     let frame_type: String = row.get(2);
     let bayer: Option<String> = row.get(3);
     let row_order: Option<String> = row.get(4);
-    let pixel_scale: Option<f64> = row.get(5);
+    let thumb_state: String = row.get(7);
+    let stats_state: String = row.get(8);
+    let solve_state: String = row.get(9);
     let full_well: Option<f64> = row.get(6);
 
     let absolute = state.config.library_root.join(&path);
     let is_light = frame_type == "light";
 
     let _permit = state.ingest.cpu.acquire().await?;
+
+    // 1. Plate solve, if this frame still wants one. Records its own state, and
+    //    may replace the frame's coordinates — so read the plate scale after.
+    if solve_state == "pending" {
+        if let Err(e) = solver::maybe_solve(state, frame_id).await {
+            tracing::warn!(frame = frame_id, error = %e, "plate solving failed");
+            sqlx::query("UPDATE frames SET solve_state = 'failed' WHERE id = ?")
+                .bind(frame_id)
+                .execute(&state.db.write)
+                .await?;
+        }
+    }
+
+    // A solve refines the plate scale, and FWHM in arcseconds is derived from it.
+    let pixel_scale: Option<f64> = sqlx::query("SELECT pixel_scale_asec FROM frames WHERE id = ?")
+        .bind(frame_id)
+        .fetch_one(&state.db.read)
+        .await?
+        .get(0);
+
+    // 2. Thumbnail and star measurements, unless both are already done.
+    let measure_needed = thumb_state != "ok" || (is_light && stats_state != "ok");
+    if !measure_needed {
+        drop(_permit);
+        identify::refresh(state, frame_id).await?;
+        return Ok(());
+    }
+
     let opts_bayer = bayer.as_deref().and_then(|b| b.parse().ok());
     let opts_row_order = match row_order.as_deref() {
         Some("BOTTOM-UP") => Some(astro_core::model::RowOrder::BottomUp),
@@ -1664,6 +1692,10 @@ async fn process_deferred(state: &AppState, frame_id: i64) -> Result<()> {
             .await?;
     }
 
+    // 3. Offer a name for the field. Database-only and cheap, so it runs
+    //    outside the CPU permit and after every frame, solved or not.
+    identify::refresh(state, frame_id).await?;
+
     Ok(())
 }
 
@@ -1754,11 +1786,19 @@ pub async fn reconcile(state: &AppState) -> Result<()> {
         }
     }
 
+    // Anything left in the solver's scratch directory belongs to a solve that
+    // will never finish; the sidecars are regenerated on the next attempt.
+    if let Ok(entries) = std::fs::read_dir(state.config.solve_dir()) {
+        for e in entries.flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+
     // Re-queue deferred work that never ran.
     let todo = sqlx::query(
         "SELECT id FROM frames
          WHERE materialized = 1 AND deleted_at IS NULL
-           AND (thumb_state = 'pending' OR stats_state = 'pending')
+           AND (thumb_state = 'pending' OR stats_state = 'pending' OR solve_state = 'pending')
          LIMIT 5000",
     )
     .fetch_all(&state.db.read)
@@ -1774,7 +1814,7 @@ pub async fn reconcile(state: &AppState) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::Config;
     use crate::db::Db;
@@ -1783,14 +1823,21 @@ mod tests {
 
     /// A test harness: an in-memory database plus a real temporary library tree,
     /// since the ingest pipeline's job is largely to move files around.
-    struct Harness {
-        state: AppState,
+    ///
+    /// Shared with `identify`'s tests, which need real imported frames to have
+    /// something to identify.
+    pub(crate) struct Harness {
+        pub state: AppState,
         _dir: tempfile::TempDir,
-        source: PathBuf,
+        pub source: PathBuf,
+        /// The deferred queue's receiving end, kept so a test can drain it.
+        /// Production spawns a worker on this; here it is drained on demand so
+        /// tests stay deterministic.
+        deferred: tokio::sync::Mutex<mpsc::UnboundedReceiver<i64>>,
     }
 
     impl Harness {
-        async fn new() -> Self {
+        pub(crate) async fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let library = dir.path().join("library");
             let source = dir.path().join("captures");
@@ -1810,7 +1857,7 @@ mod tests {
                 std::fs::create_dir_all(d).unwrap();
             }
 
-            let (ingest, _rx) = spawn(1);
+            let (ingest, rx) = spawn(1);
             Harness {
                 state: AppState {
                     db: Db::open_in_memory().await.unwrap(),
@@ -1819,18 +1866,36 @@ mod tests {
                 },
                 _dir: dir,
                 source,
+                deferred: tokio::sync::Mutex::new(rx),
             }
         }
 
+        /// Run the deferred stage for everything queued so far, and return how
+        /// many frames were processed.
+        ///
+        /// Solving is skipped (no binary in CI) and thumbnails are cheap on a
+        /// 16x16 frame, so what this really exercises is the identification pass.
+        pub(crate) async fn drain_deferred(&self) -> usize {
+            let mut rx = self.deferred.lock().await;
+            let mut done = 0;
+            while let Ok(frame_id) = rx.try_recv() {
+                process_deferred(&self.state, frame_id)
+                    .await
+                    .expect("deferred processing");
+                done += 1;
+            }
+            done
+        }
+
         /// Write a synthetic FITS file into the fake capture directory.
-        fn write_frame(&self, relative: &str, cards: &[(&str, &str)]) -> PathBuf {
+        pub(crate) fn write_frame(&self, relative: &str, cards: &[(&str, &str)]) -> PathBuf {
             let path = self.source.join(relative);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, build_fits(cards)).unwrap();
             path
         }
 
-        async fn scan(&self) -> Result<i64> {
+        pub(crate) async fn scan(&self) -> Result<i64> {
             self.scan_from(self.source.clone(), false).await
         }
 
@@ -1843,7 +1908,7 @@ mod tests {
             self.scan_with(self.source.clone(), false, overrides).await
         }
 
-        async fn scan_with(
+        pub(crate) async fn scan_with(
             &self,
             root: PathBuf,
             delete_source: bool,
@@ -1868,7 +1933,7 @@ mod tests {
             job_progress(&self.state, job_id).await.unwrap()
         }
 
-        async fn count(&self, sql: &str) -> i64 {
+        pub(crate) async fn count(&self, sql: &str) -> i64 {
             sqlx::query_scalar(sql)
                 .fetch_one(&self.state.db.read)
                 .await
@@ -1878,7 +1943,7 @@ mod tests {
 
     /// Build a small but structurally valid FITS file: header blocks plus a
     /// 16x16 unsigned-16 image, sized so `NAXIS1`/`NAXIS2` and the data agree.
-    fn build_fits(extra: &[(&str, &str)]) -> Vec<u8> {
+    pub(crate) fn build_fits(extra: &[(&str, &str)]) -> Vec<u8> {
         let overrides: HashMap<&str, &str> = extra.iter().copied().collect();
         let mut cards: Vec<(&str, &str)> = vec![
             ("SIMPLE", "T"),

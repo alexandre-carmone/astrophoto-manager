@@ -18,6 +18,11 @@ services:
       # Optional: a read-only drop folder to scan from (use /import as the
       # scan path in the UI).
       # - ${ASTRO_IMPORT_PATH:-./import}:/import:ro
+      # Optional: a deeper ASTAP star index (d50, h17, h18) kept on the NAS
+      # rather than baked into the image — d50 alone unpacks to 1.8 GB. Only
+      # needed for very narrow fields; the bundled d05 handles ordinary
+      # deep-sky framing. Uncomment this and ASTRO_ASTAP_INDEX_DIR below.
+      # - ${ASTAP_INDEX_PATH:-./astap-index}:/opt/astap-index:ro
 
     environment:
       ASTRO_HTTP_ADDR: 0.0.0.0:8090
@@ -25,6 +30,15 @@ services:
       ASTRO_MAX_UPLOAD_MIB: ${ASTRO_MAX_UPLOAD_MIB:-512}
       # Leave unset to use every core; NAS CPUs are usually happier capped.
       ASTRO_CPU_WORKERS: ${ASTRO_CPU_WORKERS:-2}
+      # Plate solving fills in coordinates for lights whose header has none.
+      # Turning it off costs only that: header coordinates and object
+      # identification keep working either way.
+      ASTRO_SOLVE_ENABLED: ${ASTRO_SOLVE_ENABLED:-true}
+      ASTRO_SOLVE_TIMEOUT_S: ${ASTRO_SOLVE_TIMEOUT_S:-60}
+      # All-sky solving for frames with no pointing at all. Minutes per frame,
+      # so it is opt-in.
+      ASTRO_SOLVE_BLIND: ${ASTRO_SOLVE_BLIND:-false}
+      # ASTRO_ASTAP_INDEX_DIR: /opt/astap-index
       RUST_LOG: ${RUST_LOG:-astro_server=info,tower_http=warn}
       TZ: ${TZ:-Europe/Paris}
 

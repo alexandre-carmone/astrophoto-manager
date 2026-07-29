@@ -30,6 +30,7 @@ use wasm_bindgen::prelude::Closure;
 
 use crate::api;
 use crate::components::common::{Field, Load, bump_revision, fetch_into};
+use crate::components::fields::SessionFields;
 
 /// The optional facts a user can assert about an import, overriding the headers.
 ///
@@ -306,6 +307,7 @@ fn SessionDetail(id: i64, selected: RwSignal<Option<i64>>) -> impl IntoView {
                     <>
                         <SessionHeader id=id session=s.clone() />
                         <AddFrames session_id=id session=s />
+                        <SessionFields session_id=id />
                         <SessionFrames session_id=id />
                     </>
                 }.into_any(),

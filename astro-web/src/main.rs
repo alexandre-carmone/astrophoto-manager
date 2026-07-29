@@ -93,6 +93,7 @@ fn Header(overview: RwSignal<Load<serde_json::Value>>, tab: RwSignal<Tab>) -> im
                             let lights = api::i(&v, "lights").unwrap_or(0);
                             let review = api::i(&v, "needs_review").unwrap_or(0);
                             let pending = api::i(&v, "thumbs_pending").unwrap_or(0);
+                            let identify = api::i(&v, "suggestions_open").unwrap_or(0);
                             view! {
                                 <span class="badge">{lights}" lights"</span>
                                 <span class="badge">{api::format_duration(integration)}" total"</span>
@@ -104,6 +105,11 @@ fn Header(overview: RwSignal<Load<serde_json::Value>>, tab: RwSignal<Tab>) -> im
                                 {(pending > 0).then(|| view! {
                                     <span class="badge text-state-info border-border-base">
                                         {pending}" processing"
+                                    </span>
+                                })}
+                                {(identify > 0).then(|| view! {
+                                    <span class="badge text-state-info">
+                                        {identify}" to identify"
                                     </span>
                                 })}
                                 {(review > 0).then(|| view! {

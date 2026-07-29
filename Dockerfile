@@ -49,6 +49,57 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cp /src/target/release/astro-server /out/astro-server
 
 # ---------------------------------------------------------------------------
+# Stage 1b — the ASTAP plate solver and a star index.
+#
+# Neither is in the Debian repositories, so both are fetched here. Its own stage
+# so a slow or failing download cannot invalidate the Rust build cache.
+#
+# A failure is deliberately non-fatal. The server probes for the binary at
+# startup and skips solving when it is absent, which costs you solver-derived
+# coordinates and nothing else — header coordinates and field identification
+# work regardless. An image that cannot be built during someone else's outage
+# would be the worse failure.
+#
+# d05 (~100 MB packed, ~107 MB on disk) is the default because it is the
+# smallest database that still solves ordinary deep-sky fields: measured against
+# d50 on synthetic Tycho-2 fields from 3 degrees down to 0.4, it produced
+# identical solutions in the same time. d50 is 900 MB packed and 1.8 GB
+# unpacked, and h17/h18 are larger still — none of them belong in an image a NAS
+# re-pulls on every tag. Mount one instead and point ASTRO_ASTAP_INDEX_DIR at
+# it (see docker-compose.yml), or rebuild with --build-arg ASTAP_INDEX=d50.
+# ---------------------------------------------------------------------------
+FROM debian:bookworm-slim AS astap
+
+ARG TARGETARCH
+ARG ASTAP_INDEX=d05
+ARG ASTAP_BASE=https://sourceforge.net/projects/astap-program/files
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl unzip ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    mkdir -p /opt/astap; \
+    case "${TARGETARCH}" in \
+      amd64) arch=amd64 ;; \
+      arm64) arch=aarch64 ;; \
+      arm)   arch=armhf ;; \
+      *) echo "no ASTAP build for ${TARGETARCH}; continuing without it" >&2; arch= ;; \
+    esac; \
+    if [ -n "${arch}" ]; then \
+      ( curl -sSfL --retry 3 -o /tmp/astap.zip \
+          "${ASTAP_BASE}/linux_installer/astap_command-line_version_Linux_${arch}.zip/download" \
+        && unzip -j -o /tmp/astap.zip -d /opt/astap \
+        && chmod +x /opt/astap/astap_cli \
+        && curl -sSfL --retry 3 -o /tmp/index.zip \
+          "${ASTAP_BASE}/star_databases/${ASTAP_INDEX}_star_database.zip/download" \
+        && unzip -o /tmp/index.zip -d /opt/astap \
+        && /opt/astap/astap_cli | head -1 ) \
+      || echo "ASTAP unavailable; the image will run without plate solving" >&2; \
+    fi; \
+    rm -f /tmp/astap.zip /tmp/index.zip
+
+# ---------------------------------------------------------------------------
 # Stage 2 — runtime. Nothing but glibc, the binary and the static bundle.
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
@@ -65,10 +116,13 @@ RUN groupadd --gid 1000 astro \
 WORKDIR /app
 COPY --from=builder /out/astro-server /app/astro-server
 COPY --from=builder /src/astro-web/dist /app/dist
+COPY --from=astap /opt/astap /opt/astap
 
 ENV ASTRO_HTTP_ADDR=0.0.0.0:8090 \
     ASTRO_LIBRARY_ROOT=/library \
     ASTRO_DIST_DIR=/app/dist \
+    ASTRO_ASTAP_BIN=/opt/astap/astap_cli \
+    ASTRO_ASTAP_INDEX_DIR=/opt/astap \
     RUST_LOG=astro_server=info,tower_http=warn
 
 RUN mkdir -p /library && chown -R astro:astro /library /app

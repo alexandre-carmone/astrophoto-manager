@@ -155,6 +155,34 @@ pub fn format_exposure(seconds: f64) -> String {
     }
 }
 
+/// `00h42m44s +41°16'09"` — the form every planetarium and catalogue prints, and
+/// therefore the only form worth showing next to a plate solve.
+pub fn format_ra_dec(ra_deg: f64, dec_deg: f64) -> String {
+    // Round to whole seconds *first*, then split. Rounding each field on its own
+    // lets 59.7 seconds print as "60", which is the classic way sexagesimal
+    // formatting goes wrong.
+    let ra_secs = (ra_deg.rem_euclid(360.0) / 15.0 * 3600.0).round() as i64 % 86_400;
+    let (h, m, s) = (ra_secs / 3600, (ra_secs % 3600) / 60, ra_secs % 60);
+
+    let sign = if dec_deg < 0.0 { '-' } else { '+' };
+    let dec_secs = (dec_deg.abs() * 3600.0).round() as i64;
+    let (d, am, asec) = (dec_secs / 3600, (dec_secs % 3600) / 60, dec_secs % 60);
+
+    format!("{h:02}h{m:02}m{s:02}s {sign}{d:02}°{am:02}'{asec:02}\"")
+}
+
+/// How much a frame's coordinates can be trusted, in words.
+pub fn coord_source_label(coord_source: &str, solver: Option<&str>) -> &'static str {
+    match (coord_source, solver) {
+        ("wcs", Some("astap")) => "plate solve (ASTAP)",
+        ("wcs", _) => "plate solve (header)",
+        ("radec", _) => "mount RA/DEC",
+        ("objct", _) => "OBJCTRA/OBJCTDEC",
+        ("user", _) => "set by hand",
+        _ => "unknown",
+    }
+}
+
 pub fn format_bytes(bytes: f64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut v = bytes;
@@ -214,6 +242,29 @@ mod tests {
         assert_eq!(format_exposure(2.5), "2.5s");
         assert_eq!(format_exposure(300.0), "5m");
         assert_eq!(format_exposure(90.0), "90s");
+    }
+
+    #[test]
+    fn coordinates_print_the_way_a_catalogue_prints_them() {
+        // M 31.
+        assert_eq!(format_ra_dec(10.6847, 41.2687), "00h42m44s +41°16'07\"");
+        // A negative declination keeps its sign on the whole value, not just
+        // the degrees field.
+        assert_eq!(format_ra_dec(83.8221, -5.3911), "05h35m17s -05°23'28\"");
+        // RA wraps rather than printing 24h.
+        assert_eq!(format_ra_dec(360.0, 0.0), "00h00m00s +00°00'00\"");
+        assert_eq!(format_ra_dec(-1.0, 0.0), "23h56m00s +00°00'00\"");
+        // A value that rounds up through a whole minute carries instead of
+        // printing a 60 in the seconds field.
+        assert_eq!(format_ra_dec(359.9999, 89.99999), "00h00m00s +90°00'00\"");
+    }
+
+    #[test]
+    fn the_coordinate_source_says_who_produced_it() {
+        assert_eq!(coord_source_label("wcs", Some("astap")), "plate solve (ASTAP)");
+        assert_eq!(coord_source_label("wcs", Some("header")), "plate solve (header)");
+        assert_eq!(coord_source_label("radec", None), "mount RA/DEC");
+        assert_eq!(coord_source_label("none", None), "unknown");
     }
 
     #[test]
