@@ -14,7 +14,7 @@ services:
     volumes:
       # The managed library: database, FITS tree, thumbnails. Point this at a
       # NAS share with room to grow — it holds every ingested frame.
-      - ${ASTRO_LIBRARY_PATH:-./library}:/library
+      - /mnt/user/astrophoto/:/library
       # Optional: a read-only drop folder to scan from (use /import as the
       # scan path in the UI).
       # - ${ASTRO_IMPORT_PATH:-./import}:/import:ro
