@@ -25,6 +25,7 @@ mod frameset;
 mod identify;
 mod ingest;
 mod library;
+mod masterimport;
 mod matcher;
 mod resolve;
 mod solver;

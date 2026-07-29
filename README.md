@@ -87,6 +87,27 @@ data/darks/ASI2600MM-Pro/b1x1_g100_o30/300s_m10C/…   ← reusable
 data/darks/session/2026-07-25/ASI178MM/…             ← that night only
 ```
 
+**Importing a master you already have** — a session's Masters panel takes a
+master dark, bias, flat or dark-flat that was built somewhere else — Siril, WBPP,
+N.I.N.A., or a dark library from three seasons ago — and files it exactly like
+one built here. Give it a path on the server (preferred: a 32-bit master is
+easily a quarter of a gigabyte) or upload it. From then on nothing downstream can
+tell the difference; `built_by` records where it came from.
+
+Three things are asked rather than guessed, because no header answers them
+reliably: which **type** it is (`Master Dark`, `MASTERFLAT` and the plain names
+are all read, so this is usually blank), whether its **bias has already been
+subtracted** — which is the only thing that decides whether it may be scaled to
+another exposure — and which **session** it belongs to, which is the point.
+
+A master whose signature matches no light is the failure mode worth naming: the
+matcher's lookup simply returns nothing, and the result is a file that visibly
+imported and silently never calibrates anything. So a master with no `INSTRUME`
+is **refused** rather than filed under "Unknown camera", and every import counts
+the lights that share its signature and says so. Missing `GAIN`, missing
+`FILTER`, an unknown frame count — each comes back as a warning next to the
+imported file rather than as silence.
+
 **Mosaics** — every light belongs to a panel; a simple target just has one. The
 panel number is read from `OBJECT`, which is where capture software records it:
 the KStars mosaic tool writes `M 31-2`, N.I.N.A.'s framing wizard writes

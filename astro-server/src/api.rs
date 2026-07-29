@@ -21,7 +21,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::{calibratejob, identify, ingest, matcher, stackjob, trash};
+use crate::{calibratejob, identify, ingest, masterimport, matcher, stackjob, trash};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -64,6 +64,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/calibration/stack", post(start_stack))
         .route("/api/calibration/stack/preview", post(preview_stack))
         .route("/api/calibration/masters", get(list_masters))
+        // Static segments before `:id`, and both are POST-free on the `:id`
+        // route, so there is no ambiguity for the router to resolve.
+        .route("/api/calibration/masters/import", post(import_master))
+        .route("/api/calibration/masters/import-path", post(import_master_path))
         .route(
             "/api/calibration/masters/:id",
             axum::routing::patch(patch_master).delete(delete_master),
@@ -702,7 +706,11 @@ const SESSION_DERIVED: &str = "
      WHERE f.session_id = s.id AND f.deleted_at IS NULL AND f.frame_type='darkflat') AS darkflat_count,
     (SELECT COALESCE(SUM(f.exposure_s),0) FROM frames f
      WHERE f.session_id = s.id AND f.deleted_at IS NULL
-       AND f.frame_type='light' AND f.is_rejected = 0) AS kept_exposure_s
+       AND f.frame_type='light' AND f.is_rejected = 0) AS kept_exposure_s,
+    -- Masters are not frames and have no `deleted_at`; a retired one is still
+    -- held by the session and still blocks deleting it, so it counts here.
+    (SELECT COUNT(*) FROM calibration_masters m
+     WHERE m.session_id = s.id) AS master_count
 ";
 
 async fn list_sessions(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
@@ -760,9 +768,32 @@ async fn get_session(
     .fetch_all(&state.db.read)
     .await?;
 
+    // Masters the session owns. Unlike frames these are not counted anywhere in
+    // `SESSION_DERIVED`, because a session usually has a handful and each one is
+    // worth naming: which flat, from which train, built by what.
+    let masters = sqlx::query(
+        "SELECT m.id, m.master_type, m.name, m.built_by, m.exposure_s, m.set_temp_c,
+                m.bin_x, m.bin_y, m.source_frame_count, m.is_bias_subtracted,
+                m.is_scalable, m.is_retired, m.content_hash, m.created_at,
+                m.obs_start_utc, m.width_px, m.height_px,
+                c.name AS camera_name, f.name AS filter_name, t.name AS train_name,
+                (SELECT COUNT(*) FROM calibrated_frame_masters cm
+                  WHERE cm.master_id = m.id) AS used_by_count
+         FROM calibration_masters m
+         JOIN      cameras        c ON c.id = m.camera_id
+         LEFT JOIN filters        f ON f.id = m.filter_id
+         LEFT JOIN optical_trains t ON t.id = m.optical_train_id
+         WHERE m.session_id = ?
+         ORDER BY m.is_retired, m.master_type, m.created_at DESC",
+    )
+    .bind(id)
+    .fetch_all(&state.db.read)
+    .await?;
+
     if let Some(obj) = session.as_object_mut() {
         obj.insert("trains".into(), Value::Array(rows_to_json(trains)));
         obj.insert("targets".into(), Value::Array(rows_to_json(targets)));
+        obj.insert("masters".into(), Value::Array(rows_to_json(masters)));
     }
     Ok(Json(session))
 }
@@ -880,7 +911,17 @@ async fn delete_session(
             .fetch_one(&state.db.read)
             .await?;
 
-    if frames > 0 || groups > 0 {
+    // `calibration_masters.session_id` declares no ON DELETE action, so a
+    // session holding one cannot be deleted at all — SQLite would refuse with a
+    // bare constraint violation. Counting them here turns that into the same
+    // actionable sentence the frames get.
+    let masters: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM calibration_masters WHERE session_id = ?")
+            .bind(id)
+            .fetch_one(&state.db.read)
+            .await?;
+
+    if frames > 0 || groups > 0 || masters > 0 {
         let mut parts = Vec::new();
         if frames > 0 {
             parts.push(format!(
@@ -892,6 +933,12 @@ async fn delete_session(
             parts.push(format!(
                 "{groups} calibration group{}",
                 if groups == 1 { "" } else { "s" }
+            ));
+        }
+        if masters > 0 {
+            parts.push(format!(
+                "{masters} master{}",
+                if masters == 1 { "" } else { "s" }
             ));
         }
         return Err(ApiError::Conflict(format!(
@@ -1795,6 +1842,13 @@ struct MasterPatch {
     name: Option<String>,
     notes: Option<String>,
     is_retired: Option<bool>,
+    /// Move the master into a session, or a negative id to detach it from every
+    /// session and make it a library-wide master again.
+    ///
+    /// A sentinel rather than a nullable field because `null` and "absent" are
+    /// the same value in a JSON patch, and the two mean opposite things here:
+    /// leave it alone, versus clear it.
+    session_id: Option<i64>,
 }
 
 async fn patch_master(
@@ -1802,16 +1856,32 @@ async fn patch_master(
     Path(id): Path<i64>,
     Json(patch): Json<MasterPatch>,
 ) -> ApiResult<Json<Value>> {
+    if let Some(session_id) = patch.session_id.filter(|v| *v >= 0) {
+        let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM sessions WHERE id = ?")
+            .bind(session_id)
+            .fetch_optional(&state.db.read)
+            .await?;
+        if exists.is_none() {
+            return Err(ApiError::not_found("session"));
+        }
+    }
+
     let row = sqlx::query(
         "UPDATE calibration_masters
-            SET name       = COALESCE(?, name),
-                notes      = COALESCE(?, notes),
-                is_retired = COALESCE(?, is_retired)
-          WHERE id = ? RETURNING *",
+            SET name       = COALESCE(?1, name),
+                notes      = COALESCE(?2, notes),
+                is_retired = COALESCE(?3, is_retired),
+                session_id = CASE
+                                WHEN ?4 IS NULL THEN session_id
+                                WHEN ?4 < 0     THEN NULL
+                                ELSE ?4
+                             END
+          WHERE id = ?5 RETURNING *",
     )
     .bind(patch.name)
     .bind(patch.notes)
     .bind(patch.is_retired.map(|v| v as i64))
+    .bind(patch.session_id)
     .bind(id)
     .fetch_optional(&state.db.write)
     .await?
@@ -1857,6 +1927,172 @@ async fn delete_master(
     let _ = tokio::fs::remove_file(state.config.library_root.join(&path)).await;
 
     Ok(Json(json!({ "deleted": id })))
+}
+
+// ── Importing a master someone else built ────────────────────────────────────
+
+/// Turn one file's outcome into the shape the frontend lists.
+///
+/// Deliberately the same envelope the uploader uses — `file` plus `outcome` plus
+/// a human sentence — so the session view renders both with one component.
+fn master_result(filename: &str, outcome: Result<masterimport::Outcome, anyhow::Error>) -> Value {
+    match outcome {
+        Ok(masterimport::Outcome::Imported {
+            master_id,
+            master_type,
+            warnings,
+        }) => json!({
+            "file": filename,
+            "outcome": "imported",
+            "master_id": master_id,
+            "master_type": master_type,
+            "warnings": warnings,
+        }),
+        Ok(masterimport::Outcome::Duplicate {
+            master_id,
+            master_type,
+            attached_to_session,
+        }) => json!({
+            "file": filename,
+            "outcome": "duplicate",
+            "master_id": master_id,
+            "master_type": master_type,
+            "detail": if attached_to_session {
+                "already in the library; attached to this session"
+            } else {
+                "already in the library"
+            },
+        }),
+        // The refusals this path makes are all things the user can act on — the
+        // wrong kind of file, a missing camera, an impossible combination — so
+        // the sentence goes through verbatim rather than becoming a 500.
+        Err(e) => json!({
+            "file": filename,
+            "outcome": "failed",
+            "detail": format!("{e:#}"),
+        }),
+    }
+}
+
+/// Upload one or more already-built masters.
+///
+/// Assertions ride on the query string for the same reason the frame uploader's
+/// do: a browser sends multipart parts in DOM order, so a field placed after the
+/// files would arrive after they had already been imported.
+async fn import_master(
+    State(state): State<AppState>,
+    Query(req): Query<masterimport::MasterImport>,
+    mut multipart: Multipart,
+) -> ApiResult<Json<Value>> {
+    req.validate()
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    let staging = state.config.staging_dir();
+    tokio::fs::create_dir_all(&staging)
+        .await
+        .map_err(|e| ApiError::Internal(e.into()))?;
+
+    let mut results = Vec::new();
+
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("malformed upload: {e}")))?
+    {
+        let filename = field
+            .file_name()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "master.fits".to_string());
+
+        let staged = staging.join(format!("{}.master", uuid::Uuid::new_v4()));
+        let mut file = tokio::fs::File::create(&staged)
+            .await
+            .map_err(|e| ApiError::Internal(e.into()))?;
+
+        let mut written = 0usize;
+        let limit = state.config.max_upload_bytes();
+        let mut too_big = false;
+        while let Some(chunk) = field
+            .chunk()
+            .await
+            .map_err(|e| ApiError::bad_request(format!("upload interrupted: {e}")))?
+        {
+            written += chunk.len();
+            if written > limit {
+                too_big = true;
+                break;
+            }
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| ApiError::Internal(e.into()))?;
+        }
+        file.flush().await.ok();
+        drop(file);
+
+        if too_big {
+            tokio::fs::remove_file(&staged).await.ok();
+            results.push(json!({
+                "file": filename,
+                "outcome": "failed",
+                // Masters are the largest files in the library — a 32-bit 60 MP
+                // master is a quarter of a gigabyte — so this limit is the one
+                // most likely to be hit, and the message names the way round it.
+                "detail": format!(
+                    "exceeds the {} MiB upload limit; import it by server path instead",
+                    state.config.max_upload_mib
+                ),
+            }));
+            continue;
+        }
+
+        let outcome = masterimport::import(&state, &staged, &filename, &req).await;
+        tokio::fs::remove_file(&staged).await.ok();
+        results.push(master_result(&filename, outcome));
+    }
+
+    if results.is_empty() {
+        return Err(ApiError::bad_request("no file was uploaded"));
+    }
+    Ok(Json(json!({ "results": results })))
+}
+
+#[derive(Deserialize)]
+struct MasterImportPath {
+    /// A single file on the server. Masters are big enough that a browser upload
+    /// is the slow path, and the folder scan already established that pointing
+    /// the server at its own filesystem is how bulk work gets done here.
+    path: String,
+    #[serde(flatten)]
+    req: masterimport::MasterImport,
+}
+
+async fn import_master_path(
+    State(state): State<AppState>,
+    Json(body): Json<MasterImportPath>,
+) -> ApiResult<Json<Value>> {
+    body.req
+        .validate()
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    let source = PathBuf::from(&body.path);
+    let meta = tokio::fs::metadata(&source)
+        .await
+        .map_err(|_| ApiError::bad_request(format!("{} cannot be read", body.path)))?;
+    if meta.is_dir() {
+        return Err(ApiError::bad_request(format!(
+            "{} is a folder. Import masters one file at a time — each one needs its own \
+             answer about whether its bias has been subtracted.",
+            body.path
+        )));
+    }
+
+    let filename = source
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| body.path.clone());
+
+    let outcome = masterimport::import(&state, &source, &filename, &body.req).await;
+    Ok(Json(json!({ "results": [master_result(&filename, outcome)] })))
 }
 
 async fn master_file(
@@ -2205,4 +2441,18 @@ async fn search_catalog(
         .await
         .map_err(ApiError::Internal)?;
     Ok(Json(hits))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Axum builds its route table eagerly and panics on an overlap, so simply
+    /// constructing the router is the test. Worth having: the master routes put
+    /// two static segments — `import`, `import-path` — where `:id` also matches,
+    /// and that resolves in matchit rather than anywhere visible in this file.
+    #[test]
+    fn every_route_can_coexist() {
+        let _: Router<AppState> = router();
+    }
 }

@@ -210,6 +210,7 @@ where
     let trains = api::i(&session, "train_count").unwrap_or(0);
     let kept = api::f(&session, "kept_exposure_s").unwrap_or(0.0);
     let site = api::opt_s(&session, "site_name");
+    let master_count = api::i(&session, "master_count").unwrap_or(0);
 
     let counts = [
         ("lights", api::i(&session, "light_count").unwrap_or(0)),
@@ -236,11 +237,18 @@ where
                 {site.map(|s| format!(" · {s}"))}
             </div>
 
-            {(frames > 0).then(|| view! {
+            {(frames > 0 || master_count > 0).then(|| view! {
                 <div class="mt-sp-3 flex flex-wrap gap-sp-1">
                     {counts.iter().filter(|(_, n)| *n > 0).map(|(label, n)| view! {
                         <span class="badge font-mono">{*n}" "{*label}</span>
                     }).collect_view()}
+                    // Set apart from the frame counts, because a master is not a
+                    // frame the session holds — it is a file the session uses.
+                    {(master_count > 0).then(|| view! {
+                        <span class="badge font-mono text-accent">
+                            {master_count}" master"{if master_count == 1 { "" } else { "s" }}
+                        </span>
+                    })}
                 </div>
             })}
 
@@ -304,7 +312,8 @@ fn SessionDetail(id: i64, selected: RwSignal<Option<i64>>) -> impl IntoView {
                 Load::Ready(s) => view! {
                     <>
                         <SessionHeader id=id session=s.clone() />
-                        <AddFrames session_id=id session=s />
+                        <AddFrames session_id=id session=s.clone() />
+                        <SessionMasters session_id=id session=s />
                         <SessionFields session_id=id />
                         <SessionFrames session_id=id />
                     </>
@@ -923,6 +932,544 @@ fn JobItems(job_id: i64) -> impl IntoView {
                 }.into_any(),
             })}
         </div>
+    }
+}
+
+// ── Masters the session owns ─────────────────────────────────────────────────
+
+/// What the user asserts about a master that was built somewhere else.
+///
+/// Everything here is optional except by implication: the type is read from
+/// `IMAGETYP` when the stacking tool wrote one, and the two flags default to the
+/// safe answer. They are separate signals rather than a form struct so the two
+/// entry points — a server path and a browser upload — apply identically, the
+/// same way [`Overrides`] is shared by the scan and the uploader.
+#[derive(Clone, Copy)]
+struct MasterForm {
+    /// Empty means "read it from the header".
+    master_type: RwSignal<String>,
+    bias_subtracted: RwSignal<bool>,
+    scalable: RwSignal<bool>,
+    frames: RwSignal<String>,
+    built_by: RwSignal<String>,
+    name: RwSignal<String>,
+    notes: RwSignal<String>,
+}
+
+impl MasterForm {
+    fn new() -> Self {
+        MasterForm {
+            master_type: RwSignal::new(String::new()),
+            bias_subtracted: RwSignal::new(false),
+            scalable: RwSignal::new(false),
+            frames: RwSignal::new(String::new()),
+            built_by: RwSignal::new(String::new()),
+            name: RwSignal::new(String::new()),
+            notes: RwSignal::new(String::new()),
+        }
+    }
+
+    /// Scaling is only legal once the bias is gone, and only for a dark. The
+    /// server refuses the other combinations outright, so the checkbox is
+    /// disabled rather than allowed to produce a rejection.
+    fn scalable_allowed(self) -> bool {
+        self.bias_subtracted.get() && matches!(self.master_type.get().as_str(), "" | "dark")
+    }
+
+    fn is_scalable(self) -> bool {
+        self.scalable.get() && self.scalable_allowed()
+    }
+
+    fn to_json(self, session_id: i64) -> Value {
+        let mut map = serde_json::Map::new();
+        map.insert("session_id".into(), json!(session_id));
+        map.insert("is_bias_subtracted".into(), json!(self.bias_subtracted.get()));
+        map.insert("is_scalable".into(), json!(self.is_scalable()));
+        let kind = self.master_type.get();
+        if !kind.is_empty() {
+            map.insert("master_type".into(), json!(kind));
+        }
+        for (key, value) in [
+            ("name", self.name.get()),
+            ("notes", self.notes.get()),
+            ("built_by", self.built_by.get()),
+        ] {
+            if !value.trim().is_empty() {
+                map.insert(key.into(), json!(value.trim()));
+            }
+        }
+        if let Ok(n) = self.frames.get().trim().parse::<i64>() {
+            map.insert("source_frame_count".into(), json!(n));
+        }
+        Value::Object(map)
+    }
+
+    fn to_query(self, session_id: i64) -> String {
+        let mut parts = vec![
+            format!("session_id={session_id}"),
+            format!("is_bias_subtracted={}", self.bias_subtracted.get()),
+            format!("is_scalable={}", self.is_scalable()),
+        ];
+        let kind = self.master_type.get();
+        if !kind.is_empty() {
+            parts.push(format!("master_type={kind}"));
+        }
+        for (key, value) in [
+            ("name", self.name.get()),
+            ("notes", self.notes.get()),
+            ("built_by", self.built_by.get()),
+        ] {
+            if !value.trim().is_empty() {
+                parts.push(format!("{key}={}", encode(value.trim())));
+            }
+        }
+        if let Ok(n) = self.frames.get().trim().parse::<i64>() {
+            parts.push(format!("source_frame_count={n}"));
+        }
+        format!("?{}", parts.join("&"))
+    }
+}
+
+/// A one-line description of a master, from the fields that decide whether it
+/// will be chosen.
+fn master_summary(m: &Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(e) = api::f(m, "exposure_s").filter(|e| *e > 0.0) {
+        parts.push(api::format_exposure(e));
+    }
+    if let Some(t) = api::f(m, "set_temp_c") {
+        parts.push(format!("{t:.0} °C"));
+    }
+    if let Some(f) = api::opt_s(m, "filter_name") {
+        parts.push(f);
+    }
+    let (bx, by) = (
+        api::i(m, "bin_x").unwrap_or(1),
+        api::i(m, "bin_y").unwrap_or(1),
+    );
+    parts.push(format!("bin {bx}×{by}"));
+    parts.join(" · ")
+}
+
+/// The masters this session owns, and the form that adds one.
+///
+/// Masters get their own panel rather than joining the frame list because they
+/// are not frames: they never went through the ingest, they are not in the
+/// trash, and what a user has to say about one — has its bias been removed? may
+/// it be scaled? — has no equivalent for a light.
+#[component]
+fn SessionMasters(session_id: i64, session: Value) -> impl IntoView {
+    let form = MasterForm::new();
+    let path = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let results = RwSignal::new(Vec::<Value>::new());
+    let show_form = RwSignal::new(false);
+
+    let masters: Vec<Value> = session
+        .get("masters")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let has_any = !masters.is_empty();
+
+    let import_path = move |_| {
+        let p = path.get().trim().to_string();
+        if p.is_empty() {
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        results.set(Vec::new());
+        let mut body = form.to_json(session_id);
+        if let Some(map) = body.as_object_mut() {
+            map.insert("path".into(), json!(p));
+        }
+        leptos::task::spawn_local(async move {
+            let outcome =
+                api::post_json::<Value>("/api/calibration/masters/import-path", &body).await;
+            busy.set(false);
+            match outcome {
+                Ok(v) => {
+                    results.set(
+                        v.get("results")
+                            .and_then(|r| r.as_array())
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                    path.set(String::new());
+                    bump_revision();
+                }
+                Err(e) => error.set(Some(e)),
+            }
+        });
+    };
+
+    let upload_files = move |files: web_sys::FileList| {
+        let data = match web_sys::FormData::new() {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        for i in 0..files.length() {
+            if let Some(file) = files.get(i) {
+                let _ = data.append_with_blob_and_filename("files", &file, &file.name());
+            }
+        }
+        busy.set(true);
+        error.set(None);
+        results.set(Vec::new());
+
+        // Same reasoning as the frame uploader: a browser sends multipart parts
+        // in DOM order, so anything after the files would arrive too late.
+        let url = format!(
+            "/api/calibration/masters/import{}",
+            form.to_query(session_id)
+        );
+        leptos::task::spawn_local(async move {
+            let sent = match gloo_net::http::Request::post(&url).body(data) {
+                Ok(req) => req.send().await.map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            busy.set(false);
+            match sent {
+                Ok(resp) => {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        results.set(
+                            v.get("results")
+                                .and_then(|r| r.as_array())
+                                .cloned()
+                                .unwrap_or_default(),
+                        );
+                    }
+                    bump_revision();
+                }
+                Err(e) => error.set(Some(e)),
+            }
+        });
+    };
+
+    let detach = move |id: i64| {
+        error.set(None);
+        leptos::task::spawn_local(async move {
+            // A negative id detaches. The master and its file stay: it becomes a
+            // library-wide master again, which is what a reusable dark library
+            // wants, and is not the same as deleting it.
+            let body = json!({ "session_id": -1 });
+            match api::patch_json::<Value>(&format!("/api/calibration/masters/{id}"), &body).await {
+                Ok(_) => bump_revision(),
+                Err(e) => error.set(Some(e)),
+            }
+        });
+    };
+
+    view! {
+        <section class="panel p-sp-4 space-y-sp-4">
+            <div class="flex items-baseline gap-sp-3">
+                <h2 class="section-title">"Masters"</h2>
+                <p class="text-xs text-text-faint flex-1">
+                    "Already-built master darks, flats and bias — from Siril, WBPP, NINA or an \
+                     older season. They calibrate this session's lights exactly like a master \
+                     built here would."
+                </p>
+                <button class="btn shrink-0" on:click=move |_| show_form.update(|v| *v = !*v)>
+                    {move || if show_form.get() { "Cancel" } else { "Add a master" }}
+                </button>
+            </div>
+
+            {move || error.get().map(|e| view! {
+                <div class="text-sm text-state-err">{e}</div>
+            })}
+
+            {move || show_form.get().then(|| view! {
+                <div class="border border-border-base rounded-lg p-sp-4 space-y-sp-4">
+                    <div class="grid gap-sp-4" style="grid-template-columns: 1fr 1fr">
+                        <div>
+                            <label class="text-xs text-text-muted mb-sp-1 block">"Type"</label>
+                            <select
+                                class="input"
+                                prop:value=move || form.master_type.get()
+                                on:change=move |ev| form.master_type.set(event_target_value(&ev))
+                            >
+                                <option value="">"Read it from the header"</option>
+                                <option value="dark">"Master dark"</option>
+                                <option value="bias">"Master bias"</option>
+                                <option value="flat">"Master flat"</option>
+                                <option value="darkflat">"Master dark-flat"</option>
+                            </select>
+                            <p class="mt-sp-1 text-xs text-text-faint">
+                                <span class="font-mono">"Master Dark"</span>", "
+                                <span class="font-mono">"MASTERFLAT"</span>" and the plain type \
+                                 names are all understood. Choose one when the header says \
+                                 nothing useful."
+                            </p>
+                        </div>
+
+                        <div>
+                            <label class="text-xs text-text-muted mb-sp-1 block">
+                                "Frames stacked into it"
+                            </label>
+                            <input
+                                class="input"
+                                type="number"
+                                min="1"
+                                placeholder="from the header, if it recorded one"
+                                prop:value=move || form.frames.get()
+                                on:input=move |ev| form.frames.set(event_target_value(&ev))
+                            />
+                            <p class="mt-sp-1 text-xs text-text-faint">
+                                "The matcher scores a master with an unknown count as a thin set, \
+                                 so it is worth filling in when the header lost it."
+                            </p>
+                        </div>
+                    </div>
+
+                    <label class="flex items-start gap-sp-2 cursor-pointer">
+                        <input
+                            type="checkbox"
+                            class="mt-[3px]"
+                            prop:checked=move || form.bias_subtracted.get()
+                            on:change=move |ev| form.bias_subtracted.set(event_target_checked(&ev))
+                        />
+                        <span class="text-sm text-text-dim">
+                            "Its bias has already been subtracted"
+                            <span class="block text-xs text-text-faint">
+                                "Nothing in a FITS header records this reliably, so only you know. \
+                                 Most tools do subtract the bias when building a master dark; \
+                                 leave it off if you are not sure, since the only thing it \
+                                 unlocks is exposure scaling."
+                            </span>
+                        </span>
+                    </label>
+
+                    <label class=move || format!(
+                        "flex items-start gap-sp-2 {}",
+                        if form.scalable_allowed() { "cursor-pointer" } else { "opacity-50" }
+                    )>
+                        <input
+                            type="checkbox"
+                            class="mt-[3px]"
+                            disabled=move || !form.scalable_allowed()
+                            prop:checked=move || form.is_scalable()
+                            on:change=move |ev| form.scalable.set(event_target_checked(&ev))
+                        />
+                        <span class="text-sm text-text-dim">
+                            "It may be scaled to other exposures"
+                            <span class="block text-xs text-text-faint">
+                                "Darks only, and only once the bias is gone: scaling a master that \
+                                 still holds its bias pedestal scales the pedestal too, which \
+                                 produces a plausible frame rather than an error."
+                            </span>
+                        </span>
+                    </label>
+
+                    <div class="grid gap-sp-4" style="grid-template-columns: 1fr 1fr">
+                        <div>
+                            <label class="text-xs text-text-muted mb-sp-1 block">"Name"</label>
+                            <input
+                                class="input"
+                                placeholder="optional — e.g. 300s dark library 2026"
+                                prop:value=move || form.name.get()
+                                on:input=move |ev| form.name.set(event_target_value(&ev))
+                            />
+                        </div>
+                        <div>
+                            <label class="text-xs text-text-muted mb-sp-1 block">"Built by"</label>
+                            <input
+                                class="input"
+                                placeholder="siril, pixinsight, wbpp, nina…"
+                                prop:value=move || form.built_by.get()
+                                on:input=move |ev| form.built_by.set(event_target_value(&ev))
+                            />
+                        </div>
+                    </div>
+
+                    <div>
+                        <label class="text-xs text-text-muted mb-sp-1 block">"Notes"</label>
+                        <textarea
+                            class="input min-h-[54px]"
+                            placeholder="anything worth remembering about how it was built"
+                            prop:value=move || form.notes.get()
+                            on:input=move |ev| form.notes.set(event_target_value(&ev))
+                        />
+                    </div>
+
+                    <div class="border-t border-border-base pt-sp-3">
+                        <label class="text-xs text-text-muted mb-sp-1 block">
+                            "Path to the file on the server"
+                        </label>
+                        <div class="flex gap-sp-2">
+                            <input
+                                class="input"
+                                placeholder="/home/you/Masters/master_dark_300s.fit"
+                                prop:value=move || path.get()
+                                on:input=move |ev| path.set(event_target_value(&ev))
+                            />
+                            <button
+                                class="btn btn--primary shrink-0"
+                                disabled=move || busy.get() || path.get().trim().is_empty()
+                                on:click=import_path
+                            >{move || if busy.get() { "Importing…" } else { "Import" }}</button>
+                        </div>
+                        <p class="mt-sp-1 text-xs text-text-faint">
+                            "The file is copied into the library and your original is left where \
+                             it is. Prefer this to the uploader — a 32-bit master is easily a \
+                             quarter of a gigabyte."
+                        </p>
+                    </div>
+
+                    <div>
+                        <label class="text-xs text-text-muted mb-sp-1 block">"Or upload it"</label>
+                        <label class="btn inline-flex cursor-pointer">
+                            "Choose files"
+                            <input
+                                type="file" multiple accept=".fits,.fit,.fts" class="hidden"
+                                on:change=move |ev| {
+                                    let input: web_sys::HtmlInputElement = event_target(&ev);
+                                    if let Some(files) = input.files() {
+                                        upload_files(files);
+                                    }
+                                }
+                            />
+                        </label>
+                    </div>
+                </div>
+            })}
+
+            {move || {
+                let list = results.get();
+                (!list.is_empty()).then(|| view! {
+                    <div class="space-y-sp-2">
+                        {list.iter().map(|r| {
+                            let outcome = api::s(r, "outcome");
+                            let color = match outcome.as_str() {
+                                "imported" => "text-state-ok",
+                                "duplicate" => "text-text-muted",
+                                _ => "text-state-err",
+                            };
+                            let detail = api::opt_s(r, "detail");
+                            // Warnings are the point of the import report: none
+                            // of them stop the master being filed, and every one
+                            // of them is a reason it might never be chosen.
+                            let warnings: Vec<String> = r.get("warnings")
+                                .and_then(|w| w.as_array())
+                                .map(|w| w.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                                .unwrap_or_default();
+                            view! {
+                                <div class="text-sm">
+                                    <div class="flex items-baseline gap-sp-2">
+                                        <span class=format!("badge {color}")>{outcome}</span>
+                                        <span class="text-text-dim truncate">{api::s(r, "file")}</span>
+                                        {detail.map(|d| view! {
+                                            <span class="text-xs text-text-faint">{d}</span>
+                                        })}
+                                    </div>
+                                    {(!warnings.is_empty()).then(|| view! {
+                                        <ul class="mt-sp-1 ml-sp-4 space-y-sp-1">
+                                            {warnings.iter().map(|w| view! {
+                                                <li class="text-xs text-state-warn">"— "{w.clone()}</li>
+                                            }).collect_view()}
+                                        </ul>
+                                    })}
+                                </div>
+                            }
+                        }).collect_view()}
+                    </div>
+                })
+            }}
+
+            {if !has_any {
+                view! {
+                    <div class="text-sm text-text-faint">
+                        "None yet. This session's lights will be calibrated with whatever the \
+                         matcher finds elsewhere in the library."
+                    </div>
+                }.into_any()
+            } else {
+                view! {
+                    <div class="grid gap-sp-3"
+                         style="grid-template-columns: repeat(auto-fill, minmax(300px, 1fr))">
+                        {masters.iter().map(|m| {
+                            let id = api::i(m, "id").unwrap_or(0);
+                            let kind = api::s(m, "master_type");
+                            let name = api::opt_s(m, "name");
+                            let retired = api::b(m, "is_retired");
+                            let hash = api::s(m, "content_hash");
+                            let used_by = api::i(m, "used_by_count").unwrap_or(0);
+                            let sources = api::i(m, "source_frame_count");
+                            let built_by = api::s(m, "built_by");
+                            let summary = master_summary(m);
+                            let train = api::opt_s(m, "train_name");
+                            let bias_subtracted = api::b(m, "is_bias_subtracted");
+                            let scalable = api::b(m, "is_scalable");
+
+                            view! {
+                                <div class=format!("panel p-sp-3 {}",
+                                    if retired { "opacity-50" } else { "" })>
+                                    <div class="flex items-start gap-sp-3">
+                                        // Keyed by content hash like a frame's,
+                                        // so a master flat's dust motes are
+                                        // visible without opening the file.
+                                        <img
+                                            class="w-[64px] h-[64px] object-cover rounded shrink-0 bg-surface-sunk"
+                                            src=format!("/api/thumb/{hash}")
+                                            alt=""
+                                            loading="lazy"
+                                        />
+                                        <div class="min-w-0 flex-1">
+                                            <div class="flex items-center justify-between gap-sp-2">
+                                                <span class="text-sm text-text truncate">
+                                                    {name.unwrap_or_else(|| format!("Master {kind}"))}
+                                                </span>
+                                                <span class="badge text-accent shrink-0">{kind}</span>
+                                            </div>
+                                            <div class="mt-sp-1 text-xs text-text-muted truncate">
+                                                {summary}
+                                            </div>
+                                            <div class="text-xs text-text-faint truncate">
+                                                {train.unwrap_or_else(|| api::s(m, "camera_name"))}
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    <div class="mt-sp-2 flex flex-wrap gap-sp-1">
+                                        {sources.map(|n| view! { <span class="badge">{n}" frames"</span> })}
+                                        {bias_subtracted.then(|| view! {
+                                            <span class="badge text-state-ok">"bias subtracted"</span>
+                                        })}
+                                        {scalable.then(|| view! {
+                                            <span class="badge text-state-ok">"scalable"</span>
+                                        })}
+                                        {retired.then(|| view! {
+                                            <span class="badge text-state-warn">"retired"</span>
+                                        })}
+                                    </div>
+
+                                    <div class="mt-sp-2 text-xs text-text-muted">
+                                        {if used_by > 0 {
+                                            format!("used by {used_by} calibrated frames")
+                                        } else {
+                                            "not used yet".to_string()
+                                        }}
+                                        " · "{built_by}
+                                    </div>
+
+                                    <div class="mt-sp-3 flex items-center gap-sp-2">
+                                        <a class="btn" href=format!("/api/calibration/masters/{id}/file")
+                                           download=true>"Download"</a>
+                                        <button
+                                            class="btn ml-auto"
+                                            title="keep the master in the library, but stop it \
+                                                   belonging to this session"
+                                            on:click=move |_| detach(id)
+                                        >"Remove from session"</button>
+                                    </div>
+                                </div>
+                            }
+                        }).collect_view()}
+                    </div>
+                }.into_any()
+            }}
+        </section>
     }
 }
 
