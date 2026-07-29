@@ -290,7 +290,9 @@ pub async fn get_or_create_target(db: &Db, name: &TargetName, ra: Option<f64>, d
     .fetch_one(&db.write)
     .await
     .context("creating target")?;
-    Ok(row.get(0))
+    let id: i64 = row.get(0);
+    tracing::info!(target = %name.display, id, "new target");
+    Ok(id)
 }
 
 // ── Sessions ─────────────────────────────────────────────────────────────────
@@ -470,6 +472,7 @@ pub async fn get_or_create_camera(db: &Db, meta: &FrameMeta) -> Result<i64> {
         .bind(id)
         .execute(&db.write)
         .await?;
+    tracing::info!(camera = %name, id, "new camera");
     Ok(id)
 }
 
@@ -598,6 +601,7 @@ pub async fn get_or_create_filter(db: &Db, raw: Option<&str>) -> Result<i64> {
         .bind(id)
         .execute(&db.write)
         .await?;
+    tracing::info!(filter = raw, kind, id, "new filter");
     Ok(id)
 }
 
@@ -671,7 +675,11 @@ pub async fn get_or_create_train(
     .fetch_one(&db.write)
     .await
     .context("creating optical train")?;
-    Ok(row.get(0))
+    let id: i64 = row.get(0);
+    // Unconfirmed, and the key every flat attaches to: worth saying out loud, so
+    // a train duplicated by a header change is visible now and not in a month.
+    tracing::info!(train = %name, id, "new optical train (unconfirmed)");
+    Ok(id)
 }
 
 // ── Mosaic panels ────────────────────────────────────────────────────────────

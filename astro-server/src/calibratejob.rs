@@ -159,8 +159,6 @@ struct LightRow {
     target: Option<String>,
     panel_index: Option<i64>,
     session_id: Option<i64>,
-    session_site: Option<String>,
-    night_of: Option<String>,
     train: Option<String>,
     filter: Option<String>,
     already_calibrated: bool,
@@ -171,8 +169,7 @@ async fn load_lights(db: &Db, req: &CalibrateRequest) -> Result<Vec<LightRow>> {
         "SELECT f.id, f.path, f.width_px, f.height_px, f.exposure_s,
                 f.date_obs_utc, f.bayer_pattern, f.row_order, f.roi_x, f.roi_y,
                 f.gain, f.bin_x, f.bin_y, f.calib_sig,
-                t.name AS target, p.panel_index, s.night_of,
-                f.session_id, si.name AS session_site,
+                t.name AS target, p.panel_index, f.session_id,
                 ot.name AS train, fi.name AS filter,
                 EXISTS (SELECT 1 FROM calibrated_frames cf
                          WHERE cf.source_frame_id = f.id AND cf.is_superseded = 0)
@@ -180,8 +177,6 @@ async fn load_lights(db: &Db, req: &CalibrateRequest) -> Result<Vec<LightRow>> {
          FROM frames f
          LEFT JOIN targets        t  ON t.id  = f.target_id
          LEFT JOIN mosaic_panels  p  ON p.id  = f.panel_id
-         LEFT JOIN sessions       s  ON s.id  = f.session_id
-         LEFT JOIN sites          si ON si.id = s.site_id
          LEFT JOIN optical_trains ot ON ot.id = f.optical_train_id
          LEFT JOIN filters        fi ON fi.id = f.filter_id
          WHERE f.frame_type = 'light' AND f.deleted_at IS NULL
@@ -254,8 +249,6 @@ async fn load_lights(db: &Db, req: &CalibrateRequest) -> Result<Vec<LightRow>> {
             target: r.get("target"),
             panel_index: r.get("panel_index"),
             session_id: r.get("session_id"),
-            session_site: r.get("session_site"),
-            night_of: r.get("night_of"),
             train: r.get("train"),
             filter: r.get("filter"),
             already_calibrated: r.get::<i64, _>("already_calibrated") == 1,
@@ -604,8 +597,6 @@ async fn calibrate_one(
         target: light.target.clone(),
         panel_index: light.panel_index,
         session_id: light.session_id,
-        session_site: light.session_site.clone(),
-        night_of: light.night_of.clone(),
         train: light.train.clone(),
         filter: light.filter.clone(),
         camera: String::new(), // unused by the light branch

@@ -10,22 +10,29 @@
 //! ├── quarantine/<job>/…              materialized but later failed
 //! ├── thumbs/<ab>/<hash>.jpg          fanned out by the first two hex chars
 //! └── data/
-//!     ├── sessions/<night>-<site>-<id>/
+//!     ├── sessions/<id>/
 //!     │   ├── lights/<target>/p<NN>/<train>/<filter>/…
 //!     │   ├── flats/<train>/<filter>/…
 //!     │   ├── darkflats/<train>/<filter>/…
 //!     │   ├── darks/<camera>/<sig>/<exp>s[_<temp>C]/…
 //!     │   └── bias/<camera>/<sig>/…
 //!     ├── masters/{dark,bias,flat,darkflat}/<camera-or-train>/…
-//!     └── calibrated/sessions/<night>-<site>-<id>/lights/<target>/p<NN>/<train>/<filter>/…
+//!     └── calibrated/sessions/<id>/lights/<target>/p<NN>/<train>/<filter>/…
 //! ```
 //!
 //! Every acquired frame lives under the session it was shot in — one night, one
 //! directory, calibration included. That makes a session a self-contained unit
 //! on disk: it can be copied to a stacking machine, archived or handed to
 //! somebody else whole, and what a night actually produced is legible from the
-//! tree without opening the database. The session's own night and site are in
-//! the directory name, so the date does not repeat further down the path.
+//! tree without opening the database. The session already fixes the night, so
+//! no date repeats further down the path.
+//!
+//! The directory is the session id and nothing else. A night and a site are
+//! things you retype — a date entered a day off, a site renamed — and anything
+//! editable in the directory name would turn a metadata correction into a bulk
+//! move of every file the session owns. The id never changes, so the only thing
+//! that relocates a frame is being reassigned to a different session, which is
+//! genuinely a different place for it to live.
 //!
 //! Masters are the exception, and stay in `masters/`: one master dark is built
 //! from, and used by, many sessions, so it belongs to none of them.
@@ -53,13 +60,9 @@ pub struct PathParts {
     pub target: Option<String>,
     pub panel_index: Option<i64>,
     /// The session this frame belongs to. Every path starts from it, so a frame
-    /// reassigned to another session is a frame that has to move.
+    /// reassigned to another session is a frame that has to move — and it is
+    /// the only edit that moves one.
     pub session_id: Option<i64>,
-    /// Name of the session's site, for the human-readable half of the session
-    /// directory. Purely decorative — the id is what makes the name unique.
-    pub session_site: Option<String>,
-    /// Local civil date of the session, `YYYY-MM-DD`.
-    pub night_of: Option<String>,
     pub train: Option<String>,
     pub filter: Option<String>,
     pub camera: String,
@@ -137,24 +140,17 @@ pub fn frame_path(p: &PathParts) -> PathBuf {
     path
 }
 
-/// The directory name for a session: `<night>-<site>-<id>`.
+/// The directory name for a session: its id, and nothing that can be retyped.
 ///
-/// The night and the site are what a human recognises a session by; the id is
-/// what makes the name unique, because two rigs at the same site on the same
-/// night are two sessions and must not share a directory. Renaming a site
-/// therefore changes where its frames live — see `relocate_session` on the API
-/// side, which is what keeps the tree and the database agreeing about it.
+/// See the module docs — the id is the whole point. What the session *is* (its
+/// night, its site, its name) lives in the database, where correcting it costs
+/// an `UPDATE` rather than a walk over every file the session owns.
 pub fn session_dir(p: &PathParts) -> String {
-    let night = p
-        .night_of
-        .clone()
-        .unwrap_or_else(|| date_only(&p.date_obs_utc));
-    let site = slug(p.session_site.as_deref().unwrap_or("unknown-site"));
     match p.session_id {
-        Some(id) => format!("{}-{}-{}", slug(&night), site, id),
+        Some(id) => id.to_string(),
         // Nothing in the pipeline files a frame without a session, but a path
         // helper that can panic or collide on one is worse than a bucket.
-        None => format!("{}-{}-unassigned", slug(&night), site),
+        None => "unassigned".to_string(),
     }
 }
 
@@ -237,6 +233,7 @@ pub fn relocate(root: &Path, old_relative: &str, new_relative: &Path) -> Result<
     fs::rename(&from, &to)
         .with_context(|| format!("moving {} to {}", from.display(), to.display()))?;
     prune_empty_parents(root, old_relative);
+    tracing::debug!(from = old_relative, to = %new_relative.display(), "moved a file inside the library");
     Ok(true)
 }
 
@@ -349,10 +346,6 @@ fn timestamp_slug(iso: &str) -> String {
     }
 }
 
-fn date_only(iso: &str) -> String {
-    iso.split('T').next().unwrap_or("unknown").to_string()
-}
-
 // ── Materializing files ──────────────────────────────────────────────────────
 
 /// Outcome of moving a file into the library.
@@ -447,6 +440,7 @@ pub fn materialize(
     if delete_source {
         fs::remove_file(source).ok();
     }
+    tracing::debug!(path = %relative_dest.display(), "filed a frame");
     Ok(Materialized::Placed)
 }
 
@@ -467,6 +461,7 @@ pub fn quarantine(library_root: &Path, job_id: i64, relative_path: &Path) -> Res
         fs::create_dir_all(parent)?;
     }
     fs::rename(&from, &to).with_context(|| format!("quarantining {}", from.display()))?;
+    tracing::warn!(job_id, path = %relative_path.display(), "quarantined a file after a failed import");
     Ok(to)
 }
 
@@ -526,8 +521,6 @@ mod tests {
             target: Some("M 31".into()),
             panel_index: Some(0),
             session_id: Some(12),
-            session_site: Some("Balcon".into()),
-            night_of: Some("2026-07-25".into()),
             train: Some("Esprit100 + ASI2600MM".into()),
             filter: Some("Ha".into()),
             camera: "ZWO ASI2600MM Pro".into(),
@@ -556,7 +549,7 @@ mod tests {
         ] {
             let path = frame_path(&parts(ty));
             assert!(
-                path.starts_with("data/sessions/2026-07-25-balcon-12"),
+                path.starts_with("data/sessions/12/"),
                 "{ty:?} went to {path:?}"
             );
         }
@@ -569,30 +562,27 @@ mod tests {
         let p = frame_path(&parts(FrameType::Light));
         assert_eq!(
             p.to_str().unwrap(),
-            "data/sessions/2026-07-25-balcon-12/lights/m-31/p00/esprit100-asi2600mm/ha/\
+            "data/sessions/12/lights/m-31/p00/esprit100-asi2600mm/ha/\
              20260725-221403_300s_g100_abcdef01.fits"
         );
     }
 
     #[test]
-    fn two_sessions_on_one_night_do_not_share_a_directory() {
-        // Two rigs at the same site on the same night: the id is what keeps
-        // them apart, which is why it is in the name at all.
-        let mut a = parts(FrameType::Light);
-        let mut b = parts(FrameType::Light);
-        a.session_id = Some(12);
-        b.session_id = Some(13);
-        assert_ne!(session_dir(&a), session_dir(&b));
+    fn the_session_directory_is_the_id_alone() {
+        // Retyping a session's night, site or name must not move a single file:
+        // that is the whole reason the id is the only thing in the name.
+        let p = parts(FrameType::Light);
+        assert_eq!(session_dir(&p), "12");
+        let mut other = parts(FrameType::Light);
+        other.session_id = Some(13);
+        assert_ne!(session_dir(&p), session_dir(&other));
     }
 
     #[test]
-    fn a_session_with_no_night_or_site_still_gets_a_stable_directory() {
+    fn a_frame_with_no_session_still_gets_a_stable_directory() {
         let mut p = parts(FrameType::Light);
-        p.night_of = None;
-        p.session_site = None;
-        // Falls back to the frame's own observation date rather than inventing
-        // a bucket everything undated would pile into.
-        assert_eq!(session_dir(&p), "2026-07-25-unknown-site-12");
+        p.session_id = None;
+        assert_eq!(session_dir(&p), "unassigned");
     }
 
     #[test]
@@ -621,7 +611,7 @@ mod tests {
 
         assert_eq!(
             calibrated.to_str().unwrap(),
-            "data/calibrated/sessions/2026-07-25-balcon-12/lights/m-31/p00/esprit100-asi2600mm/ha/\
+            "data/calibrated/sessions/12/lights/m-31/p00/esprit100-asi2600mm/ha/\
              20260725-221403_300s_g100_cal_98765432.fits"
         );
         // Same directory structure below the two roots.
@@ -639,7 +629,7 @@ mod tests {
         let p = frame_path(&parts(FrameType::Dark));
         assert_eq!(
             p.to_str().unwrap(),
-            "data/sessions/2026-07-25-balcon-12/darks/zwo-asi2600mm-pro/b1x1_g100_o30/300s_m10C/\
+            "data/sessions/12/darks/zwo-asi2600mm-pro/b1x1_g100_o30/300s_m10C/\
              20260725-221403_abcdef01.fits"
         );
     }
@@ -675,7 +665,7 @@ mod tests {
         let p = frame_path(&parts(FrameType::Flat));
         let s = p.to_str().unwrap();
         assert!(
-            s.starts_with("data/sessions/2026-07-25-balcon-12/flats/esprit100-asi2600mm/ha/"),
+            s.starts_with("data/sessions/12/flats/esprit100-asi2600mm/ha/"),
             "{s}"
         );
         assert!(!s.contains("m-31"), "{s}");
@@ -701,7 +691,7 @@ mod tests {
         let path = frame_path(&p);
         assert_eq!(
             path.to_str().unwrap(),
-            "data/sessions/2026-07-25-balcon-12/lights/unsorted/p00/unknown-train/none/\
+            "data/sessions/12/lights/unsorted/p00/unknown-train/none/\
              20260725-221403_300s_g100_abcdef01.fits"
         );
     }

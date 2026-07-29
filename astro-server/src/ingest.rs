@@ -963,8 +963,6 @@ async fn process_file(
         target: resolved.target_name.clone(),
         panel_index: resolved.panel_index,
         session_id: Some(resolved.session_id),
-        session_site: resolved.session_site.clone(),
-        night_of: Some(resolved.night_of.clone()),
         train: resolved.train_name.clone(),
         filter: resolved.filter_name.clone(),
         camera: resolved.camera.name.clone(),
@@ -1123,11 +1121,6 @@ fn read_header(path: &Path, path_hint: &str) -> Result<(FrameMeta, Vec<fits::Car
 struct Resolved {
     camera: resolve::CameraInfo,
     session_id: i64,
-    /// The session's own site, not the frame's: the session directory is named
-    /// after the session, and a frame added to a session it disagrees with is
-    /// still filed with the rest of that session.
-    session_site: Option<String>,
-    night_of: String,
     /// The night this frame's own `DATE-OBS` puts it in, before any override.
     /// Only used to notice that a frame disagrees with the session it is being
     /// added to.
@@ -1177,38 +1170,16 @@ async fn resolve_context(
     let night_of = overrides.night_of.clone().unwrap_or(derived_night.clone());
 
     // A named session wins outright: no date is consulted, guessed or compared.
-    // The path still needs a date segment, so it borrows the session's night
-    // when the session has one and the frame's own otherwise — which is also
-    // what makes an undated session's first import file itself sensibly.
-    let (session_id, night_of) = match overrides.session_id {
+    // Nothing downstream needs the session's night either — the path is built
+    // from the session id — so this is only ever "which session", never "which
+    // date does that session imply".
+    let session_id = match overrides.session_id {
         Some(id) => {
-            let session_night: Option<String> =
-                sqlx::query_scalar("SELECT night_of FROM sessions WHERE id = ?")
-                    .bind(id)
-                    .fetch_optional(&db.read)
-                    .await?
-                    .flatten();
             resolve::touch_session(db, id, date_obs).await?;
-            (id, session_night.unwrap_or(night_of))
+            id
         }
-        None => (
-            resolve::get_or_create_session(db, &night_of, site_id, date_obs).await?,
-            night_of,
-        ),
+        None => resolve::get_or_create_session(db, &night_of, site_id, date_obs).await?,
     };
-
-    // Read back through the session rather than reusing `site_id`: when a
-    // session was named explicitly, its site is the one that names its
-    // directory, and it need not be the one this frame's header implies.
-    let session_site: Option<String> = sqlx::query_scalar(
-        "SELECT si.name FROM sessions s
-         LEFT JOIN sites si ON si.id = s.site_id
-         WHERE s.id = ?",
-    )
-    .bind(session_id)
-    .fetch_optional(&db.read)
-    .await?
-    .flatten();
 
     // Plate scale: prefer what a plate solve measured over what the header
     // claims the focal length is, because FOCALLEN is typically the nominal
@@ -1303,8 +1274,6 @@ async fn resolve_context(
     Ok(Resolved {
         camera,
         session_id,
-        session_site,
-        night_of,
         derived_night,
         train_id,
         train_name,
@@ -2232,8 +2201,7 @@ pub(crate) mod tests {
         assert!(row.get::<Option<i64>, _>(5).is_some(), "target not resolved");
 
         assert!(
-            path.starts_with("data/sessions/2026-07-25-")
-                && path.contains("/lights/m-31/p00/"),
+            path.starts_with("data/sessions/") && path.contains("/lights/m-31/p00/"),
             "unexpected path {path}"
         );
         assert!(h.state.config.library_root.join(&path).exists());

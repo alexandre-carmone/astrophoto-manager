@@ -99,12 +99,18 @@ night, one directory, calibration included — so a session is a self-contained
 unit that can be copied, archived or handed over whole:
 
 ```
-data/sessions/2026-07-25-balcon-12/
+data/sessions/12/
 ├── lights/m-31/p00/esprit100-asi2600mm/ha/…
 ├── flats/esprit100-asi2600mm/ha/…
 ├── darks/zwo-asi2600mm-pro/b1x1_g100_o30/300s_m10C/…
 └── bias/zwo-asi2600mm-pro/b1x1_g100_o30/…
 ```
+
+The directory is the session **id** and nothing else. A night typed a day off or
+a site renamed is then an `UPDATE`, not a walk over every file the session owns;
+the only edit that ever moves a frame is reassigning it to a different session.
+What the session *is* — its night, its site, its name — lives in the database
+and in the UI.
 
 Reusability is a property of the *group*, not of the tree: a cooled dark stays
 in the session directory it was shot in while its group spans every night that
