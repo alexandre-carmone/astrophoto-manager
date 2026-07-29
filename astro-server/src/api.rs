@@ -9,8 +9,8 @@ use std::path::PathBuf;
 
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::{StatusCode, header};
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::stream::Stream;
@@ -43,9 +43,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route(
             "/api/sessions/:id",
-            get(get_session)
-                .patch(patch_session)
-                .delete(delete_session),
+            get(get_session).patch(patch_session).delete(delete_session),
         )
         .route("/api/sites", get(list_sites).post(create_site))
         .route("/api/equipment", get(list_equipment))
@@ -53,7 +51,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/trains", get(list_trains))
         .route("/api/trains/:id", axum::routing::patch(patch_train))
         .route("/api/trains/:id/merge", post(merge_trains))
-        .route("/api/trains/:id/events", get(list_train_events).post(create_train_event))
+        .route(
+            "/api/trains/:id/events",
+            get(list_train_events).post(create_train_event),
+        )
         .route("/api/train-events/:id", delete(delete_train_event))
         .route("/api/calibration/groups", get(list_calibration_groups))
         .route("/api/calibration/match", post(run_match))
@@ -67,7 +68,10 @@ pub fn router() -> Router<AppState> {
         // Static segments before `:id`, and both are POST-free on the `:id`
         // route, so there is no ambiguity for the router to resolve.
         .route("/api/calibration/masters/import", post(import_master))
-        .route("/api/calibration/masters/import-path", post(import_master_path))
+        .route(
+            "/api/calibration/masters/import-path",
+            post(import_master_path),
+        )
         .route(
             "/api/calibration/masters/:id",
             axum::routing::patch(patch_master).delete(delete_master),
@@ -217,8 +221,7 @@ async fn list_frames(
         where_parts.push("needs_review = 1".into());
     }
     if let Some(search) = &q.search {
-        where_parts
-            .push("(target_name LIKE ? OR object_text LIKE ? OR path LIKE ?)".into());
+        where_parts.push("(target_name LIKE ? OR object_text LIKE ? OR path LIKE ?)".into());
         let pattern = format!("%{search}%");
         binds.push(json!(pattern.clone()));
         binds.push(json!(pattern.clone()));
@@ -307,15 +310,17 @@ fn bind_json_row<'a>(
 }
 
 async fn get_frame(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
-    let row = sqlx::query("SELECT *,
+    let row = sqlx::query(
+        "SELECT *,
                 (SELECT id FROM calibrated_frames cf
                   WHERE cf.source_frame_id = v_frames_full.id AND cf.is_superseded = 0)
                   AS calibrated_id
-         FROM v_frames_full WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&state.db.read)
-        .await?
-        .ok_or_else(|| ApiError::not_found("frame"))?;
+         FROM v_frames_full WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.db.read)
+    .await?
+    .ok_or_else(|| ApiError::not_found("frame"))?;
     Ok(Json(row_to_json(&row)))
 }
 
@@ -383,7 +388,9 @@ async fn patch_frame(
     if classification_changed {
         // The canonical path is derived from exactly these fields, so the file
         // has to follow them.
-        relocate_frame(&state, id).await.map_err(ApiError::Internal)?;
+        relocate_frame(&state, id)
+            .await
+            .map_err(ApiError::Internal)?;
         // What a frame may be calibrated with depends on its session, filter and
         // train, so a correction to any of them invalidates its assignments.
         matcher::run(&state.db, None)
@@ -460,7 +467,6 @@ pub(crate) async fn relocate_frame(state: &AppState, id: i64) -> anyhow::Result<
     }
     Ok(())
 }
-
 
 // ── Trash ────────────────────────────────────────────────────────────────────
 
@@ -731,10 +737,7 @@ async fn list_sessions(State(state): State<AppState>) -> ApiResult<Json<Vec<Valu
 }
 
 /// One session, with the facts its frames imply rather than only what it stores.
-async fn get_session(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-) -> ApiResult<Json<Value>> {
+async fn get_session(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
     let row = sqlx::query(&format!(
         "SELECT s.*, {SESSION_DERIVED}
          FROM sessions s LEFT JOIN sites si ON si.id = s.site_id
@@ -799,7 +802,7 @@ async fn get_session(
     Ok(Json(session))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct SessionPatch {
     pub name: Option<String>,
     pub night_of: Option<String>,
@@ -812,6 +815,12 @@ pub struct SessionPatch {
     pub notes: Option<String>,
     pub site_id: Option<i64>,
     pub is_confirmed: Option<bool>,
+}
+
+/// A field the user cleared is a field with no value, not a field holding "".
+fn blank_to_null(v: String) -> Option<String> {
+    let trimmed = v.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 async fn patch_session(
@@ -830,8 +839,12 @@ async fn patch_session(
             }
         };
     }
-    set!(p.name, "name = ?");
-    set!(p.night_of, "night_of = ?");
+    // The edit form always sends every text field, so "I cleared this box"
+    // arrives as an empty string. Storing it verbatim would make the session
+    // claim a night that is no night at all, and every frame would then disagree
+    // with it; blank means "no value", so it is stored as one.
+    set!(p.name.map(blank_to_null), "name = ?");
+    set!(p.night_of.map(blank_to_null), "night_of = ?");
     set!(p.bortle, "bortle = ?");
     set!(p.sqm, "sqm = ?");
     set!(p.seeing_arcsec, "seeing_arcsec = ?");
@@ -877,10 +890,10 @@ async fn create_session(
         "INSERT INTO sessions (name, night_of, site_id, notes, is_confirmed)
          VALUES (?, ?, ?, ?, 1) RETURNING *",
     )
-    .bind(&s.name)
-    .bind(&s.night_of)
+    .bind(s.name.and_then(blank_to_null))
+    .bind(s.night_of.and_then(blank_to_null))
     .bind(s.site_id)
-    .bind(&s.notes)
+    .bind(s.notes.and_then(blank_to_null))
     .fetch_one(&state.db.write)
     .await?;
     Ok((StatusCode::CREATED, Json(row_to_json(&row))))
@@ -1095,7 +1108,9 @@ async fn patch_camera(
     if let Some(now_cooled) = p.is_cooled {
         if (now_cooled as i64) != previously_cooled {
             regroup_darks(&state, id, now_cooled).await?;
-            matcher::run(&state.db, None).await.map_err(ApiError::Internal)?;
+            matcher::run(&state.db, None)
+                .await
+                .map_err(ApiError::Internal)?;
         }
     }
 
@@ -1215,10 +1230,7 @@ async fn patch_train(
         };
     }
     set!(p.name, "name = ?");
-    set!(
-        p.effective_focal_length_mm,
-        "effective_focal_length_mm = ?"
-    );
+    set!(p.effective_focal_length_mm, "effective_focal_length_mm = ?");
     set!(p.mount_id, "mount_id = ?");
     set!(p.corrector_id, "corrector_id = ?");
     set!(p.filter_wheel_id, "filter_wheel_id = ?");
@@ -1333,7 +1345,9 @@ async fn create_train_event(
     .await?;
 
     // Flat validity just changed; recompute rather than leave stale matches.
-    matcher::run(&state.db, None).await.map_err(ApiError::Internal)?;
+    matcher::run(&state.db, None)
+        .await
+        .map_err(ApiError::Internal)?;
     Ok(Json(row_to_json(&row)))
 }
 
@@ -1345,7 +1359,9 @@ async fn delete_train_event(
         .bind(id)
         .execute(&state.db.write)
         .await?;
-    matcher::run(&state.db, None).await.map_err(ApiError::Internal)?;
+    matcher::run(&state.db, None)
+        .await
+        .map_err(ApiError::Internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1640,9 +1656,14 @@ async fn upload(
             Ok(ingest::ItemOutcome::Held { reason }) => {
                 json!({ "file": filename, "outcome": "held", "detail": reason })
             }
-            Ok(ingest::ItemOutcome::Imported { frame_id }) => {
-                json!({ "file": filename, "outcome": "imported", "frame_id": frame_id })
-            }
+            // A warning rides along with the import rather than replacing it:
+            // the file is in, and the note says what was odd about it.
+            Ok(ingest::ItemOutcome::Imported { frame_id, warning }) => json!({
+                "file": filename,
+                "outcome": "imported",
+                "frame_id": frame_id,
+                "warning": warning,
+            }),
             Ok(ingest::ItemOutcome::Duplicate { frame_id }) => {
                 json!({ "file": filename, "outcome": "duplicate", "frame_id": frame_id })
             }
@@ -1901,12 +1922,11 @@ async fn delete_master(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    let used: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM calibrated_frame_masters WHERE master_id = ?",
-    )
-    .bind(id)
-    .fetch_one(&state.db.read)
-    .await?;
+    let used: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM calibrated_frame_masters WHERE master_id = ?")
+            .bind(id)
+            .fetch_one(&state.db.read)
+            .await?;
     if used > 0 {
         return Err(ApiError::Conflict(format!(
             "this master was used to calibrate {used} frame{}; retire it instead, so \
@@ -1915,10 +1935,11 @@ async fn delete_master(
         )));
     }
 
-    let path: Option<String> = sqlx::query_scalar("SELECT path FROM calibration_masters WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&state.db.read)
-        .await?;
+    let path: Option<String> =
+        sqlx::query_scalar("SELECT path FROM calibration_masters WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&state.db.read)
+            .await?;
     let path = path.ok_or_else(|| ApiError::not_found("master"))?;
 
     sqlx::query("DELETE FROM calibration_masters WHERE id = ?")
@@ -2095,7 +2116,9 @@ async fn import_master_path(
         .unwrap_or_else(|| body.path.clone());
 
     let outcome = masterimport::import(&state, &source, &filename, &body.req).await;
-    Ok(Json(json!({ "results": [master_result(&filename, outcome)] })))
+    Ok(Json(
+        json!({ "results": [master_result(&filename, outcome)] }),
+    ))
 }
 
 async fn master_file(
@@ -2126,7 +2149,11 @@ async fn start_calibrate(
             "nothing to calibrate: {} light{} already calibrated, {} still waiting on a \
              master that has not been stacked",
             plan.already_calibrated,
-            if plan.already_calibrated == 1 { " is" } else { "s are" },
+            if plan.already_calibrated == 1 {
+                " is"
+            } else {
+                "s are"
+            },
             plan.missing_masters,
         )));
     }
@@ -2218,7 +2245,10 @@ async fn serve_library_file(
     relative: String,
 ) -> Result<axum::response::Response, ApiError> {
     let path = std::path::Path::new(&relative);
-    if path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return Err(ApiError::bad_request("stored path is not library-relative"));
     }
@@ -2459,6 +2489,47 @@ mod tests {
         let _: Router<AppState> = router();
     }
 
+    /// The session edit form posts every field it holds, so a date box the user
+    /// cleared arrives as `""`. Stored verbatim it became a night no frame could
+    /// match, and the next import held every file it was given.
+    #[tokio::test]
+    async fn clearing_a_session_date_stores_no_date_rather_than_an_empty_one() {
+        let h = crate::ingest::tests::Harness::new().await;
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO sessions (night_of, name) VALUES ('2026-07-18', 'Nuit') RETURNING id",
+        )
+        .fetch_one(&h.state.db.write)
+        .await
+        .unwrap();
+
+        let _ = patch_session(
+            State(h.state.clone()),
+            Path(id),
+            Json(SessionPatch {
+                night_of: Some(String::new()),
+                ..SessionPatch::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let night: Option<String> =
+            sqlx::query_scalar("SELECT night_of FROM sessions WHERE id = ?")
+                .bind(id)
+                .fetch_one(&h.state.db.read)
+                .await
+                .unwrap();
+        assert_eq!(night, None, "a cleared date must be NULL, never \"\"");
+
+        // A field the form did not send is still left alone.
+        let name: Option<String> = sqlx::query_scalar("SELECT name FROM sessions WHERE id = ?")
+            .bind(id)
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+        assert_eq!(name.as_deref(), Some("Nuit"));
+    }
+
     /// Correcting a session's night is metadata, not a move: the directory is
     /// the session id, so a date typed a day off is an `UPDATE` and nothing on
     /// disk changes. The frames still have to be found where the database says
@@ -2494,11 +2565,13 @@ mod tests {
             "{before}"
         );
 
-        sqlx::query("UPDATE sessions SET night_of = '2026-07-26', name = 'Autre nuit' WHERE id = ?")
-            .bind(session_id)
-            .execute(&h.state.db.write)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE sessions SET night_of = '2026-07-26', name = 'Autre nuit' WHERE id = ?",
+        )
+        .bind(session_id)
+        .execute(&h.state.db.write)
+        .await
+        .unwrap();
         // The same call a session edit makes for every frame it touches.
         relocate_frame(&h.state, frame_id).await.unwrap();
 

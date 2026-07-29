@@ -46,7 +46,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::Db;
 use crate::frameset::MmapFrames;
-use crate::{ingest, library, matcher, AppState};
+use crate::{AppState, ingest, library, matcher};
 
 /// Bumped when the stacking arithmetic changes, so masters built by an older
 /// version are identifiable rather than silently mixed with new ones.
@@ -187,10 +187,14 @@ pub struct GroupPlan {
 /// The outcome of one group.
 #[derive(Debug)]
 pub enum StackOutcome {
-    Built { master_id: i64 },
+    Built {
+        master_id: i64,
+    },
     /// The identical master already exists. Not an error: the output is a pure
     /// function of the inputs, so re-running a stack is meant to be a no-op.
-    AlreadyBuilt { master_id: i64 },
+    AlreadyBuilt {
+        master_id: i64,
+    },
     Skipped(String),
 }
 
@@ -515,7 +519,11 @@ async fn run(
                     "{built} master{} built; {} calibration assignment{} updated",
                     if built == 1 { "" } else { "s" },
                     report.assignments_written,
-                    if report.assignments_written == 1 { "" } else { "s" }
+                    if report.assignments_written == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
                 ));
             }
             Err(e) => tracing::warn!(job_id, error = %e, "re-matching after stacking failed"),
@@ -525,7 +533,6 @@ async fn run(
     finish(&state, job_id, "done", note).await?;
     Ok(())
 }
-
 
 /// Stack exactly one group into a master.
 ///
@@ -604,13 +611,8 @@ pub async fn stack_group(
             &report,
             is_bias_subtracted,
         );
-        let (bytes, clamped) = fits::write_image(
-            set.width(),
-            set.height(),
-            &pixels,
-            params.output,
-            &cards,
-        )?;
+        let (bytes, clamped) =
+            fits::write_image(set.width(), set.height(), &pixels, params.output, &cards)?;
 
         Ok(BuiltMaster {
             content_hash: blake3::hash(&bytes).to_hex().to_string(),
@@ -726,7 +728,9 @@ pub async fn stack_group(
                     .bind(&built.content_hash)
                     .fetch_one(&state.db.read)
                     .await?;
-            return Ok(StackOutcome::AlreadyBuilt { master_id: existing });
+            return Ok(StackOutcome::AlreadyBuilt {
+                master_id: existing,
+            });
         }
     };
 
@@ -786,21 +790,25 @@ async fn resolve_bias(
     req: &StackRequest,
 ) -> Result<Option<BiasMaster>> {
     let row = match req.bias_master_id {
-        Some(id) => sqlx::query(
-            "SELECT path FROM calibration_masters
+        Some(id) => {
+            sqlx::query(
+                "SELECT path FROM calibration_masters
              WHERE id = ? AND master_type = 'bias'",
-        )
-        .bind(id)
-        .fetch_optional(&state.db.read)
-        .await?,
-        None => sqlx::query(
-            "SELECT path FROM calibration_masters
+            )
+            .bind(id)
+            .fetch_optional(&state.db.read)
+            .await?
+        }
+        None => {
+            sqlx::query(
+                "SELECT path FROM calibration_masters
              WHERE master_type = 'bias' AND is_retired = 0 AND calib_sig = ?
              ORDER BY COALESCE(obs_start_utc, created_at) DESC, id DESC LIMIT 1",
-        )
-        .bind(&plan.calib_sig)
-        .fetch_optional(&state.db.read)
-        .await?,
+            )
+            .bind(&plan.calib_sig)
+            .fetch_optional(&state.db.read)
+            .await?
+        }
     };
 
     let Some(row) = row else { return Ok(None) };
@@ -995,7 +1003,12 @@ async fn publish(state: &AppState, job_id: i64) {
     }
 }
 
-async fn finish(state: &AppState, job_id: i64, job_state: &str, note: Option<String>) -> Result<()> {
+async fn finish(
+    state: &AppState,
+    job_id: i64,
+    job_state: &str,
+    note: Option<String>,
+) -> Result<()> {
     sqlx::query(
         "UPDATE ingest_jobs SET state = ?, error = COALESCE(?, error),
             finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?",
@@ -1013,7 +1026,7 @@ async fn finish(state: &AppState, job_id: i64, job_state: &str, note: Option<Str
 mod tests {
     use super::*;
     use crate::calibratejob::{self, CalibrateRequest, CalibrateScope};
-    use crate::ingest::tests::{as_cards, Harness};
+    use crate::ingest::tests::{Harness, as_cards};
 
     /// A frame's cards. `kind` goes into IMAGETYP; everything else is what makes
     /// the ingest agree that these frames belong to one calibration group.
@@ -1141,19 +1154,32 @@ mod tests {
         let h = build_library().await;
 
         // 1. Bias first — the darks and flats are built on top of it.
-        let job = start(h.state.clone(), stack_all(&["bias"], false)).await.unwrap();
+        let job = start(h.state.clone(), stack_all(&["bias"], false))
+            .await
+            .unwrap();
         let p = h.await_job(job).await.unwrap();
-        assert_eq!((p.state.as_str(), p.imported, p.failed), ("done", 1, 0), "{p:?}");
+        assert_eq!(
+            (p.state.as_str(), p.imported, p.failed),
+            ("done", 1, 0),
+            "{p:?}"
+        );
         assert_eq!(p.kind, "stack");
 
         let job = start(h.state.clone(), stack_all(&["dark", "flat"], true))
             .await
             .unwrap();
         let p = h.await_job(job).await.unwrap();
-        assert_eq!((p.state.as_str(), p.imported, p.failed), ("done", 2, 0), "{p:?}");
+        assert_eq!(
+            (p.state.as_str(), p.imported, p.failed),
+            ("done", 2, 0),
+            "{p:?}"
+        );
 
         assert_eq!(h.count("SELECT COUNT(*) FROM calibration_masters").await, 3);
-        assert_eq!(h.count("SELECT COUNT(*) FROM master_source_frames").await, 15);
+        assert_eq!(
+            h.count("SELECT COUNT(*) FROM master_source_frames").await,
+            15
+        );
 
         // The physics the schema's CHECK also encodes: only a bias-subtracted
         // dark may be scaled.
@@ -1187,12 +1213,28 @@ mod tests {
 
         // Pixels: the master dark had its bias removed, so 100, not 600.
         let dark = read_master(&h, "dark").await;
-        assert!((dark.at(0, 0) - 100.0).abs() < 0.01, "master dark is {}", dark.at(0, 0));
+        assert!(
+            (dark.at(0, 0) - 100.0).abs() < 0.01,
+            "master dark is {}",
+            dark.at(0, 0)
+        );
         let bias = read_master(&h, "bias").await;
-        assert!((bias.at(0, 0) - 500.0).abs() < 0.01, "master bias is {}", bias.at(0, 0));
+        assert!(
+            (bias.at(0, 0) - 500.0).abs() < 0.01,
+            "master bias is {}",
+            bias.at(0, 0)
+        );
         let flat = read_master(&h, "flat").await;
-        assert!((flat.at(0, 0) - 20000.0).abs() < 0.01, "flat left is {}", flat.at(0, 0));
-        assert!((flat.at(15, 0) - 10000.0).abs() < 0.01, "flat right is {}", flat.at(15, 0));
+        assert!(
+            (flat.at(0, 0) - 20000.0).abs() < 0.01,
+            "flat left is {}",
+            flat.at(0, 0)
+        );
+        assert!(
+            (flat.at(15, 0) - 10000.0).abs() < 0.01,
+            "flat right is {}",
+            flat.at(15, 0)
+        );
 
         // `mean_level_adu` must be the real level, in the input's ADU: the flat
         // scorer compares it against the camera's full well, and a normalized
@@ -1203,7 +1245,10 @@ mod tests {
         .fetch_one(&h.state.db.read)
         .await
         .unwrap();
-        assert!((mean - 15000.0).abs() < 1.0, "flat mean_level_adu is {mean}");
+        assert!(
+            (mean - 15000.0).abs() < 1.0,
+            "flat mean_level_adu is {mean}"
+        );
 
         // Every master's signature must match some frame's generated column, or
         // the matcher's `WHERE calib_sig = ?` silently finds nothing and the
@@ -1220,10 +1265,8 @@ mod tests {
         // 2. Masters displace the raw groups automatically.
         crate::matcher::run(&h.state.db, None).await.unwrap();
         assert_eq!(
-            h.count(
-                "SELECT COUNT(*) FROM calibration_assignments WHERE master_id IS NOT NULL"
-            )
-            .await,
+            h.count("SELECT COUNT(*) FROM calibration_assignments WHERE master_id IS NOT NULL")
+                .await,
             3,
             "bias, dark and flat should all resolve to masters"
         );
@@ -1291,10 +1334,15 @@ mod tests {
 
         // 4. Rows, and the invariant the whole design rests on.
         assert_eq!(
-            h.count("SELECT COUNT(*) FROM calibrated_frames WHERE is_superseded = 0").await,
+            h.count("SELECT COUNT(*) FROM calibrated_frames WHERE is_superseded = 0")
+                .await,
             1
         );
-        assert_eq!(h.count("SELECT COUNT(*) FROM calibrated_frame_masters").await, 3);
+        assert_eq!(
+            h.count("SELECT COUNT(*) FROM calibrated_frame_masters")
+                .await,
+            3
+        );
         let after = std::fs::read(
             h.state.config.library_root.join(
                 sqlx::query_scalar::<_, String>(
@@ -1315,7 +1363,9 @@ mod tests {
         // what it already built instead of writing another copy. That only holds
         // because nothing in the written header reads the clock.
         let h = build_library().await;
-        let job = start(h.state.clone(), stack_all(&["bias"], false)).await.unwrap();
+        let job = start(h.state.clone(), stack_all(&["bias"], false))
+            .await
+            .unwrap();
         h.await_job(job).await.unwrap();
 
         let mut again = stack_all(&["bias"], false);
@@ -1337,7 +1387,9 @@ mod tests {
         let bias = plans.iter().find(|p| p.group_type == "bias").unwrap();
         assert!(!bias.eligible);
         assert!(
-            bias.warnings.iter().any(|w| w.contains("only 5 usable frames")),
+            bias.warnings
+                .iter()
+                .any(|w| w.contains("only 5 usable frames")),
             "{:?}",
             bias.warnings
         );
@@ -1371,7 +1423,11 @@ mod tests {
         req.min_frames = 1;
         let plans = preview(&h.state.db, &req).await.unwrap();
         let bias = plans.iter().find(|p| p.group_type == "bias").unwrap();
-        assert_eq!(bias.frame_ids.len(), 3, "trashed and rejected frames leaked in");
+        assert_eq!(
+            bias.frame_ids.len(),
+            3,
+            "trashed and rejected frames leaked in"
+        );
 
         // `calibration_groups.frame_count` is a counter the ingest never
         // decrements on trash, which is exactly why membership is recounted.
@@ -1383,7 +1439,8 @@ mod tests {
         let job = start(h.state.clone(), req).await.unwrap();
         h.await_job(job).await.unwrap();
         assert_eq!(
-            h.count("SELECT source_frame_count FROM calibration_masters").await,
+            h.count("SELECT source_frame_count FROM calibration_masters")
+                .await,
             3
         );
     }
@@ -1391,7 +1448,9 @@ mod tests {
     #[tokio::test]
     async fn a_dark_that_kept_its_bias_is_not_marked_scalable() {
         let h = build_library().await;
-        let job = start(h.state.clone(), stack_all(&["dark"], false)).await.unwrap();
+        let job = start(h.state.clone(), stack_all(&["dark"], false))
+            .await
+            .unwrap();
         h.await_job(job).await.unwrap();
 
         assert_eq!(
@@ -1404,13 +1463,19 @@ mod tests {
         );
         // And its pixels still hold the bias.
         let dark = read_master(&h, "dark").await;
-        assert!((dark.at(0, 0) - 600.0).abs() < 0.01, "master dark is {}", dark.at(0, 0));
+        assert!(
+            (dark.at(0, 0) - 600.0).abs() < 0.01,
+            "master dark is {}",
+            dark.at(0, 0)
+        );
     }
 
     #[tokio::test]
     async fn subtracting_a_bias_that_has_not_been_built_skips_rather_than_guesses() {
         let h = build_library().await;
-        let job = start(h.state.clone(), stack_all(&["dark"], true)).await.unwrap();
+        let job = start(h.state.clone(), stack_all(&["dark"], true))
+            .await
+            .unwrap();
         let p = h.await_job(job).await.unwrap();
         assert_eq!((p.imported, p.skipped, p.failed), (0, 1, 0), "{p:?}");
         assert_eq!(h.count("SELECT COUNT(*) FROM calibration_masters").await, 0);
@@ -1430,9 +1495,14 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!((plan.total_lights, plan.ready, plan.missing_masters), (1, 0, 1));
+        assert_eq!(
+            (plan.total_lights, plan.ready, plan.missing_masters),
+            (1, 0, 1)
+        );
         assert!(
-            plan.warnings.iter().any(|w| w.contains("has not been built")),
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("has not been built")),
             "{:?}",
             plan.warnings
         );
@@ -1441,9 +1511,13 @@ mod tests {
     #[tokio::test]
     async fn recalibrating_supersedes_rather_than_replaces() {
         let h = build_library().await;
-        let job = start(h.state.clone(), stack_all(&["bias"], false)).await.unwrap();
+        let job = start(h.state.clone(), stack_all(&["bias"], false))
+            .await
+            .unwrap();
         h.await_job(job).await.unwrap();
-        let job = start(h.state.clone(), stack_all(&["dark", "flat"], true)).await.unwrap();
+        let job = start(h.state.clone(), stack_all(&["dark", "flat"], true))
+            .await
+            .unwrap();
         h.await_job(job).await.unwrap();
         crate::matcher::run(&h.state.db, None).await.unwrap();
 
@@ -1458,7 +1532,9 @@ mod tests {
             ..CalibrateRequest::default()
         };
 
-        let job = calibratejob::start(h.state.clone(), request(0.0, false)).await.unwrap();
+        let job = calibratejob::start(h.state.clone(), request(0.0, false))
+            .await
+            .unwrap();
         h.await_job(job).await.unwrap();
 
         // Without `force`, an already-calibrated light is left alone.
@@ -1467,13 +1543,16 @@ mod tests {
         let p = h.await_job(job.unwrap()).await.unwrap();
         assert_eq!((p.imported, p.duplicates), (0, 1), "{p:?}");
 
-        let job = calibratejob::start(h.state.clone(), request(100.0, true)).await.unwrap();
+        let job = calibratejob::start(h.state.clone(), request(100.0, true))
+            .await
+            .unwrap();
         let p = h.await_job(job).await.unwrap();
         assert_eq!((p.imported, p.failed), (1, 0), "{p:?}");
 
         assert_eq!(h.count("SELECT COUNT(*) FROM calibrated_frames").await, 2);
         assert_eq!(
-            h.count("SELECT COUNT(*) FROM calibrated_frames WHERE is_superseded = 0").await,
+            h.count("SELECT COUNT(*) FROM calibrated_frames WHERE is_superseded = 0")
+                .await,
             1
         );
         // The live one is the new one.
@@ -1489,7 +1568,9 @@ mod tests {
     #[tokio::test]
     async fn cancelling_a_stack_leaves_no_master_row_and_no_file() {
         let h = build_library().await;
-        let job = start(h.state.clone(), stack_all(&["bias"], false)).await.unwrap();
+        let job = start(h.state.clone(), stack_all(&["bias"], false))
+            .await
+            .unwrap();
         h.state.ingest.cancel(job);
         let p = h.await_job(job).await.unwrap();
 
@@ -1502,14 +1583,19 @@ mod tests {
                 .flatten()
                 .filter(|e| e.file_type().is_file())
                 .collect();
-            assert!(files.is_empty(), "a partial master was left behind: {files:?}");
+            assert!(
+                files.is_empty(),
+                "a partial master was left behind: {files:?}"
+            );
         }
     }
 
     #[tokio::test]
     async fn a_master_records_how_it_was_built() {
         let h = build_library().await;
-        let job = start(h.state.clone(), stack_all(&["bias"], false)).await.unwrap();
+        let job = start(h.state.clone(), stack_all(&["bias"], false))
+            .await
+            .unwrap();
         h.await_job(job).await.unwrap();
 
         let row = sqlx::query(
@@ -1524,7 +1610,11 @@ mod tests {
         assert_eq!(row.get::<i64, _>(1), STACKER_VERSION);
         assert_eq!(row.get::<i64, _>(2), -32, "default output is 32-bit float");
         assert_eq!(row.get::<String, _>(3), "TOP-DOWN");
-        assert_eq!(row.get::<Option<String>, _>(4), None, "mono frames have no CFA");
+        assert_eq!(
+            row.get::<Option<String>, _>(4),
+            None,
+            "mono frames have no CFA"
+        );
         assert_eq!(row.get::<i64, _>(6), job);
         assert_eq!(row.get::<i64, _>(7), 5);
         let params: StackParams = serde_json::from_str(&row.get::<String, _>(5)).unwrap();
@@ -1533,10 +1623,10 @@ mod tests {
         // And the file says the same, so it stays readable outside this library.
         let master = read_master(&h, "bias").await;
         assert_eq!(master.spec.width, 16);
-        let path: String =
-            sqlx::query_scalar("SELECT path FROM calibration_masters").fetch_one(&h.state.db.read)
-                .await
-                .unwrap();
+        let path: String = sqlx::query_scalar("SELECT path FROM calibration_masters")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
         let bytes = std::fs::read(h.state.config.library_root.join(&path)).unwrap();
         let header = astro_core::fits::parse_header(&bytes).unwrap();
         assert_eq!(header.get("IMAGETYP"), Some("Master Bias"));

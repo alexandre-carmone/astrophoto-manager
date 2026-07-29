@@ -127,7 +127,7 @@ impl ImportOverrides {
         .bind(job_id)
         .fetch_optional(pool)
         .await;
-        match row {
+        let overrides = match row {
             Ok(Some(r)) => ImportOverrides {
                 target: r.get(0),
                 night_of: r.get(1),
@@ -137,12 +137,12 @@ impl ImportOverrides {
                 confirm_mismatch: r.get::<i64, _>(5) == 1,
                 // Round-trips through the same enum that wrote it, so a value
                 // the CHECK constraint would not admit cannot come back out.
-                frame_type: r
-                    .get::<Option<String>, _>(6)
-                    .and_then(|v| v.parse().ok()),
+                frame_type: r.get::<Option<String>, _>(6).and_then(|v| v.parse().ok()),
             },
             _ => ImportOverrides::default(),
-        }
+        };
+        tracing::info!(job_id, ?overrides, "import overrides for this job");
+        overrides
     }
 }
 
@@ -183,6 +183,12 @@ pub struct JobProgress {
     /// the confirmation dialog can say what the disagreement actually is rather
     /// than only how many files it affects.
     pub mismatches: Vec<Mismatch>,
+    /// Imported, but with something worth saying out loud — a frame from another
+    /// night than the session's. Counted separately from `imported` only for
+    /// display; these frames are in the library like any other.
+    pub warnings: i64,
+    /// The distinct reasons behind `warnings`, in the same shape as `mismatches`.
+    pub notices: Vec<Mismatch>,
     pub current_path: Option<String>,
     pub error: Option<String>,
 }
@@ -460,16 +466,53 @@ async fn backfill_session_night(state: &AppState, job_id: i64) -> Result<()> {
         return Ok(());
     };
 
-    sqlx::query(
-        "UPDATE sessions SET night_of = (
-             SELECT MIN(date(f.date_obs_utc)) FROM frames f
-             WHERE f.session_id = sessions.id AND f.deleted_at IS NULL)
-         WHERE id = ? AND night_of IS NULL",
+    // The date the frames imply is their *night* — local date of (observation −
+    // 12h) — not the UTC date printed on the earliest DATE-OBS. Storing the
+    // latter would make the session disagree with every frame of a night shot
+    // after midnight UTC, and since this value is then compared against each new
+    // frame's night, the whole rest of the session would be held. `night_of` is
+    // monotonic in the timestamp, so the earliest frame carries the earliest
+    // night.
+    let earliest: Option<String> = sqlx::query_scalar(
+        "SELECT MIN(date_obs_utc) FROM frames
+         WHERE session_id = ? AND deleted_at IS NULL",
     )
+    .bind(session_id)
+    .fetch_optional(&state.db.read)
+    .await?
+    .flatten();
+
+    let Some(observed) = earliest.and_then(|d| d.parse::<DateTime<Utc>>().ok()) else {
+        return Ok(());
+    };
+    let tz = session_timezone(state, session_id).await;
+
+    sqlx::query(
+        "UPDATE sessions SET night_of = ?
+         WHERE id = ? AND (night_of IS NULL OR trim(night_of) = '')",
+    )
+    .bind(resolve::night_of(observed, &tz))
     .bind(session_id)
     .execute(&state.db.write)
     .await?;
     Ok(())
+}
+
+/// The timezone a session's nights are reckoned in: its own site's, or the
+/// default site's when the session was created without one.
+async fn session_timezone(state: &AppState, session_id: i64) -> String {
+    let site_id: Option<i64> = sqlx::query_scalar("SELECT site_id FROM sessions WHERE id = ?")
+        .bind(session_id)
+        .fetch_optional(&state.db.read)
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    let site_id = match site_id {
+        Some(id) => id,
+        None => state.db.setting("default_site_id", 1i64).await,
+    };
+    resolve::site_timezone(&state.db.read, site_id).await
 }
 
 // ── Confirming what was held ─────────────────────────────────────────────────
@@ -656,16 +699,31 @@ fn discover(root: &Path, library_root: &Path) -> Result<Vec<PathBuf>> {
 /// What happened to one file.
 #[derive(Debug)]
 pub enum ItemOutcome {
-    Imported { frame_id: i64 },
-    Duplicate { frame_id: i64 },
+    Imported {
+        frame_id: i64,
+        /// Something the user should know about a frame that was nonetheless
+        /// imported — currently only "this is from another night than the
+        /// session you put it in".
+        warning: Option<String>,
+    },
+    Duplicate {
+        frame_id: i64,
+    },
     /// Deliberately not imported: a focus frame, an alignment exposure, a
     /// tile-compressed file we cannot read.
-    Skipped { reason: String },
+    Skipped {
+        reason: String,
+    },
     /// Parsed and resolved, but it disagrees with the session it was aimed at
     /// about the night or the optical train. Nothing has been written and the
     /// file is still where it was; the user is being asked first.
-    Held { reason: String },
-    Failed { stage: &'static str, error: String },
+    Held {
+        reason: String,
+    },
+    Failed {
+        stage: &'static str,
+        error: String,
+    },
 }
 
 impl ItemOutcome {
@@ -690,9 +748,10 @@ async fn record_outcome(
 ) -> Result<()> {
     let (item_state, frame_id, stage, error) = match outcome {
         Ok(o) => match o {
-            ItemOutcome::Imported { frame_id } | ItemOutcome::Duplicate { frame_id } => {
-                (o.state(), Some(*frame_id), None, None)
+            ItemOutcome::Imported { frame_id, warning } => {
+                (o.state(), Some(*frame_id), None, warning.clone())
             }
+            ItemOutcome::Duplicate { frame_id } => (o.state(), Some(*frame_id), None, None),
             ItemOutcome::Skipped { reason } | ItemOutcome::Held { reason } => {
                 (o.state(), None, None, Some(reason.clone()))
             }
@@ -702,6 +761,15 @@ async fn record_outcome(
         },
         Err(e) => ("failed", None, Some("unknown"), Some(e.to_string())),
     };
+
+    tracing::info!(
+        job_id,
+        path = %source.display(),
+        outcome = item_state,
+        frame_id = ?frame_id,
+        detail = error.as_deref().unwrap_or(""),
+        "ingest item settled"
+    );
 
     sqlx::query(
         "INSERT INTO ingest_items (job_id, source_path, state, frame_id, stage_failed, error, attempts)
@@ -728,8 +796,23 @@ async fn record_outcome(
         "held" => "held",
         _ => "failed",
     };
+    // A warned import counts in both: it is an import like any other, and the
+    // warning is a second, independent thing to report.
+    let warned = matches!(
+        outcome,
+        Ok(ItemOutcome::Imported {
+            warning: Some(_),
+            ..
+        })
+    );
+    let also_warning = if warned {
+        ", warnings = warnings + 1"
+    } else {
+        ""
+    };
     sqlx::query(&format!(
-        "UPDATE ingest_jobs SET processed = processed + 1, {column} = {column} + 1 WHERE id = ?"
+        "UPDATE ingest_jobs SET processed = processed + 1, {column} = {column} + 1{also_warning}
+         WHERE id = ?"
     ))
     .bind(job_id)
     .execute(&state.db.write)
@@ -746,19 +829,43 @@ async fn publish(state: &AppState, job_id: i64) -> Result<()> {
 
 pub async fn job_progress(state: &AppState, job_id: i64) -> Result<JobProgress> {
     let r = sqlx::query(
-        "SELECT state, total, processed, imported, duplicates, skipped, failed, error, held, kind
+        "SELECT state, total, processed, imported, duplicates, skipped, failed, error, held, kind,
+                warnings
          FROM ingest_jobs WHERE id = ?",
     )
     .bind(job_id)
     .fetch_one(&state.db.read)
     .await?;
     let held: i64 = r.get(8);
+    let warnings: i64 = r.get(10);
 
     // Only worth a query when something is actually waiting.
     let mismatches = if held > 0 {
         sqlx::query(
             "SELECT COALESCE(error, 'does not match the session') AS reason, COUNT(*) AS n
              FROM ingest_items WHERE job_id = ? AND state = 'held'
+             GROUP BY reason ORDER BY n DESC",
+        )
+        .bind(job_id)
+        .fetch_all(&state.db.read)
+        .await?
+        .iter()
+        .map(|r| Mismatch {
+            reason: r.get(0),
+            count: r.get(1),
+        })
+        .collect()
+    } else {
+        Vec::new()
+    };
+
+    // Same shape, same reason: the reasons are worth more than the count, and
+    // several files usually share one.
+    let notices = if warnings > 0 {
+        sqlx::query(
+            "SELECT error AS reason, COUNT(*) AS n
+             FROM ingest_items
+             WHERE job_id = ? AND state = 'committed' AND error IS NOT NULL
              GROUP BY reason ORDER BY n DESC",
         )
         .bind(job_id)
@@ -786,6 +893,8 @@ pub async fn job_progress(state: &AppState, job_id: i64) -> Result<JobProgress> 
         failed: r.get(6),
         held,
         mismatches,
+        warnings,
+        notices,
         current_path: None,
         error: r.get(7),
     })
@@ -834,7 +943,10 @@ async fn process_file(
         if trashed.is_some() {
             crate::trash::restore(state, &[frame_id]).await?;
             tracing::info!(frame_id, "re-import restored a frame from the trash");
-            return Ok(ItemOutcome::Imported { frame_id });
+            return Ok(ItemOutcome::Imported {
+                frame_id,
+                warning: None,
+            });
         }
 
         // Known hash but the file is gone from the tree: a restored-from-backup
@@ -854,7 +966,10 @@ async fn process_file(
                 .bind(frame_id)
                 .execute(&state.db.write)
                 .await?;
-            return Ok(ItemOutcome::Imported { frame_id });
+            return Ok(ItemOutcome::Imported {
+                frame_id,
+                warning: None,
+            });
         }
 
         // A genuine duplicate. Note where it was seen and leave the user's file
@@ -946,18 +1061,38 @@ async fn process_file(
 
     // ── does this belong in the session it was aimed at? ─────────────────────
     // Checked after resolution because that is when the night and the train are
-    // known, and before anything is written because the whole point is to ask
-    // first. Nothing has happened to the file at this stage, so a held item
-    // costs only the re-read if it is later confirmed.
+    // known, and before anything is written because a held item must leave the
+    // file exactly where it was. A night that disagrees is carried forward as a
+    // warning instead: the import goes ahead and says so afterwards.
+    tracing::info!(
+        path = %source.display(),
+        aimed_at_session = ?overrides.session_id,
+        confirm_mismatch = overrides.confirm_mismatch,
+        resolved_session = resolved.session_id,
+        frame_night = %resolved.derived_night,
+        date_obs = %date_obs,
+        "checking whether the frame belongs in the session it was aimed at"
+    );
+    let mut warning = None;
     if let Some(session_id) = overrides.session_id {
-        if !overrides.confirm_mismatch {
-            if let Some(reason) = session_mismatch(state, session_id, &resolved).await? {
+        match session_mismatch(state, session_id, &resolved).await? {
+            Some(Disagreement::Night(reason)) => {
+                tracing::info!(path = %source.display(), session_id, %reason, "frame imported with a warning");
+                warning = Some(reason);
+            }
+            // Confirming a job is what turns its held frames into imported ones,
+            // so the question is only ever asked once.
+            Some(Disagreement::Train(reason)) if !overrides.confirm_mismatch => {
+                tracing::info!(path = %source.display(), session_id, %reason, "frame held");
                 return Ok(ItemOutcome::Held { reason });
             }
+            _ => {}
         }
     }
 
-    let file_size = std::fs::metadata(source).map(|m| m.len() as i64).unwrap_or(0);
+    let file_size = std::fs::metadata(source)
+        .map(|m| m.len() as i64)
+        .unwrap_or(0);
     let parts = PathParts {
         frame_type,
         target: resolved.target_name.clone(),
@@ -999,11 +1134,10 @@ async fn process_file(
     let src = source.to_path_buf();
     let rel = relative.clone();
     let h = hash.clone();
-    let placed =
-        tokio::task::spawn_blocking(move || {
-            library::materialize(&root, &staging, &src, &rel, &h, delete_source)
-        })
-        .await?;
+    let placed = tokio::task::spawn_blocking(move || {
+        library::materialize(&root, &staging, &src, &rel, &h, delete_source)
+    })
+    .await?;
 
     match placed {
         Ok(_) => {
@@ -1030,43 +1164,98 @@ async fn process_file(
 
     // ── defer the expensive work ─────────────────────────────────────────────
     state.ingest.defer(frame_id);
-    Ok(ItemOutcome::Imported { frame_id })
+    Ok(ItemOutcome::Imported { frame_id, warning })
+}
+
+/// How a frame disagrees with the session it was aimed at.
+///
+/// The two disagreements are answered differently on purpose. A stray night is
+/// something people do deliberately and often — a session spanning a weekend,
+/// dawn flats filed with the night before — and it changes nothing about how the
+/// frame is stored, so it is imported and merely reported. A stray optical train
+/// usually means the wrong session was picked, and it decides which calibration
+/// masters the frame will be matched with, so that one is still worth stopping
+/// for.
+enum Disagreement {
+    /// Imported anyway, with the reason attached to the item.
+    Night(String),
+    /// Held, pending the user's confirmation.
+    Train(String),
 }
 
 /// Why this frame does not look like it belongs in this session, if it does not.
 ///
 /// An empty session never disagrees with anything: the first frames added are
-/// what define it. After that, a frame is questioned if its own night differs
-/// from the session's, or if it was shot through a train the session has not
-/// seen. Neither is forbidden — you may well want a two-night session, or lights
-/// and flats from two rigs together — which is exactly why this asks rather than
-/// refuses.
+/// what define it.
 async fn session_mismatch(
     state: &AppState,
     session_id: i64,
     resolved: &Resolved,
-) -> Result<Option<String>> {
+) -> Result<Option<Disagreement>> {
     let db = &state.db;
 
     // What the session considers its night: what you typed, or failing that what
     // the frames already in it say.
-    let night: Option<String> = sqlx::query_scalar(
-        "SELECT COALESCE(s.night_of,
-                  (SELECT MIN(date(f.date_obs_utc)) FROM frames f
-                   WHERE f.session_id = s.id AND f.deleted_at IS NULL))
+    //
+    // The frames' answer is their *night*, not the UTC date of their DATE-OBS:
+    // the two differ for anything shot after midnight UTC, and comparing one
+    // against the other would hold every frame of a session whose first import
+    // happened to land past midnight. `night_of` is monotonic in the timestamp,
+    // so the earliest frame's night is the earliest night.
+    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT s.night_of,
+                (SELECT MIN(f.date_obs_utc) FROM frames f
+                 WHERE f.session_id = s.id AND f.deleted_at IS NULL)
          FROM sessions s WHERE s.id = ?",
     )
     .bind(session_id)
     .fetch_optional(&db.read)
-    .await?
-    .flatten();
+    .await?;
+
+    // A session whose date box was left empty can arrive here as `Some("")`.
+    // That is an absent night, not a night no frame can match, and treating it
+    // as stated would hold every frame ever aimed at the session.
+    let row = row.map(|(stated, earliest): (Option<String>, Option<String>)| {
+        (
+            stated.filter(|s| !s.trim().is_empty()),
+            earliest.filter(|s| !s.trim().is_empty()),
+        )
+    });
+    let (stated_night, earliest_frame) = row.clone().unwrap_or((None, None));
+
+    let night = match row {
+        Some((Some(stated), _)) => Some(stated),
+        Some((None, Some(earliest))) => match earliest.parse::<DateTime<Utc>>() {
+            // Reckoned in the session's timezone, the same one
+            // `backfill_session_night` will freeze into `night_of` later, so a
+            // session cannot start disagreeing with itself once the date lands.
+            Ok(observed) => Some(resolve::night_of(
+                observed,
+                &session_timezone(state, session_id).await,
+            )),
+            Err(_) => None,
+        },
+        _ => None,
+    };
+
+    // Everything the night decision rests on, in one line: which of the two
+    // sources answered, what each said, and what the frame itself claims. A held
+    // first frame is almost always one of these being unexpectedly non-NULL.
+    tracing::info!(
+        session_id,
+        stated_night = stated_night.as_deref().unwrap_or("<none>"),
+        earliest_frame = earliest_frame.as_deref().unwrap_or("<none>"),
+        session_night = night.as_deref().unwrap_or("<unknown>"),
+        frame_night = %resolved.derived_night,
+        "session night check"
+    );
 
     if let Some(night) = night {
         if night != resolved.derived_night {
-            return Ok(Some(format!(
+            return Ok(Some(Disagreement::Night(format!(
                 "this frame is from the night of {}, the session is {night}",
                 resolved.derived_night
-            )));
+            ))));
         }
     }
 
@@ -1080,6 +1269,13 @@ async fn session_mismatch(
         .fetch_all(&db.read)
         .await?;
 
+        tracing::info!(
+            session_id,
+            frame_train = train_id,
+            session_trains = ?known,
+            "session train check"
+        );
+
         if !known.is_empty() && !known.contains(&train_id) {
             let existing: Vec<String> = sqlx::query_scalar(
                 "SELECT name FROM optical_trains WHERE id IN
@@ -1090,11 +1286,11 @@ async fn session_mismatch(
             .bind(session_id)
             .fetch_all(&db.read)
             .await?;
-            return Ok(Some(format!(
+            return Ok(Some(Disagreement::Train(format!(
                 "this frame was shot through {}, the session uses {}",
                 resolved.train_name.as_deref().unwrap_or("another train"),
                 existing.join(", ")
-            )));
+            ))));
         }
     }
 
@@ -1185,14 +1381,14 @@ async fn resolve_context(
     // claims the focal length is, because FOCALLEN is typically the nominal
     // value with any reducer ignored.
     let pixel_size = meta.pixel_size_um.or(camera.pixel_size_um);
-    let pixel_scale_asec = meta.wcs_scale_asec.or_else(|| {
-        match (pixel_size, meta.focal_length_mm) {
-            (Some(px), Some(fl)) => {
-                astro_core::model::angle::pixel_scale_asec(px, meta.bin_x, fl)
-            }
-            _ => None,
-        }
-    });
+    let pixel_scale_asec =
+        meta.wcs_scale_asec
+            .or_else(|| match (pixel_size, meta.focal_length_mm) {
+                (Some(px), Some(fl)) => {
+                    astro_core::model::angle::pixel_scale_asec(px, meta.bin_x, fl)
+                }
+                _ => None,
+            });
     let effective_focal = match (pixel_size, meta.wcs_scale_asec) {
         (Some(px), Some(scale)) => {
             astro_core::model::angle::focal_length_from_scale(px, meta.bin_x, scale)
@@ -1260,7 +1456,15 @@ async fn resolve_context(
     // target or panel of their own.
     let (target_id, target_name, panel_id, panel_index) =
         if matches!(frame_type, FrameType::Light | FrameType::Flat) {
-            resolve_target(state, meta, fov_w_deg, fov_h_deg, overrides, &mut needs_review).await?
+            resolve_target(
+                state,
+                meta,
+                fov_w_deg,
+                fov_h_deg,
+                overrides,
+                &mut needs_review,
+            )
+            .await?
         } else {
             (None, None, None, None)
         };
@@ -1392,7 +1596,12 @@ async fn resolve_target(
         .await?
         .get(0);
 
-    Ok((Some(target_id), Some(name), Some(panel_id), Some(panel_index)))
+    Ok((
+        Some(target_id),
+        Some(name),
+        Some(panel_id),
+        Some(panel_index),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1567,8 +1776,7 @@ async fn upsert_calibration_group(
 
     // Bias exposure varies in the noise (0.0001 vs 0.000032), which would
     // fragment the group; it is irrelevant to bias anyway.
-    let exposure = (frame_type != FrameType::Bias)
-        .then(|| meta.exposure_s.unwrap_or(0.0));
+    let exposure = (frame_type != FrameType::Bias).then(|| meta.exposure_s.unwrap_or(0.0));
 
     let row = sqlx::query(
         "INSERT INTO calibration_groups
@@ -1678,36 +1886,37 @@ async fn process_deferred(state: &AppState, frame_id: i64) -> Result<()> {
     };
 
     let started = std::time::Instant::now();
-    let computed = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, Option<stats::FrameStats>)> {
-        let file = std::fs::File::open(&absolute)
-            .with_context(|| format!("opening {} for measurement", absolute.display()))?;
-        let map = unsafe { memmap2::Mmap::map(&file) }?;
-        let header = fits::parse_header(&map)?;
-        let image = fits::read_image(&map, &header)?;
+    let computed =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, Option<stats::FrameStats>)> {
+            let file = std::fs::File::open(&absolute)
+                .with_context(|| format!("opening {} for measurement", absolute.display()))?;
+            let map = unsafe { memmap2::Mmap::map(&file) }?;
+            let header = fits::parse_header(&map)?;
+            let image = fits::read_image(&map, &header)?;
 
-        let thumb = stats::render_thumbnail(
-            &image,
-            &ThumbOptions {
-                row_order: opts_row_order,
-                bayer: opts_bayer,
-                ..Default::default()
-            },
-        )?;
-
-        // Only lights get star measurements: HFR on a dark frame is meaningless.
-        let measured = is_light.then(|| {
-            stats::measure(
+            let thumb = stats::render_thumbnail(
                 &image,
-                &StatsOptions {
+                &ThumbOptions {
+                    row_order: opts_row_order,
                     bayer: opts_bayer,
-                    pixel_scale_asec: pixel_scale,
-                    saturation_adu: full_well.map(|v| v as f32),
+                    ..Default::default()
                 },
-            )
-        });
-        Ok((thumb, measured))
-    })
-    .await?;
+            )?;
+
+            // Only lights get star measurements: HFR on a dark frame is meaningless.
+            let measured = is_light.then(|| {
+                stats::measure(
+                    &image,
+                    &StatsOptions {
+                        bayer: opts_bayer,
+                        pixel_scale_asec: pixel_scale,
+                        saturation_adu: full_well.map(|v| v as f32),
+                    },
+                )
+            });
+            Ok((thumb, measured))
+        })
+        .await?;
     drop(_permit);
 
     let (thumb, measured) = computed?;
@@ -1847,11 +2056,10 @@ pub async fn reconcile(state: &AppState) -> Result<()> {
     .execute(&state.db.write)
     .await?;
 
-    let live: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT job_id FROM ingest_items WHERE state = 'held'",
-    )
-    .fetch_all(&state.db.read)
-    .await?;
+    let live: Vec<i64> =
+        sqlx::query_scalar("SELECT DISTINCT job_id FROM ingest_items WHERE state = 'held'")
+            .fetch_all(&state.db.read)
+            .await?;
     if let Ok(entries) = std::fs::read_dir(state.config.staging_dir().join("held")) {
         for e in entries.flatten() {
             let keep = e
@@ -1884,11 +2092,9 @@ pub async fn reconcile(state: &AppState) -> Result<()> {
         ("calibration_masters", "is_retired", "master"),
         ("calibrated_frames", "is_superseded", "calibrated frame"),
     ] {
-        let rows = sqlx::query(&format!(
-            "SELECT id, path FROM {table} WHERE {column} = 0"
-        ))
-        .fetch_all(&state.db.read)
-        .await?;
+        let rows = sqlx::query(&format!("SELECT id, path FROM {table} WHERE {column} = 0"))
+            .fetch_all(&state.db.read)
+            .await?;
         let mut missing = 0;
         for row in &rows {
             let path: String = row.get(1);
@@ -1902,7 +2108,11 @@ pub async fn reconcile(state: &AppState) -> Result<()> {
             missing += 1;
         }
         if missing > 0 {
-            tracing::warn!(count = missing, kind = label, "files are missing; rows retired");
+            tracing::warn!(
+                count = missing,
+                kind = label,
+                "files are missing; rows retired"
+            );
         }
     }
 
@@ -1919,7 +2129,10 @@ pub async fn reconcile(state: &AppState) -> Result<()> {
         state.ingest.defer(row.get(0));
     }
     if !todo.is_empty() {
-        tracing::info!(count = todo.len(), "re-queued pending thumbnails and statistics");
+        tracing::info!(
+            count = todo.len(),
+            "re-queued pending thumbnails and statistics"
+        );
     }
 
     Ok(())
@@ -1955,11 +2168,8 @@ pub(crate) mod tests {
             let source = dir.path().join("captures");
             std::fs::create_dir_all(&source).unwrap();
 
-            let config = Config::parse_from([
-                "astro-server",
-                "--library-root",
-                library.to_str().unwrap(),
-            ]);
+            let config =
+                Config::parse_from(["astro-server", "--library-root", library.to_str().unwrap()]);
             for d in [
                 config.library_root.clone(),
                 config.data_dir(),
@@ -2105,10 +2315,7 @@ pub(crate) mod tests {
 
     /// [`build_fits`] with the physical pixel values chosen by the caller, for
     /// tests that assert on arithmetic rather than on bookkeeping.
-    pub(crate) fn build_fits_with(
-        extra: &[(&str, &str)],
-        pixel: impl Fn(usize) -> u16,
-    ) -> Vec<u8> {
+    pub(crate) fn build_fits_with(extra: &[(&str, &str)], pixel: impl Fn(usize) -> u16) -> Vec<u8> {
         let overrides: HashMap<&str, &str> = extra.iter().copied().collect();
         let mut cards: Vec<(&str, &str)> = vec![
             ("SIMPLE", "T"),
@@ -2198,7 +2405,10 @@ pub(crate) mod tests {
         assert_eq!(row.get::<f64, _>(2), 300.0);
         assert_eq!(row.get::<i64, _>(3), 100);
         assert_eq!(row.get::<i64, _>(4), 1, "the file must be materialized");
-        assert!(row.get::<Option<i64>, _>(5).is_some(), "target not resolved");
+        assert!(
+            row.get::<Option<i64>, _>(5).is_some(),
+            "target not resolved"
+        );
 
         assert!(
             path.starts_with("data/sessions/") && path.contains("/lights/m-31/p00/"),
@@ -2219,12 +2429,11 @@ pub(crate) mod tests {
         let count = h.count("SELECT COUNT(*) FROM frame_headers").await;
         assert!(count >= cards.len() as i64, "only {count} cards archived");
 
-        let value: String = sqlx::query_scalar(
-            "SELECT value FROM frame_headers WHERE keyword = 'OBJECT'",
-        )
-        .fetch_one(&h.state.db.read)
-        .await
-        .unwrap();
+        let value: String =
+            sqlx::query_scalar("SELECT value FROM frame_headers WHERE keyword = 'OBJECT'")
+                .fetch_one(&h.state.db.read)
+                .await
+                .unwrap();
         assert_eq!(value, "M 31");
     }
 
@@ -2234,11 +2443,7 @@ pub(crate) mod tests {
         // repeatedly, which is exactly how it will be used.
         let h = Harness::new().await;
         for i in 0..3 {
-            let cards = light(
-                &format!("2026-07-25T22:1{i}:03.250"),
-                "Ha",
-                "300.0",
-            );
+            let cards = light(&format!("2026-07-25T22:1{i}:03.250"), "Ha", "300.0");
             h.write_frame(&format!("f{i}.fits"), &as_cards(&cards));
         }
 
@@ -2318,7 +2523,11 @@ pub(crate) mod tests {
         let h = Harness::new().await;
         let cards = light("2026-07-25T22:14:03.250", "Ha", "300.0");
         h.write_frame("a.fits", &as_cards(&cards));
-        std::fs::write(h.source.join("broken.fits"), b"this is not a FITS file at all").unwrap();
+        std::fs::write(
+            h.source.join("broken.fits"),
+            b"this is not a FITS file at all",
+        )
+        .unwrap();
         let cards2 = light("2026-07-25T22:20:03.250", "Ha", "300.0");
         h.write_frame("c.fits", &as_cards(&cards2));
 
@@ -2328,12 +2537,11 @@ pub(crate) mod tests {
         assert_eq!(p.imported, 2, "one bad file must not stop the others");
         assert_eq!(p.failed, 1);
 
-        let stage: String = sqlx::query_scalar(
-            "SELECT stage_failed FROM ingest_items WHERE state = 'failed'",
-        )
-        .fetch_one(&h.state.db.read)
-        .await
-        .unwrap();
+        let stage: String =
+            sqlx::query_scalar("SELECT stage_failed FROM ingest_items WHERE state = 'failed'")
+                .fetch_one(&h.state.db.read)
+                .await
+                .unwrap();
         assert_eq!(stage, "parsing");
     }
 
@@ -2405,7 +2613,10 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(paths.len(), 2);
         for p in &paths {
-            assert!(p.starts_with("data/sessions/") && p.contains("/darks/zwo"), "{p}");
+            assert!(
+                p.starts_with("data/sessions/") && p.contains("/darks/zwo"),
+                "{p}"
+            );
         }
         assert_ne!(
             paths[0].split('/').nth(2),
@@ -2481,7 +2692,7 @@ pub(crate) mod tests {
 
         for i in 0..3 {
             let c = light(&format!("2026-07-25T22:{i}0:00.000"), "Ha", "300.0");
-            h.write_frame(&format!("Light/l{i}.fits", ), &as_cards(&c));
+            h.write_frame(&format!("Light/l{i}.fits",), &as_cards(&c));
         }
         for i in 0..2 {
             let mut c = light(&format!("2026-07-26T05:{i}0:00.000"), "Ha", "2.0");
@@ -2572,7 +2783,10 @@ pub(crate) mod tests {
             .find(|u| u.role == "dark")
             .expect("the missing dark should be reported");
         let why = dark_miss.nearest_miss.as_deref().unwrap_or("");
-        assert!(why.contains("300") && why.contains("180"), "unhelpful: {why}");
+        assert!(
+            why.contains("300") && why.contains("180"),
+            "unhelpful: {why}"
+        );
     }
 
     #[tokio::test]
@@ -2651,19 +2865,17 @@ pub(crate) mod tests {
         h.write_frame("l.fits", &as_cards(&c));
         h.scan().await.unwrap();
 
-        let (frame_id, hash): (i64, String) =
-            sqlx::query_as("SELECT id, content_hash FROM frames")
-                .fetch_one(&h.state.db.read)
-                .await
-                .unwrap();
+        let (frame_id, hash): (i64, String) = sqlx::query_as("SELECT id, content_hash FROM frames")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
 
         // The frame is browsable before the pixels have been read at all.
-        let pending: String =
-            sqlx::query_scalar("SELECT thumb_state FROM frames WHERE id = ?")
-                .bind(frame_id)
-                .fetch_one(&h.state.db.read)
-                .await
-                .unwrap();
+        let pending: String = sqlx::query_scalar("SELECT thumb_state FROM frames WHERE id = ?")
+            .bind(frame_id)
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
         assert_eq!(pending, "pending");
 
         process_deferred(&h.state, frame_id).await.unwrap();
@@ -2675,22 +2887,17 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(state, "ok");
 
-        let thumb = h
-            .state
-            .config
-            .library_root
-            .join(library::thumb_path(&hash));
+        let thumb = h.state.config.library_root.join(library::thumb_path(&hash));
         assert!(thumb.exists(), "no thumbnail at {thumb:?}");
         assert!(std::fs::read(&thumb).unwrap().starts_with(&[0xFF, 0xD8]));
 
         // A 16x16 test frame has no stars, so the row exists with the shape
         // metrics left null rather than filled with noise.
-        let stats_state: String =
-            sqlx::query_scalar("SELECT stats_state FROM frames WHERE id = ?")
-                .bind(frame_id)
-                .fetch_one(&h.state.db.read)
-                .await
-                .unwrap();
+        let stats_state: String = sqlx::query_scalar("SELECT stats_state FROM frames WHERE id = ?")
+            .bind(frame_id)
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
         assert_eq!(stats_state, "ok");
         let hfr: Option<f64> =
             sqlx::query_scalar("SELECT hfr_px FROM frame_quality WHERE frame_id = ?")
@@ -2802,12 +3009,11 @@ pub(crate) mod tests {
         .await
         .unwrap();
 
-        let name: String = sqlx::query_scalar(
-            "SELECT t.name FROM frames f JOIN targets t ON t.id = f.target_id",
-        )
-        .fetch_one(&h.state.db.read)
-        .await
-        .unwrap();
+        let name: String =
+            sqlx::query_scalar("SELECT t.name FROM frames f JOIN targets t ON t.id = f.target_id")
+                .fetch_one(&h.state.db.read)
+                .await
+                .unwrap();
         assert_eq!(name, "M 31");
         // The bogus header name must not have created a target of its own.
         assert_eq!(h.count("SELECT COUNT(*) FROM targets").await, 1);
@@ -2896,7 +3102,8 @@ pub(crate) mod tests {
 
         // And it must not then be queued to ask about the very date supplied.
         assert_eq!(
-            h.count("SELECT COUNT(*) FROM frames WHERE needs_review = 1").await,
+            h.count("SELECT COUNT(*) FROM frames WHERE needs_review = 1")
+                .await,
             0
         );
     }
@@ -2933,7 +3140,8 @@ pub(crate) mod tests {
         );
         // And it must not then be queued to ask about the very type supplied.
         assert_eq!(
-            h.count("SELECT COUNT(*) FROM frames WHERE needs_review = 1").await,
+            h.count("SELECT COUNT(*) FROM frames WHERE needs_review = 1")
+                .await,
             0
         );
     }
@@ -3028,9 +3236,12 @@ pub(crate) mod tests {
         // Two pointings a degree apart. Without the flag this is a reframe and
         // gets flagged; with it, it is a two-panel mosaic.
         let h = Harness::new().await;
-        for (i, (ra, dec)) in [("'00 42 44.3'", "'+41 16 09'"), ("'00 48 00.0'", "'+41 16 09'")]
-            .iter()
-            .enumerate()
+        for (i, (ra, dec)) in [
+            ("'00 42 44.3'", "'+41 16 09'"),
+            ("'00 48 00.0'", "'+41 16 09'"),
+        ]
+        .iter()
+        .enumerate()
         {
             let mut c = light(&format!("2026-07-25T22:{i}0:00.000"), "Ha", "300.0");
             for (k, v) in c.iter_mut() {
@@ -3061,7 +3272,9 @@ pub(crate) mod tests {
         assert_eq!(is_mosaic, 1);
 
         // Both frames placed, neither flagged.
-        let flagged = h.count("SELECT COUNT(*) FROM frames WHERE needs_review = 1").await;
+        let flagged = h
+            .count("SELECT COUNT(*) FROM frames WHERE needs_review = 1")
+            .await;
         assert_eq!(flagged, 0);
         let unplaced = h
             .count("SELECT COUNT(*) FROM frames WHERE frame_type='light' AND panel_id IS NULL")
@@ -3086,7 +3299,8 @@ pub(crate) mod tests {
 
         assert_eq!(h.count("SELECT COUNT(*) FROM mosaic_panels").await, 1);
         assert_eq!(
-            h.count("SELECT COUNT(*) FROM frames WHERE needs_review = 1").await,
+            h.count("SELECT COUNT(*) FROM frames WHERE needs_review = 1")
+                .await,
             1,
             "the off-centre frame should ask rather than split the target"
         );
@@ -3097,7 +3311,10 @@ pub(crate) mod tests {
         // A dither is a few arcseconds; the panel tolerance is a fraction of the
         // field of view, so it must stay well inside one panel.
         let h = Harness::new().await;
-        for (i, ra) in ["'00 42 44.3'", "'00 42 44.9'", "'00 42 43.7'"].iter().enumerate() {
+        for (i, ra) in ["'00 42 44.3'", "'00 42 44.9'", "'00 42 43.7'"]
+            .iter()
+            .enumerate()
+        {
             let mut c = light(&format!("2026-07-25T22:{i}0:00.000"), "Ha", "300.0");
             for (k, v) in c.iter_mut() {
                 if *k == "OBJCTRA" {
@@ -3158,7 +3375,8 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(placed, vec![1, 2, 3]);
         assert_eq!(
-            h.count("SELECT COUNT(*) FROM frames WHERE needs_review = 1").await,
+            h.count("SELECT COUNT(*) FROM frames WHERE needs_review = 1")
+                .await,
             0
         );
     }
@@ -3406,11 +3624,10 @@ pub(crate) mod tests {
             "the flat should be too old to match automatically"
         );
 
-        let light_id: i64 =
-            sqlx::query_scalar("SELECT id FROM frames WHERE frame_type = 'light'")
-                .fetch_one(&h.state.db.read)
-                .await
-                .unwrap();
+        let light_id: i64 = sqlx::query_scalar("SELECT id FROM frames WHERE frame_type = 'light'")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
         let group_id: i64 =
             sqlx::query_scalar("SELECT id FROM calibration_groups WHERE group_type = 'flat'")
                 .fetch_one(&h.state.db.read)
@@ -3428,7 +3645,11 @@ pub(crate) mod tests {
         assert_eq!(cands.len(), 1);
         assert!(!cands[0].eligible);
         assert!(
-            cands[0].reason.as_deref().unwrap_or("").contains("day limit"),
+            cands[0]
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("day limit"),
             "{:?}",
             cands[0].reason
         );
@@ -3473,11 +3694,10 @@ pub(crate) mod tests {
         h.write_frame("f.fits", &as_cards(&f));
         h.scan().await.unwrap();
 
-        let light_id: i64 =
-            sqlx::query_scalar("SELECT id FROM frames WHERE frame_type = 'light'")
-                .fetch_one(&h.state.db.read)
-                .await
-                .unwrap();
+        let light_id: i64 = sqlx::query_scalar("SELECT id FROM frames WHERE frame_type = 'light'")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
         let group_id: i64 =
             sqlx::query_scalar("SELECT id FROM calibration_groups WHERE group_type = 'flat'")
                 .fetch_one(&h.state.db.read)
@@ -3493,13 +3713,10 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        let cleared = crate::matcher::unpin(
-            &h.state.db,
-            astro_core::model::CalibRole::Flat,
-            &[light_id],
-        )
-        .await
-        .unwrap();
+        let cleared =
+            crate::matcher::unpin(&h.state.db, astro_core::model::CalibRole::Flat, &[light_id])
+                .await
+                .unwrap();
         assert_eq!(cleared, 1);
 
         // Automatic matching fills it back in, unpinned.
@@ -3576,7 +3793,10 @@ pub(crate) mod tests {
         .await
         .unwrap();
         assert_eq!(row.get::<Option<String>, _>(0).as_deref(), Some("M 31"));
-        assert_eq!(row.get::<Option<String>, _>(1).as_deref(), Some("2026-07-25"));
+        assert_eq!(
+            row.get::<Option<String>, _>(1).as_deref(),
+            Some("2026-07-25")
+        );
         assert_eq!(row.get::<i64, _>(2), 1);
     }
 
@@ -3704,8 +3924,11 @@ pub(crate) mod tests {
         );
     }
 
+    /// A session spanning two nights is a normal thing to want, and filing a
+    /// frame does not depend on the night agreeing, so this imports and says so
+    /// rather than stopping to ask.
     #[tokio::test]
-    async fn a_frame_from_another_night_is_held_until_confirmed() {
+    async fn a_frame_from_another_night_is_imported_with_a_warning() {
         let h = Harness::new().await;
         let session = h.new_session().await;
 
@@ -3725,12 +3948,56 @@ pub(crate) mod tests {
         let job = h.scan_into(session).await.unwrap();
 
         let p = h.progress(job).await;
-        assert_eq!(p.state, "needs_confirmation", "{p:?}");
-        assert_eq!(p.held, 1);
-        assert_eq!(p.imported, 0);
+        assert_eq!(p.state, "done", "{p:?}");
+        assert_eq!((p.held, p.imported, p.warnings), (0, 1, 1), "{p:?}");
         assert!(
-            p.mismatches[0].reason.contains("2026-07-30"),
-            "the reason should name the offending night: {:?}",
+            p.notices[0].reason.contains("2026-07-30"),
+            "the warning should name the offending night: {:?}",
+            p.notices
+        );
+        assert_eq!(
+            h.count("SELECT COUNT(*) FROM frames").await,
+            2,
+            "the frame belongs to the session the user aimed it at"
+        );
+        let in_session = h
+            .count(&format!(
+                "SELECT COUNT(*) FROM frames WHERE session_id = {session}"
+            ))
+            .await;
+        assert_eq!(in_session, 2);
+    }
+
+    /// The train is the one disagreement still worth stopping for: it decides
+    /// which calibration masters the frame will be matched against, so a wrong
+    /// session picked from a list should not silently acquire someone else's rig.
+    #[tokio::test]
+    async fn a_frame_from_another_train_is_held_until_confirmed() {
+        let h = Harness::new().await;
+        let session = h.new_session().await;
+
+        h.write_frame(
+            "first.fits",
+            &as_cards(&light("2026-07-25T22:00:00.000", "Ha", "300.0")),
+        );
+        h.scan_into(session).await.unwrap();
+        assert_eq!(h.count("SELECT COUNT(*) FROM frames").await, 1);
+
+        // Same night, other rig.
+        std::fs::remove_file(h.source.join("first.fits")).unwrap();
+        let mut other = light("2026-07-25T23:00:00.000", "Ha", "300.0");
+        other.retain(|(k, _)| *k != "TELESCOP" && *k != "FOCALLEN");
+        other.push(("TELESCOP", "'RedCat 51'".to_string()));
+        other.push(("FOCALLEN", "250.0".to_string()));
+        h.write_frame("second.fits", &as_cards(&other));
+        let job = h.scan_into(session).await.unwrap();
+
+        let p = h.progress(job).await;
+        assert_eq!(p.state, "needs_confirmation", "{p:?}");
+        assert_eq!((p.held, p.imported), (1, 0), "{p:?}");
+        assert!(
+            p.mismatches[0].reason.contains("shot through"),
+            "the reason should name the trains: {:?}",
             p.mismatches
         );
         assert_eq!(
@@ -3746,6 +4013,68 @@ pub(crate) mod tests {
         assert_eq!(h.progress(job).await.state, "done");
     }
 
+    /// The session edit form sends every field it has, so clearing the date box
+    /// used to store `night_of = ''` — a night no frame can ever match, which
+    /// held the entire upload starting with its first file.
+    #[tokio::test]
+    async fn a_session_whose_date_was_left_blank_holds_nothing() {
+        let h = Harness::new().await;
+        let session = h.new_session().await;
+        sqlx::query("UPDATE sessions SET night_of = '' WHERE id = ?")
+            .bind(session)
+            .execute(&h.state.db.write)
+            .await
+            .unwrap();
+
+        h.write_frame(
+            "first.fits",
+            &as_cards(&light("2026-07-19T01:56:44.000", "Ha", "300.0")),
+        );
+        let job = h.scan_into(session).await.unwrap();
+
+        let p = h.progress(job).await;
+        assert_eq!((p.held, p.imported), (0, 1), "{p:?}");
+
+        // And the blank is filled in with the night the frame actually implies,
+        // rather than being left for the next import to trip over.
+        let night: Option<String> =
+            sqlx::query_scalar("SELECT night_of FROM sessions WHERE id = ?")
+                .bind(session)
+                .fetch_one(&h.state.db.read)
+                .await
+                .unwrap();
+        assert_eq!(night.as_deref(), Some("2026-07-18"));
+    }
+
+    /// A session with no stated night takes its night from the frames already in
+    /// it, and that has to be their *night*, not the UTC date on their DATE-OBS.
+    /// Anything shot after midnight UTC differs between the two, which used to
+    /// hold every frame of the night after the first one landed.
+    #[tokio::test]
+    async fn frames_from_the_same_night_after_midnight_are_not_held() {
+        let h = Harness::new().await;
+        let session = h.new_session().await;
+
+        // 00:30 UTC: still the night of the 25th, but the 26th by calendar date.
+        h.write_frame(
+            "first.fits",
+            &as_cards(&light("2026-07-26T00:30:00.000", "Ha", "300.0")),
+        );
+        h.scan_into(session).await.unwrap();
+        assert_eq!(h.count("SELECT COUNT(*) FROM frames").await, 1);
+
+        std::fs::remove_file(h.source.join("first.fits")).unwrap();
+        h.write_frame(
+            "second.fits",
+            &as_cards(&light("2026-07-26T01:00:00.000", "Ha", "300.0")),
+        );
+        let job = h.scan_into(session).await.unwrap();
+
+        let p = h.progress(job).await;
+        assert_eq!((p.held, p.imported), (0, 1), "{p:?}");
+        assert_eq!(p.state, "done", "{p:?}");
+    }
+
     #[tokio::test]
     async fn discarding_held_frames_leaves_the_library_untouched() {
         let h = Harness::new().await;
@@ -3757,11 +4086,13 @@ pub(crate) mod tests {
         );
         h.scan_into(session).await.unwrap();
 
+        // A train the session has not seen, which is what still holds a frame.
         std::fs::remove_file(h.source.join("first.fits")).unwrap();
-        let original = h.write_frame(
-            "second.fits",
-            &as_cards(&light("2026-07-30T22:00:00.000", "Ha", "300.0")),
-        );
+        let mut other = light("2026-07-25T23:00:00.000", "Ha", "300.0");
+        other.retain(|(k, _)| *k != "TELESCOP" && *k != "FOCALLEN");
+        other.push(("TELESCOP", "'RedCat 51'".to_string()));
+        other.push(("FOCALLEN", "250.0".to_string()));
+        let original = h.write_frame("second.fits", &as_cards(&other));
         let job = h.scan_into(session).await.unwrap();
 
         assert_eq!(discard_held(&h.state, job).await.unwrap(), 1);

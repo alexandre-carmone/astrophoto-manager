@@ -11,9 +11,9 @@ use axum::Router;
 use clap::Parser;
 use sqlx::SqlitePool;
 use tower_http::services::ServeDir;
+use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::EnvFilter;
 
 mod api;
 mod calibratejob;
@@ -76,15 +76,16 @@ async fn main() -> Result<()> {
         config.masters_dir(),
         config.calibrated_dir(),
     ] {
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("creating {}", dir.display()))?;
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     }
 
     let db = Db::open(&config.db_path()).await?;
 
     // Seed before anything can ask the catalogue a question. Free on every
     // start but the first after a catalogue version bump.
-    let seeded = catalog::seed(&db).await.context("seeding the object catalogue")?;
+    let seeded = catalog::seed(&db)
+        .await
+        .context("seeding the object catalogue")?;
     if seeded > 0 {
         tracing::info!(objects = seeded, "seeded the deep-sky catalogue");
         // Targets created from an OBJECT card alone have a name and nothing
@@ -100,7 +101,9 @@ async fn main() -> Result<()> {
     // Say plainly whether solving is on. The alternative is leaving the user to
     // infer it from frames that quietly never get coordinates.
     match (config.solve_enabled, config.solver_available()) {
-        (true, true) => tracing::info!(astap = %config.astap_bin.display(), "plate solving enabled"),
+        (true, true) => {
+            tracing::info!(astap = %config.astap_bin.display(), "plate solving enabled")
+        }
         (true, false) => tracing::info!(
             astap = %config.astap_bin.display(),
             "plate solving disabled: no solver found — header coordinates are still used"

@@ -27,8 +27,8 @@ use anyhow::{Context, Result};
 use astro_core::{fits, headers};
 use sqlx::Row;
 
-use crate::config::Config;
 use crate::AppState;
+use crate::config::Config;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Wcs {
@@ -326,8 +326,7 @@ pub async fn maybe_solve(state: &AppState, frame_id: i64) -> Result<SolveOutcome
             SolveOutcome::Skipped("no pointing to seed from, and blind solving is off")
         } else {
             let dir = state.config.solve_dir();
-            std::fs::create_dir_all(&dir)
-                .with_context(|| format!("creating {}", dir.display()))?;
+            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
 
             let req = SolveRequest {
                 fits_path: state.config.library_root.join(row.get::<String, _>("path")),
@@ -381,12 +380,14 @@ pub async fn maybe_solve(state: &AppState, frame_id: i64) -> Result<SolveOutcome
             } else {
                 ("skipped", None)
             };
-            sqlx::query("UPDATE frames SET solve_state = ?, solver = COALESCE(solver, ?) WHERE id = ?")
-                .bind(st)
-                .bind(solver)
-                .bind(frame_id)
-                .execute(&db.write)
-                .await?;
+            sqlx::query(
+                "UPDATE frames SET solve_state = ?, solver = COALESCE(solver, ?) WHERE id = ?",
+            )
+            .bind(st)
+            .bind(solver)
+            .bind(frame_id)
+            .execute(&db.write)
+            .await?;
             tracing::trace!(frame = frame_id, reason = why, "not solving");
         }
         SolveOutcome::NotSolved => {
@@ -456,11 +457,23 @@ CMDLINE=./astap_cli -f field.fits -o solve -wcs -z 2 -ra 0.712313 -spd 131.26870
 
         // The field was built on M 31; ASTAP landed 7.2" away, which is the
         // solve's own residual and not our parsing.
-        assert!((wcs.ra_j2000_deg - 10.6847).abs() < 0.01, "ra {}", wcs.ra_j2000_deg);
-        assert!((wcs.dec_j2000_deg - 41.2687).abs() < 0.01, "dec {}", wcs.dec_j2000_deg);
+        assert!(
+            (wcs.ra_j2000_deg - 10.6847).abs() < 0.01,
+            "ra {}",
+            wcs.ra_j2000_deg
+        );
+        assert!(
+            (wcs.dec_j2000_deg - 41.2687).abs() < 0.01,
+            "dec {}",
+            wcs.dec_j2000_deg
+        );
 
         // 3e-3 deg/px is 10.8"/px, and the CD matrix carries the 20-degree twist.
-        assert!((wcs.pixel_scale_asec - 10.8).abs() < 0.05, "scale {}", wcs.pixel_scale_asec);
+        assert!(
+            (wcs.pixel_scale_asec - 10.8).abs() < 0.05,
+            "scale {}",
+            wcs.pixel_scale_asec
+        );
         assert!(wcs.rotation_deg.is_some());
     }
 
@@ -477,7 +490,10 @@ CMDLINE=./astap_cli -f field.fits -o solve -wcs -z 2 -ra 0.712313 -spd 131.26870
         assert!((from_wcs.pixel_scale_asec - from_ini.pixel_scale_asec).abs() < 1e-9);
         // Not bit-identical: the .ini carries more significant digits than the
         // .wcs, so the two agree to about a milli-arcsecond of twist.
-        let (a, b) = (from_wcs.rotation_deg.unwrap(), from_ini.rotation_deg.unwrap());
+        let (a, b) = (
+            from_wcs.rotation_deg.unwrap(),
+            from_ini.rotation_deg.unwrap(),
+        );
         assert!((a - b).abs() < 1e-6, "{a} vs {b}");
     }
 
@@ -485,7 +501,10 @@ CMDLINE=./astap_cli -f field.fits -o solve -wcs -z 2 -ra 0.712313 -spd 131.26870
     fn a_failed_solve_is_not_a_solution() {
         // What ASTAP writes when it gives up: the coordinates are still there
         // from the seed, and only PLTSOLVD says they mean nothing.
-        assert_eq!(parse_wcs(&INI_FIXTURE.replace("PLTSOLVD=T", "PLTSOLVD=F")), None);
+        assert_eq!(
+            parse_wcs(&INI_FIXTURE.replace("PLTSOLVD=T", "PLTSOLVD=F")),
+            None
+        );
     }
 
     #[test]
@@ -561,10 +580,7 @@ END
         let args = build_args(&config(&[]), &request());
         assert!(!args.iter().any(|a| a == "-d"));
 
-        let args = build_args(
-            &config(&["--astap-index-dir", "/opt/astap"]),
-            &request(),
-        );
+        let args = build_args(&config(&["--astap-index-dir", "/opt/astap"]), &request());
         let d = args.iter().position(|a| a == "-d").map(|i| &args[i + 1]);
         assert_eq!(d.map(String::as_str), Some("/opt/astap"));
     }

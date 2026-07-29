@@ -326,8 +326,7 @@ pub async fn run(db: &Db, target_id: Option<i64>) -> Result<MatchReport> {
 
             match best {
                 Some(winner) => {
-                    report.assignments_written +=
-                        persist(db, &cr.frame_ids, role, winner).await?;
+                    report.assignments_written += persist(db, &cr.frame_ids, role, winner).await?;
                 }
                 None => {
                     report.unmatched.push(Unmatched {
@@ -546,8 +545,12 @@ async fn load_candidates(
             is_scalable: r.get::<i64, _>("is_scalable") == 1,
             mean_level_adu: r.get("mean_level_adu"),
             full_well_adu: None,
-            valid_from_day: r.get::<Option<String>, _>("valid_from").map(|s| to_days(&s)),
-            valid_until_day: r.get::<Option<String>, _>("valid_until").map(|s| to_days(&s)),
+            valid_from_day: r
+                .get::<Option<String>, _>("valid_from")
+                .map(|s| to_days(&s)),
+            valid_until_day: r
+                .get::<Option<String>, _>("valid_until")
+                .map(|s| to_days(&s)),
         });
     }
 

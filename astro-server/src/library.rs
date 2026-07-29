@@ -166,7 +166,11 @@ pub fn master_path(
         .join("masters")
         .join(master_type.as_str())
         .join(slug(camera_or_train))
-        .join(format!("master_{}_{}_{hash8}.fits", master_type, slug(detail)))
+        .join(format!(
+            "master_{}_{}_{hash8}.fits",
+            master_type,
+            slug(detail)
+        ))
 }
 
 /// Where a calibrated light is filed.
@@ -227,8 +231,7 @@ pub fn relocate(root: &Path, old_relative: &str, new_relative: &Path) -> Result<
         bail!("{} is not where the library says it is", old_relative);
     }
     if let Some(parent) = to.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     fs::rename(&from, &to)
         .with_context(|| format!("moving {} to {}", from.display(), to.display()))?;
@@ -427,15 +430,10 @@ pub fn materialize(
     }
 
     if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    fs::rename(&staged, &dest).with_context(|| {
-        format!(
-            "moving staged file into place at {}",
-            dest.display()
-        )
-    })?;
+    fs::rename(&staged, &dest)
+        .with_context(|| format!("moving staged file into place at {}", dest.display()))?;
 
     if delete_source {
         fs::remove_file(source).ok();
@@ -488,8 +486,8 @@ pub fn write_atomic(library_root: &Path, relative: &Path, bytes: &[u8]) -> Resul
 /// every scan and it is several times faster; the choice is not
 /// security-sensitive, it is a content identity.
 pub fn hash_file(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path)
-        .with_context(|| format!("opening {} for hashing", path.display()))?;
+    let mut file =
+        fs::File::open(path).with_context(|| format!("opening {} for hashing", path.display()))?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
@@ -641,9 +639,12 @@ mod tests {
         let mut p = parts(FrameType::Dark);
         p.set_temp_c = None;
         let path = frame_path(&p);
-        assert!(path.to_str().unwrap().ends_with(
-            "darks/zwo-asi2600mm-pro/b1x1_g100_o30/300s/20260725-221403_abcdef01.fits"
-        ), "{path:?}");
+        assert!(
+            path.to_str().unwrap().ends_with(
+                "darks/zwo-asi2600mm-pro/b1x1_g100_o30/300s/20260725-221403_abcdef01.fits"
+            ),
+            "{path:?}"
+        );
     }
 
     #[test]
@@ -831,7 +832,10 @@ mod tests {
 
         let err = materialize(&root, &root.join(".staging"), &src, rel, &hash, false).unwrap_err();
         assert!(err.to_string().contains("different content"), "{err}");
-        assert_eq!(fs::read(root.join(rel)).unwrap(), b"existing important data");
+        assert_eq!(
+            fs::read(root.join(rel)).unwrap(),
+            b"existing important data"
+        );
     }
 
     #[test]
@@ -843,7 +847,10 @@ mod tests {
         fs::write(root.join(rel), b"x").unwrap();
 
         let to = quarantine(&root, 7, rel).unwrap();
-        assert!(to.ends_with("quarantine/7/data/lights/m31/frame.fits"), "{to:?}");
+        assert!(
+            to.ends_with("quarantine/7/data/lights/m31/frame.fits"),
+            "{to:?}"
+        );
         assert!(to.exists());
         assert!(!root.join(rel).exists());
     }
@@ -853,7 +860,10 @@ mod tests {
         let dir = temp_library();
         let root = dir.path().to_path_buf();
         write_atomic(&root, Path::new("thumbs/ab/x.jpg"), b"jpegbytes").unwrap();
-        assert_eq!(fs::read(root.join("thumbs/ab/x.jpg")).unwrap(), b"jpegbytes");
+        assert_eq!(
+            fs::read(root.join("thumbs/ab/x.jpg")).unwrap(),
+            b"jpegbytes"
+        );
         let leftovers: Vec<_> = fs::read_dir(root.join("thumbs/ab"))
             .unwrap()
             .filter_map(|e| e.ok())

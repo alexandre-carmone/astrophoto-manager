@@ -19,7 +19,7 @@ use sqlx::Row;
 
 use crate::catalog::{self, Candidate, CatalogEntry, FieldGeometry};
 use crate::db::Db;
-use crate::{api, matcher, resolve, AppState};
+use crate::{AppState, api, matcher, resolve};
 
 /// How many runners-up to keep for the rename dropdown. Past a handful the list
 /// stops being a shortlist and starts being the catalogue.
@@ -211,7 +211,12 @@ fn geometry_of(
 ) -> FieldGeometry {
     let w = fov_w.filter(|v| *v > 0.0).unwrap_or(default_fov);
     let h = fov_h.filter(|v| *v > 0.0).unwrap_or(w);
-    FieldGeometry { ra_deg: ra, dec_deg: dec, fov_w_deg: w, fov_h_deg: h }
+    FieldGeometry {
+        ra_deg: ra,
+        dec_deg: dec,
+        fov_w_deg: w,
+        fov_h_deg: h,
+    }
 }
 
 /// Compute and store the best guess for one frame.
@@ -350,7 +355,10 @@ pub async fn backfill(state: &AppState, scope: Scope, frame_ids: &[i64]) -> Resu
         }
     };
 
-    let mut report = BackfillReport { examined: ids.len() as i64, suggested: 0 };
+    let mut report = BackfillReport {
+        examined: ids.len() as i64,
+        suggested: 0,
+    };
     for id in ids {
         match refresh(state, id).await {
             Ok(Some(_)) => report.suggested += 1,
@@ -447,7 +455,8 @@ pub async fn groups(state: &AppState, session_id: Option<i64>) -> Result<Vec<Fie
     // Frames with a position but no name: still one field each, and worth
     // showing so the user can name it once instead of forty times.
     let mut loose: Vec<(i64, f64, f64)> = Vec::new();
-    let mut loose_rows: std::collections::HashMap<i64, &sqlx::sqlite::SqliteRow> = Default::default();
+    let mut loose_rows: std::collections::HashMap<i64, &sqlx::sqlite::SqliteRow> =
+        Default::default();
     // Frames with neither. Nothing to cluster on, but they must still be
     // visible, or the counts on the page would not add up to the session.
     let mut blind: Vec<&sqlx::sqlite::SqliteRow> = Vec::new();
@@ -491,10 +500,26 @@ pub async fn groups(state: &AppState, session_id: Option<i64>) -> Result<Vec<Fie
                     } else {
                         row.get("designation")
                     },
-                    common_name: if is_target { None } else { row.get("common_name") },
-                    object_type: if is_target { row.get("t_type") } else { row.get("object_type") },
-                    ra_j2000_deg: if is_target { row.get("t_ra") } else { row.get("d_ra") },
-                    dec_j2000_deg: if is_target { row.get("t_dec") } else { row.get("d_dec") },
+                    common_name: if is_target {
+                        None
+                    } else {
+                        row.get("common_name")
+                    },
+                    object_type: if is_target {
+                        row.get("t_type")
+                    } else {
+                        row.get("object_type")
+                    },
+                    ra_j2000_deg: if is_target {
+                        row.get("t_ra")
+                    } else {
+                        row.get("d_ra")
+                    },
+                    dec_j2000_deg: if is_target {
+                        row.get("t_dec")
+                    } else {
+                        row.get("d_dec")
+                    },
                     frame_count: 0,
                     total_exposure_s: 0.0,
                     score: 0.0,
@@ -515,7 +540,10 @@ pub async fn groups(state: &AppState, session_id: Option<i64>) -> Result<Vec<Fie
     // Cluster tolerance is half a nominal field: closer than that is the same
     // pointing plus dither, further is a different object.
     let tolerance = (t.default_fov_deg * 0.5).max(0.05);
-    for (i, ids) in cluster_by_pointing(&loose, tolerance).into_iter().enumerate() {
+    for (i, ids) in cluster_by_pointing(&loose, tolerance)
+        .into_iter()
+        .enumerate()
+    {
         let first = loose_rows[&ids[0]];
         let mut group = FieldGroup {
             key: format!("field:{i}"),
@@ -588,7 +616,11 @@ fn accumulate(group: &mut FieldGroup, row: &sqlx::sqlite::SqliteRow) {
     // would let forty confident frames hide two that do not belong.
     let score: Option<f64> = row.get("score");
     if let Some(s) = score {
-        group.score = if group.frame_count == 1 { s } else { group.score.min(s) };
+        group.score = if group.frame_count == 1 {
+            s
+        } else {
+            group.score.min(s)
+        };
     }
     if let Some(sep) = row.get::<Option<f64>, _>("separation_deg") {
         group.mean_separation_deg = Some(match group.mean_separation_deg {
@@ -757,7 +789,11 @@ pub async fn accept(state: &AppState, req: &AcceptRequest) -> Result<AcceptOutco
         .await?
         .get(0);
 
-    Ok(AcceptOutcome { accepted, target_id, target_name })
+    Ok(AcceptOutcome {
+        accepted,
+        target_id,
+        target_name,
+    })
 }
 
 /// Turn a suggestion down. Sticky: no rescan will offer it again.
@@ -808,8 +844,12 @@ mod tests {
         }
     }
 
-    const FIELD: FieldGeometry =
-        FieldGeometry { ra_deg: 10.0, dec_deg: 41.0, fov_w_deg: 2.0, fov_h_deg: 1.5 };
+    const FIELD: FieldGeometry = FieldGeometry {
+        ra_deg: 10.0,
+        dec_deg: 41.0,
+        fov_w_deg: 2.0,
+        fov_h_deg: 1.5,
+    };
 
     #[test]
     fn a_known_target_outranks_an_equally_placed_catalogue_object() {
@@ -957,7 +997,12 @@ mod tests {
             .unwrap();
 
         let fields = groups(&h.state, Some(session_id)).await.unwrap();
-        assert_eq!(fields.len(), 2, "{:?}", fields.iter().map(|g| &g.designation).collect::<Vec<_>>());
+        assert_eq!(
+            fields.len(),
+            2,
+            "{:?}",
+            fields.iter().map(|g| &g.designation).collect::<Vec<_>>()
+        );
         assert_eq!(fields[0].designation.as_deref(), Some("M 31"));
         assert_eq!(fields[0].frame_count, 3);
         assert_eq!(fields[0].total_exposure_s, 900.0);
@@ -1009,16 +1054,22 @@ mod tests {
         .await
         .unwrap();
 
-        let row = sqlx::query(
-            "SELECT target_id, panel_id, needs_review, user_locked, path FROM frames",
-        )
-        .fetch_one(&h.state.db.read)
-        .await
-        .unwrap();
+        let row =
+            sqlx::query("SELECT target_id, panel_id, needs_review, user_locked, path FROM frames")
+                .fetch_one(&h.state.db.read)
+                .await
+                .unwrap();
         assert_eq!(row.get::<Option<i64>, _>(0), Some(outcome.target_id));
-        assert!(row.get::<Option<i64>, _>(1).is_some(), "a panel was assigned");
+        assert!(
+            row.get::<Option<i64>, _>(1).is_some(),
+            "a panel was assigned"
+        );
         assert_eq!(row.get::<i64, _>(2), 0, "no longer needs review");
-        assert_eq!(row.get::<i64, _>(3), 1, "accepting locks the classification");
+        assert_eq!(
+            row.get::<i64, _>(3),
+            1,
+            "accepting locks the classification"
+        );
 
         // The tree layout follows the classification, so the file moved under
         // the target's own directory rather than staying wherever it landed.
@@ -1036,11 +1087,10 @@ mod tests {
         assert_eq!(otype.as_deref(), Some("G"));
         assert!((ra.unwrap() - 10.6848).abs() < 0.01);
 
-        let state: String =
-            sqlx::query_scalar("SELECT state FROM frame_target_suggestions")
-                .fetch_one(&h.state.db.read)
-                .await
-                .unwrap();
+        let state: String = sqlx::query_scalar("SELECT state FROM frame_target_suggestions")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
         assert_eq!(state, "accepted");
     }
 
@@ -1072,7 +1122,11 @@ mod tests {
         // a second target.
         for alias in ["M31", "NGC224", "ANDROMEDAGALAXY"] {
             let found = resolve::find_target(&h.state.db.read, alias).await.unwrap();
-            assert_eq!(found, Some(outcome.target_id), "alias {alias} did not resolve");
+            assert_eq!(
+                found,
+                Some(outcome.target_id),
+                "alias {alias} did not resolve"
+            );
         }
     }
 
@@ -1107,7 +1161,10 @@ mod tests {
         let h = Harness::new().await;
         catalog::seed(&h.state.db).await.unwrap();
         // Empty sky: nothing in the catalogue to offer.
-        h.write_frame("a.fits", &cards(&solved_light(52.0, -70.0, "2026-01-15T22:00:00.000")));
+        h.write_frame(
+            "a.fits",
+            &cards(&solved_light(52.0, -70.0, "2026-01-15T22:00:00.000")),
+        );
         import(&h).await;
 
         let fields = groups(&h.state, None).await.unwrap();
@@ -1124,8 +1181,14 @@ mod tests {
         catalog::seed(&h.state.db).await.unwrap();
 
         // A patch of empty sky, imaged twice with a dither between.
-        h.write_frame("a.fits", &cards(&solved_light(52.0, -70.0, "2026-01-15T22:00:00.000")));
-        h.write_frame("b.fits", &cards(&solved_light(52.01, -70.01, "2026-01-15T22:05:00.000")));
+        h.write_frame(
+            "a.fits",
+            &cards(&solved_light(52.0, -70.0, "2026-01-15T22:00:00.000")),
+        );
+        h.write_frame(
+            "b.fits",
+            &cards(&solved_light(52.01, -70.01, "2026-01-15T22:05:00.000")),
+        );
         import(&h).await;
 
         let fields = groups(&h.state, None).await.unwrap();
@@ -1148,14 +1211,17 @@ mod tests {
         import(&h).await;
 
         // The capture software said what it was; nothing here second-guesses it.
-        let (name,): (String,) = sqlx::query_as(
-            "SELECT t.name FROM frames f JOIN targets t ON t.id = f.target_id",
-        )
-        .fetch_one(&h.state.db.read)
-        .await
-        .unwrap();
+        let (name,): (String,) =
+            sqlx::query_as("SELECT t.name FROM frames f JOIN targets t ON t.id = f.target_id")
+                .fetch_one(&h.state.db.read)
+                .await
+                .unwrap();
         assert_eq!(name, "M 31");
-        assert_eq!(h.count("SELECT COUNT(*) FROM frame_target_suggestions").await, 0);
+        assert_eq!(
+            h.count("SELECT COUNT(*) FROM frame_target_suggestions")
+                .await,
+            0
+        );
         assert!(groups(&h.state, None).await.unwrap().is_empty());
     }
 
@@ -1181,7 +1247,11 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(solve_state, "skipped");
-        assert_eq!(h.count("SELECT COUNT(*) FROM frame_target_suggestions").await, 0);
+        assert_eq!(
+            h.count("SELECT COUNT(*) FROM frame_target_suggestions")
+                .await,
+            0
+        );
     }
 
     #[tokio::test]

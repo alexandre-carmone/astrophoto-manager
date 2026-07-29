@@ -252,6 +252,7 @@ where
     let skipped = api::i(&progress, "skipped").unwrap_or(0);
     let failed = api::i(&progress, "failed").unwrap_or(0);
     let held = api::i(&progress, "held").unwrap_or(0);
+    let warnings = api::i(&progress, "warnings").unwrap_or(0);
     let current = api::opt_s(&progress, "current_path");
     let running = matches!(state.as_str(), "queued" | "discovering" | "running");
     // While discovery is still walking the tree the denominator grows, so the
@@ -288,6 +289,11 @@ where
                 <span class="badge text-state-ok">{imported}" "{words.imported}</span>
                 {(held > 0).then(|| view! {
                     <span class="badge text-state-warn">{held}" awaiting confirmation"</span>
+                })}
+                // Imported, but with something to say about them: counted inside
+                // `imported` above, so this is a note and not another bucket.
+                {(warnings > 0).then(|| view! {
+                    <span class="badge text-state-warn">{warnings}" with a warning"</span>
                 })}
                 {(duplicates > 0).then(|| view! {
                     <span class="badge">{duplicates}" "{words.duplicates}</span>

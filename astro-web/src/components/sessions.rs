@@ -15,9 +15,12 @@
 //! optical trains and its targets are read back out of the files. Nothing is
 //! inferred about where a frame belongs, because you already said.
 //!
-//! Frames that disagree with the session about the night or the train are held
-//! and asked about rather than refused: a two-night session and a two-rig
-//! session are both legitimate, and only you know whether this one is.
+//! Frames that disagree with the session are never refused, but the two ways of
+//! disagreeing are answered differently. A frame from another night is imported
+//! and reported afterwards: a session spanning a weekend is ordinary, and the
+//! night changes nothing about how the frame is filed. A frame from another
+//! optical train is held and asked about first, because the train decides which
+//! calibration masters it will be matched against.
 //!
 //! Progress arrives over SSE. Each event carries a complete snapshot rather than
 //! a delta, so a client that misses events (or reconnects) resynchronises on the
@@ -662,17 +665,64 @@ fn AddFrames(session_id: i64, session: Value) -> impl IntoView {
                 })
             }}
 
+            {move || {
+                let p = progress.get()?;
+                (api::i(&p, "warnings").unwrap_or(0) > 0).then(|| view! { <NoticePanel progress=p /> })
+            }}
+
             {move || active_job.get().map(|id| view! { <JobItems job_id=id /> })}
         </section>
     }
 }
 
-/// Asks before mixing a different night or a different rig into one session.
+/// Says what was odd about frames that were imported anyway.
 ///
-/// Both are legitimate — a session spanning a weekend, or lights and flats from
-/// two trains — so this is a question and not a refusal. Nothing has been
-/// written and no file has moved while it is open, so declining is genuinely
-/// free.
+/// A night that disagrees with the session's is the usual case: perfectly
+/// legitimate — a run spanning a weekend, dawn flats filed with the night
+/// before — so the frames are in, and this is the record of it. Nothing to
+/// answer, which is why it has no buttons.
+#[component]
+fn NoticePanel(progress: Value) -> impl IntoView {
+    let warned = api::i(&progress, "warnings").unwrap_or(0);
+    let notices: Vec<Value> = progress
+        .get("notices")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    view! {
+        <div class="panel p-sp-4 border-border-accent">
+            <h3 class="section-title text-state-warn mb-sp-2">
+                {warned}" frame"{if warned == 1 { " was" } else { "s were" }}
+                " imported with a warning"
+            </h3>
+
+            <div class="space-y-sp-1 mb-sp-2">
+                {notices.iter().map(|m| {
+                    let n = api::i(m, "count").unwrap_or(0);
+                    view! {
+                        <div class="flex items-baseline gap-sp-2 text-sm">
+                            <span class="badge font-mono shrink-0">{n}</span>
+                            <span class="text-text-dim">{api::s(m, "reason")}</span>
+                        </div>
+                    }
+                }).collect_view()}
+            </div>
+
+            <p class="text-xs text-text-faint">
+                "They are in the session. If that was not what you meant, move or trash them from \
+                 the frame list."
+            </p>
+        </div>
+    }
+}
+
+/// Asks before mixing a different rig into one session.
+///
+/// Mixing is legitimate — lights and flats from two trains belong together often
+/// enough — but the train decides which calibration masters a frame is matched
+/// against, so it is worth a question. Nothing has been written and no file has
+/// moved while it is open, so declining is genuinely free.
 #[component]
 fn MismatchDialog<F>(job_id: i64, progress: Value, on_answer: F) -> impl IntoView
 where
@@ -718,7 +768,7 @@ where
 
             <p class="text-xs text-text-faint mb-sp-3">
                 "Nothing has been added yet. Adding them anyway is fine if you meant it — a session \
-                 can legitimately span two nights or two rigs."
+                 can legitimately hold two rigs."
             </p>
 
             <div class="flex gap-sp-2">
@@ -985,8 +1035,15 @@ fn JobItems(job_id: i64) -> impl IntoView {
 
             {move || show.get().then(|| match items.get() {
                 Load::Ready(list) => {
+                    // A committed item carries an `error` only when it was
+                    // imported with a warning, which is exactly the per-file
+                    // detail this list exists to show.
                     let problems: Vec<&Value> = list.iter()
-                        .filter(|i| matches!(api::s(i, "state").as_str(), "failed" | "skipped" | "held"))
+                        .filter(|i| match api::s(i, "state").as_str() {
+                            "failed" | "skipped" | "held" => true,
+                            "committed" => api::opt_s(i, "error").is_some(),
+                            _ => false,
+                        })
                         .collect();
                     if problems.is_empty() {
                         return view! {
@@ -1001,8 +1058,13 @@ fn JobItems(job_id: i64) -> impl IntoView {
                                 let state = api::s(i, "state");
                                 let color = match state.as_str() {
                                     "failed" => "text-state-err",
-                                    "held" => "text-state-warn",
+                                    "held" | "committed" => "text-state-warn",
                                     _ => "text-text-muted",
+                                };
+                                let label = if state == "committed" {
+                                    "imported · warning".to_string()
+                                } else {
+                                    state
                                 };
                                 let stage = api::opt_s(i, "stage_failed");
                                 let path = api::s(i, "source_path");
@@ -1010,7 +1072,7 @@ fn JobItems(job_id: i64) -> impl IntoView {
                                 view! {
                                     <div class="flex items-baseline gap-sp-2 text-sm">
                                         <span class=format!("badge {color}")>
-                                            {state}{stage.map(|s| format!(" · {s}"))}
+                                            {label}{stage.map(|s| format!(" · {s}"))}
                                         </span>
                                         <span class="text-text-dim truncate max-w-[280px]">{path}</span>
                                         {err.map(|e| view! {

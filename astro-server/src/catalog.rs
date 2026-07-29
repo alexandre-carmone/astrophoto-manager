@@ -67,7 +67,11 @@ pub fn parse_tsv(text: &str) -> (Vec<CatalogEntry>, Vec<String>) {
         }
         let f: Vec<&str> = line.split('\t').collect();
         if f.len() < 9 {
-            problems.push(format!("line {}: expected 9+ columns, got {}", i + 1, f.len()));
+            problems.push(format!(
+                "line {}: expected 9+ columns, got {}",
+                i + 1,
+                f.len()
+            ));
             continue;
         }
 
@@ -134,7 +138,9 @@ pub fn parse_tsv(text: &str) -> (Vec<CatalogEntry>, Vec<String>) {
 /// `"Sh2-155"` → `("SH2", "155")`, `"NGC 224"` → `("NGC", "224")`.
 fn split_designation(s: &str) -> (String, String) {
     let norm = normalize_key(s);
-    let split = norm.find(|c: char| c.is_ascii_digit()).unwrap_or(norm.len());
+    let split = norm
+        .find(|c: char| c.is_ascii_digit())
+        .unwrap_or(norm.len());
     if split == 0 || split == norm.len() {
         return (norm.clone(), norm);
     }
@@ -174,12 +180,18 @@ pub async fn seed(db: &Db) -> Result<usize> {
 
     // One transaction: a half-seeded catalogue would produce confidently wrong
     // suggestions, which is worse than no suggestions at all.
-    let mut tx = db.write.begin().await.context("starting the catalogue seed")?;
+    let mut tx = db
+        .write
+        .begin()
+        .await
+        .context("starting the catalogue seed")?;
 
     // A version bump can move an object between catalogues, so replace rather
     // than upsert. Suggestions referencing a dropped row cascade away with it,
     // and `identify::backfill` regenerates them.
-    sqlx::query("DELETE FROM dso_catalog").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM dso_catalog")
+        .execute(&mut *tx)
+        .await?;
 
     for e in entries {
         let row = sqlx::query(
@@ -263,13 +275,11 @@ pub async fn near(
     dec: f64,
     radius_deg: f64,
 ) -> Result<Vec<CatalogEntry>> {
-    let rows = sqlx::query(
-        "SELECT * FROM dso_catalog WHERE dec_j2000_deg BETWEEN ? AND ?",
-    )
-    .bind(dec - radius_deg)
-    .bind(dec + radius_deg)
-    .fetch_all(pool)
-    .await?;
+    let rows = sqlx::query("SELECT * FROM dso_catalog WHERE dec_j2000_deg BETWEEN ? AND ?")
+        .bind(dec - radius_deg)
+        .bind(dec + radius_deg)
+        .fetch_all(pool)
+        .await?;
 
     Ok(rows
         .iter()
@@ -426,12 +436,8 @@ pub fn score_candidates(field: &FieldGeometry, entries: &[CatalogEntry]) -> Vec<
     let mut out: Vec<Candidate> = entries
         .iter()
         .filter_map(|e| {
-            let sep = angle::separation_deg(
-                field.ra_deg,
-                field.dec_deg,
-                e.ra_j2000_deg,
-                e.dec_j2000_deg,
-            );
+            let sep =
+                angle::separation_deg(field.ra_deg, field.dec_deg, e.ra_j2000_deg, e.dec_j2000_deg);
             if sep > limit {
                 return None;
             }
@@ -474,8 +480,12 @@ pub fn score_candidates(field: &FieldGeometry, entries: &[CatalogEntry]) -> Vec<
     let mut kept: Vec<Candidate> = Vec::with_capacity(out.len());
     for c in out {
         let dup = kept.iter().any(|k| {
-            angle::separation_deg(k.ra_j2000_deg, k.dec_j2000_deg, c.ra_j2000_deg, c.dec_j2000_deg)
-                < DUPLICATE_ARCMIN
+            angle::separation_deg(
+                k.ra_j2000_deg,
+                k.dec_j2000_deg,
+                c.ra_j2000_deg,
+                c.dec_j2000_deg,
+            ) < DUPLICATE_ARCMIN
         });
         if !dup {
             kept.push(c);
@@ -555,7 +565,10 @@ Bad Coords\t\tG\tnorth\t41.0\t\t\t\t60\t
     #[test]
     fn the_bundled_catalogue_parses_cleanly() {
         let (entries, problems) = parse_tsv(RAW);
-        assert!(problems.is_empty(), "bundled catalogue has bad rows: {problems:?}");
+        assert!(
+            problems.is_empty(),
+            "bundled catalogue has bad rows: {problems:?}"
+        );
         assert!(
             entries.len() > 10_000,
             "expected a full catalogue, got {}",
@@ -580,7 +593,10 @@ Bad Coords\t\tG\tnorth\t41.0\t\t\t\t60\t
         // outrank everything else, since that is what the scoring leans on.
         let m31 = entries.iter().find(|e| e.norm_key == "M31").expect("M 31");
         assert_eq!(m31.rank, 100);
-        assert!(m31.aliases.iter().any(|a| a == "NGC224"), "Messier fold kept the NGC name");
+        assert!(
+            m31.aliases.iter().any(|a| a == "NGC224"),
+            "Messier fold kept the NGC name"
+        );
         assert!(entries.iter().any(|e| e.norm_key == "SH2155"));
         assert!(entries.iter().any(|e| e.norm_key == "NGC7000"));
 
@@ -594,7 +610,12 @@ Bad Coords\t\tG\tnorth\t41.0\t\t\t\t60\t
     #[test]
     fn a_big_bright_object_wins_a_wide_field() {
         // M 31 (~3.3 deg) centred, with a 2' anonymous galaxy 0.3 deg away.
-        let field = FieldGeometry { ra_deg: 10.68, dec_deg: 41.27, fov_w_deg: 3.0, fov_h_deg: 2.0 };
+        let field = FieldGeometry {
+            ra_deg: 10.68,
+            dec_deg: 41.27,
+            fov_w_deg: 3.0,
+            fov_h_deg: 2.0,
+        };
         let entries = vec![
             entry("M 31", 10.68, 41.27, Some(178.0), 100),
             entry("NGC 9999", 10.68, 41.57, Some(2.0), 60),
@@ -608,7 +629,12 @@ Bad Coords\t\tG\tnorth\t41.0\t\t\t\t60\t
     fn the_same_small_galaxy_wins_a_small_field() {
         // Size fit dominates: at 0.4 deg across, M 31 no longer fits the frame
         // even though its centre is still inside it.
-        let field = FieldGeometry { ra_deg: 10.68, dec_deg: 41.27, fov_w_deg: 0.4, fov_h_deg: 0.3 };
+        let field = FieldGeometry {
+            ra_deg: 10.68,
+            dec_deg: 41.27,
+            fov_w_deg: 0.4,
+            fov_h_deg: 0.3,
+        };
         let entries = vec![
             entry("M 31", 10.68, 41.27, Some(178.0), 100),
             entry("NGC 9999", 10.68, 41.27, Some(9.0), 60),
@@ -619,7 +645,12 @@ Bad Coords\t\tG\tnorth\t41.0\t\t\t\t60\t
 
     #[test]
     fn an_object_past_the_short_edge_is_dropped() {
-        let field = FieldGeometry { ra_deg: 0.0, dec_deg: 0.0, fov_w_deg: 2.0, fov_h_deg: 1.0 };
+        let field = FieldGeometry {
+            ra_deg: 0.0,
+            dec_deg: 0.0,
+            fov_w_deg: 2.0,
+            fov_h_deg: 1.0,
+        };
         let entries = vec![
             entry("Inside", 0.0, 0.2, Some(20.0), 60),
             entry("Outside", 0.0, 0.9, Some(20.0), 60),
@@ -631,7 +662,12 @@ Bad Coords\t\tG\tnorth\t41.0\t\t\t\t60\t
 
     #[test]
     fn prominence_breaks_a_geometric_tie() {
-        let field = FieldGeometry { ra_deg: 0.0, dec_deg: 0.0, fov_w_deg: 1.0, fov_h_deg: 1.0 };
+        let field = FieldGeometry {
+            ra_deg: 0.0,
+            dec_deg: 0.0,
+            fov_w_deg: 1.0,
+            fov_h_deg: 1.0,
+        };
         // Same size, same offset from centre, different prominence.
         let entries = vec![
             entry("LDN 1", 0.0, 0.1, Some(30.0), 40),
@@ -643,16 +679,29 @@ Bad Coords\t\tG\tnorth\t41.0\t\t\t\t60\t
 
     #[test]
     fn an_unknown_size_scores_between_a_good_fit_and_a_bad_one() {
-        let field = FieldGeometry { ra_deg: 0.0, dec_deg: 0.0, fov_w_deg: 1.0, fov_h_deg: 1.0 };
+        let field = FieldGeometry {
+            ra_deg: 0.0,
+            dec_deg: 0.0,
+            fov_w_deg: 1.0,
+            fov_h_deg: 1.0,
+        };
         let fitted = score_candidates(&field, &[entry("A", 0.0, 0.0, Some(30.0), 100)])[0].score;
         let unknown = score_candidates(&field, &[entry("B", 0.0, 0.0, None, 100)])[0].score;
         let tiny = score_candidates(&field, &[entry("C", 0.0, 0.0, Some(0.3), 100)])[0].score;
-        assert!(tiny < unknown && unknown < fitted, "{tiny} < {unknown} < {fitted}");
+        assert!(
+            tiny < unknown && unknown < fitted,
+            "{tiny} < {unknown} < {fitted}"
+        );
     }
 
     #[test]
     fn cross_identifications_at_the_same_position_collapse() {
-        let field = FieldGeometry { ra_deg: 0.0, dec_deg: 0.0, fov_w_deg: 1.0, fov_h_deg: 1.0 };
+        let field = FieldGeometry {
+            ra_deg: 0.0,
+            dec_deg: 0.0,
+            fov_w_deg: 1.0,
+            fov_h_deg: 1.0,
+        };
         let entries = vec![
             entry("M 42", 0.0, 0.0, Some(30.0), 100),
             entry("NGC 1976", 0.0, 0.0001, Some(30.0), 60),
@@ -664,10 +713,18 @@ Bad Coords\t\tG\tnorth\t41.0\t\t\t\t60\t
 
     #[test]
     fn an_empty_or_degenerate_field_yields_nothing() {
-        let field = FieldGeometry { ra_deg: 0.0, dec_deg: 0.0, fov_w_deg: 1.0, fov_h_deg: 1.0 };
+        let field = FieldGeometry {
+            ra_deg: 0.0,
+            dec_deg: 0.0,
+            fov_w_deg: 1.0,
+            fov_h_deg: 1.0,
+        };
         assert!(score_candidates(&field, &[]).is_empty());
 
-        let degenerate = FieldGeometry { fov_w_deg: 0.0, ..field };
+        let degenerate = FieldGeometry {
+            fov_w_deg: 0.0,
+            ..field
+        };
         assert!(score_candidates(&degenerate, &[entry("A", 0.0, 0.0, Some(1.0), 100)]).is_empty());
     }
 

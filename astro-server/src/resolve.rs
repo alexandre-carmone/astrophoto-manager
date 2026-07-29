@@ -48,8 +48,26 @@ pub struct TargetName {
 /// Catalogue prefixes we canonicalize. Ordered longest-first so `SH2` is tried
 /// before `S`, and the two-letter ones before the single letters.
 const CATALOGS: &[&str] = &[
-    "ABELL", "BARNARD", "CED", "GUM", "HICKSON", "LBN", "LDN", "MELOTTE", "NGC", "PGC", "SH2",
-    "STOCK", "TRUMPLER", "UGC", "VDB", "COLLINDER", "IC", "M", "B", "CR",
+    "ABELL",
+    "BARNARD",
+    "CED",
+    "GUM",
+    "HICKSON",
+    "LBN",
+    "LDN",
+    "MELOTTE",
+    "NGC",
+    "PGC",
+    "SH2",
+    "STOCK",
+    "TRUMPLER",
+    "UGC",
+    "VDB",
+    "COLLINDER",
+    "IC",
+    "M",
+    "B",
+    "CR",
 ];
 
 /// Trailing tokens that are a *filter*, not part of the object's name.
@@ -147,11 +165,7 @@ fn split_panel_marker(s: &str) -> (String, Option<i64>, Option<String>) {
                 let head = s[..pos].trim_end_matches([' ', '-', '_', '#']);
                 if !head.trim().is_empty() {
                     let n = digits.parse::<i64>().ok();
-                    return (
-                        head.trim().to_string(),
-                        n,
-                        n.map(|n| format!("Panel {n}")),
-                    );
+                    return (head.trim().to_string(), n, n.map(|n| format!("Panel {n}")));
                 }
             }
         }
@@ -257,7 +271,12 @@ pub async fn find_target_by_position(
 }
 
 /// Create a target, or return the existing one with the same canonical name.
-pub async fn get_or_create_target(db: &Db, name: &TargetName, ra: Option<f64>, dec: Option<f64>) -> Result<i64> {
+pub async fn get_or_create_target(
+    db: &Db,
+    name: &TargetName,
+    ra: Option<f64>,
+    dec: Option<f64>,
+) -> Result<i64> {
     if let Some(id) = find_target(&db.read, &name.norm).await? {
         // Backfill coordinates for a target that was created from a name alone.
         if ra.is_some() {
@@ -306,7 +325,12 @@ pub async fn get_or_create_target(db: &Db, name: &TargetName, ra: Option<f64>, d
 pub fn night_of(observed: DateTime<Utc>, timezone: &str) -> String {
     let tz: Tz = timezone.parse().unwrap_or(chrono_tz::UTC);
     let local = observed.with_timezone(&tz) - Duration::hours(12);
-    format!("{:04}-{:02}-{:02}", local.year(), local.month(), local.day())
+    format!(
+        "{:04}-{:02}-{:02}",
+        local.year(),
+        local.month(),
+        local.day()
+    )
 }
 
 /// Find the site whose coordinates are within ~1 km of the frame's, else the
@@ -721,8 +745,16 @@ pub async fn assign_panel(
     // clustering can recover. It also needs no "this is a mosaic" confirmation —
     // an explicit panel number *is* that confirmation.
     if let Some(p) = explicit_panel {
-        let id = create_panel(db, target_id, p.index, ra, dec, tolerance, p.label.as_deref())
-            .await?;
+        let id = create_panel(
+            db,
+            target_id,
+            p.index,
+            ra,
+            dec,
+            tolerance,
+            p.label.as_deref(),
+        )
+        .await?;
         return Ok((id, false));
     }
 
@@ -748,10 +780,7 @@ pub async fn assign_panel(
 
     let mut best: Option<(i64, f64)> = None;
     for p in &panels {
-        let (pra, pdec) = match (
-            p.get::<Option<f64>, _>(2),
-            p.get::<Option<f64>, _>(3),
-        ) {
+        let (pra, pdec) = match (p.get::<Option<f64>, _>(2), p.get::<Option<f64>, _>(3)) {
             (Some(a), Some(b)) => (a, b),
             _ => continue,
         };
@@ -881,7 +910,10 @@ mod tests {
         // 'M31_L' is M31 shot through luminance, not a target called M31_L.
         assert_eq!(parse_target_name("M31_L").unwrap().norm, "M31");
         assert_eq!(parse_target_name("M31-Ha").unwrap().norm, "M31");
-        assert_eq!(parse_target_name("NGC 7000 - OIII").unwrap().norm, "NGC7000");
+        assert_eq!(
+            parse_target_name("NGC 7000 - OIII").unwrap().norm,
+            "NGC7000"
+        );
     }
 
     #[test]
@@ -901,7 +933,10 @@ mod tests {
             assert_eq!(t.panel, Some(panel), "failed on {raw:?}");
         }
         assert_eq!(
-            parse_target_name("M31 Panel 2").unwrap().panel_label.as_deref(),
+            parse_target_name("M31 Panel 2")
+                .unwrap()
+                .panel_label
+                .as_deref(),
             Some("Panel 2")
         );
     }
@@ -1176,7 +1211,10 @@ mod tests {
     async fn a_filterless_frame_gets_the_sentinel_filter_not_null() {
         // The flat matcher joins on filter equality, and NULL never equals NULL.
         let db = Db::open_in_memory().await.unwrap();
-        assert_eq!(get_or_create_filter(&db, None).await.unwrap(), FILTER_NONE_ID);
+        assert_eq!(
+            get_or_create_filter(&db, None).await.unwrap(),
+            FILTER_NONE_ID
+        );
         assert_eq!(
             get_or_create_filter(&db, Some("None")).await.unwrap(),
             FILTER_NONE_ID
@@ -1234,8 +1272,12 @@ mod tests {
         };
         let cam = get_or_create_camera(&db, &meta).await.unwrap();
         let scope = get_or_create_telescope(&db, &meta).await.unwrap();
-        let a = get_or_create_train(&db, scope, cam, Some(550.0)).await.unwrap();
-        let b = get_or_create_train(&db, scope, cam, Some(550.0)).await.unwrap();
+        let a = get_or_create_train(&db, scope, cam, Some(550.0))
+            .await
+            .unwrap();
+        let b = get_or_create_train(&db, scope, cam, Some(550.0))
+            .await
+            .unwrap();
         assert_eq!(a, b);
 
         let row = sqlx::query("SELECT name, is_confirmed FROM optical_trains WHERE id = ?")
@@ -1263,17 +1305,19 @@ mod tests {
             .await
             .unwrap();
         // A dither of a few arcseconds must land on the same panel.
-        let (p2, flag2) = assign_panel(&db, t, Some(10.6805), Some(41.2703), Some(1.0), false, None)
-            .await
-            .unwrap();
+        let (p2, flag2) =
+            assign_panel(&db, t, Some(10.6805), Some(41.2703), Some(1.0), false, None)
+                .await
+                .unwrap();
         assert_eq!(p1, p2);
         assert!(!flag1 && !flag2);
 
-        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM mosaic_panels WHERE target_id = ?")
-            .bind(t)
-            .fetch_one(&db.read)
-            .await
-            .unwrap();
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM mosaic_panels WHERE target_id = ?")
+                .bind(t)
+                .fetch_one(&db.read)
+                .await
+                .unwrap();
         assert_eq!(count, 1);
     }
 
@@ -1294,16 +1338,18 @@ mod tests {
             .await
             .unwrap();
 
-        let (_, needs_review) = assign_panel(&db, t, Some(11.68), Some(41.27), Some(1.0), false, None)
-            .await
-            .unwrap();
+        let (_, needs_review) =
+            assign_panel(&db, t, Some(11.68), Some(41.27), Some(1.0), false, None)
+                .await
+                .unwrap();
         assert!(needs_review);
 
-        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM mosaic_panels WHERE target_id = ?")
-            .bind(t)
-            .fetch_one(&db.read)
-            .await
-            .unwrap();
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM mosaic_panels WHERE target_id = ?")
+                .bind(t)
+                .fetch_one(&db.read)
+                .await
+                .unwrap();
         assert_eq!(count, 1, "no panel may be invented automatically");
     }
 
@@ -1383,7 +1429,9 @@ mod tests {
                 label: Some("Panel 3".into()),
             })
         };
-        let a = assign_panel(&db, t, None, None, None, false, r()).await.unwrap();
+        let a = assign_panel(&db, t, None, None, None, false, r())
+            .await
+            .unwrap();
         // A later frame carries coordinates the first one lacked; they should be
         // backfilled onto the existing panel rather than lost.
         let b = assign_panel(&db, t, Some(10.68), Some(41.27), None, false, r())
@@ -1406,8 +1454,12 @@ mod tests {
         let t = get_or_create_target(&db, &parse_target_name("M 31").unwrap(), None, None)
             .await
             .unwrap();
-        let (p1, _) = assign_panel(&db, t, None, None, None, false, None).await.unwrap();
-        let (p2, _) = assign_panel(&db, t, None, None, None, false, None).await.unwrap();
+        let (p1, _) = assign_panel(&db, t, None, None, None, false, None)
+            .await
+            .unwrap();
+        let (p2, _) = assign_panel(&db, t, None, None, None, false, None)
+            .await
+            .unwrap();
         assert_eq!(p1, p2);
     }
 
@@ -1422,7 +1474,9 @@ mod tests {
         .await
         .unwrap();
 
-        let id = resolve_site(&db, Some(45.7503), Some(4.8501)).await.unwrap();
+        let id = resolve_site(&db, Some(45.7503), Some(4.8501))
+            .await
+            .unwrap();
         assert_eq!(site_timezone(&db.read, id).await, "Europe/Paris");
 
         // Somewhere else entirely falls back to the sentinel site.
@@ -1432,4 +1486,3 @@ mod tests {
         assert_eq!(resolve_site(&db, None, None).await.unwrap(), 1);
     }
 }
-

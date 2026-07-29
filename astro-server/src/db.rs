@@ -381,7 +381,9 @@ mod tests {
     #[tokio::test]
     async fn match_config_reads_overrides_from_meta() {
         let db = Db::open_in_memory().await.unwrap();
-        db.set_setting("dark_temp_tolerance_c", "0.5").await.unwrap();
+        db.set_setting("dark_temp_tolerance_c", "0.5")
+            .await
+            .unwrap();
         let cfg = db.match_config().await;
         assert_eq!(cfg.dark_temp_tolerance_c, 0.5);
         // Unset keys keep their compiled default.

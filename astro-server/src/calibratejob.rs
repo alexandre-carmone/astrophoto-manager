@@ -35,7 +35,7 @@ use sqlx::Row;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Db;
-use crate::{ingest, library, AppState};
+use crate::{AppState, ingest, library};
 
 /// Bumped when the calibration arithmetic changes.
 pub const CALIBRATOR_VERSION: i64 = 1;
@@ -449,9 +449,7 @@ async fn run(
                 tracing::debug!(job_id, frame = light.id, calibrated_id, "light calibrated");
                 record(&state, job_id, "imported", None).await?
             }
-            CalibrateOutcome::AlreadyDone => {
-                record(&state, job_id, "duplicates", None).await?
-            }
+            CalibrateOutcome::AlreadyDone => record(&state, job_id, "duplicates", None).await?,
             CalibrateOutcome::Skipped(reason) => {
                 tracing::info!(job_id, frame = light.id, %reason, "light skipped");
                 record(&state, job_id, "skipped", Some(reason)).await?
@@ -481,9 +479,7 @@ async fn calibrate_one(
         return Ok(CalibrateOutcome::Skipped(unmet.join("; ")));
     }
     if assigned.is_empty() {
-        return Ok(CalibrateOutcome::Skipped(
-            "no masters to apply".into(),
-        ));
+        return Ok(CalibrateOutcome::Skipped("no masters to apply".into()));
     }
 
     // A cropped readout would need every master indexed at an offset, which the
@@ -530,7 +526,14 @@ async fn calibrate_one(
         .and_then(|p| p.parse::<BayerPattern>().ok());
     for m in &assigned {
         cache
-            .ensure(state, m, &req.params, light.width_px as usize, light.height_px as usize, cfa)
+            .ensure(
+                state,
+                m,
+                &req.params,
+                light.width_px as usize,
+                light.height_px as usize,
+                cfa,
+            )
             .await?;
     }
 
@@ -856,7 +859,12 @@ async fn publish(state: &AppState, job_id: i64) {
     }
 }
 
-async fn finish(state: &AppState, job_id: i64, job_state: &str, note: Option<String>) -> Result<()> {
+async fn finish(
+    state: &AppState,
+    job_id: i64,
+    job_state: &str,
+    note: Option<String>,
+) -> Result<()> {
     sqlx::query(
         "UPDATE ingest_jobs SET state = ?, error = COALESCE(?, error),
             finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?",

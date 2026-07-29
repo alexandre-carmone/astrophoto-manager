@@ -64,8 +64,7 @@ impl MmapFrames {
 
         for relative in relative_paths {
             let path = root.join(relative);
-            let file = File::open(&path)
-                .with_context(|| format!("opening {}", path.display()))?;
+            let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
             let len = file.metadata()?.len() as usize;
 
             // Map only the header prefix first, so a malformed file costs a small
@@ -198,8 +197,8 @@ pub fn load_frame(root: &Path, relative: &str) -> Result<(fits::Image, Header)> 
     let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
     let map = unsafe { memmap2::Mmap::map(&file) }
         .with_context(|| format!("mapping {}", path.display()))?;
-    let header = fits::parse_header(&map)
-        .with_context(|| format!("parsing the header of {relative}"))?;
+    let header =
+        fits::parse_header(&map).with_context(|| format!("parsing the header of {relative}"))?;
     let image = fits::read_image(&map, &header)
         .with_context(|| format!("reading the pixels of {relative}"))?;
     Ok((image, header))
@@ -208,7 +207,7 @@ pub fn load_frame(root: &Path, relative: &str) -> Result<(fits::Image, Header)> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use astro_core::fits::{build_header_blocks, BLOCK_SIZE};
+    use astro_core::fits::{BLOCK_SIZE, build_header_blocks};
 
     /// `MmapFrames` holds memory maps and is deliberately not `Debug`, so
     /// `unwrap_err` is unavailable.

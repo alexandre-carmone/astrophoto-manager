@@ -322,8 +322,7 @@ pub async fn import(
     let offset_adu = req.offset_adu.or(meta.offset_adu);
     if gain.is_none() {
         warnings.push(
-            "no GAIN card: this master will only match lights whose gain is also unknown"
-                .into(),
+            "no GAIN card: this master will only match lights whose gain is also unknown".into(),
         );
     }
     if offset_adu.is_none() {
@@ -406,7 +405,12 @@ pub async fn import(
         (true, Some(id)) => format!("train-{id}"),
         _ => camera.name.clone(),
     };
-    let relative = library::master_path(role, &scope, &detail_slug(meta, filter_id, set_temp_c), &hash);
+    let relative = library::master_path(
+        role,
+        &scope,
+        &detail_slug(meta, filter_id, set_temp_c),
+        &hash,
+    );
 
     let placed = {
         let root = state.config.library_root.clone();
@@ -492,8 +496,7 @@ pub async fn import(
 // ── Reading the file ─────────────────────────────────────────────────────────
 
 fn decode(path: &Path, filename: &str) -> Result<Decoded> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("opening {}", path.display()))?;
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let map = unsafe { memmap2::Mmap::map(&file) }?;
     let header = fits::parse_header(&map).context("parsing the FITS header")?;
 
@@ -613,7 +616,7 @@ fn detail_slug(meta: &FrameMeta, filter_id: Option<i64>, set_temp_c: Option<f64>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ingest::tests::{as_cards, Harness};
+    use crate::ingest::tests::{Harness, as_cards};
 
     /// The cards a master carries once a stacking tool has written it: the
     /// signature-bearing ones survive, `IMAGETYP` names the master, and there is
@@ -666,7 +669,12 @@ mod tests {
         let outcome = import(&h.state, &path, "master_dark.fits", &dark_request(session))
             .await
             .unwrap();
-        let Outcome::Imported { master_id, master_type, .. } = outcome else {
+        let Outcome::Imported {
+            master_id,
+            master_type,
+            ..
+        } = outcome
+        else {
             panic!("expected an import, got {outcome:?}");
         };
         assert_eq!(master_type, CalibRole::Dark);
@@ -739,7 +747,12 @@ mod tests {
         let outcome = import(&h.state, &path, "master_dark.fits", &dark_request(session))
             .await
             .unwrap();
-        let Outcome::Imported { master_id, warnings, .. } = outcome else {
+        let Outcome::Imported {
+            master_id,
+            warnings,
+            ..
+        } = outcome
+        else {
             panic!("expected an import, got {outcome:?}");
         };
 
@@ -756,7 +769,9 @@ mod tests {
 
         // And the warning that would have fired is absent, because it matched.
         assert!(
-            !warnings.iter().any(|w| w.contains("shares this master's signature")),
+            !warnings
+                .iter()
+                .any(|w| w.contains("shares this master's signature")),
             "{warnings:?}"
         );
     }
@@ -783,12 +798,19 @@ mod tests {
         )
         .await
         .unwrap();
-        let Outcome::Imported { warnings, master_type, .. } = outcome else {
+        let Outcome::Imported {
+            warnings,
+            master_type,
+            ..
+        } = outcome
+        else {
             panic!("expected an import, got {outcome:?}");
         };
         assert_eq!(master_type, CalibRole::Bias);
         assert!(
-            warnings.iter().any(|w| w.contains("no light in the library")),
+            warnings
+                .iter()
+                .any(|w| w.contains("no light in the library")),
             "{warnings:?}"
         );
     }
@@ -868,7 +890,13 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(third, Outcome::Duplicate { attached_to_session: false, .. }),
+            matches!(
+                third,
+                Outcome::Duplicate {
+                    attached_to_session: false,
+                    ..
+                }
+            ),
             "{third:?}"
         );
         assert_eq!(
@@ -914,7 +942,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let Outcome::Imported { master_id, master_type, .. } = outcome else {
+        let Outcome::Imported {
+            master_id,
+            master_type,
+            ..
+        } = outcome
+        else {
             panic!("expected an import, got {outcome:?}");
         };
         assert_eq!(master_type, CalibRole::Flat);
@@ -932,7 +965,6 @@ mod tests {
         assert!(row.get::<Option<i64>, _>(1).is_some(), "flat has no train");
         assert!(row.get::<Option<i64>, _>(2).is_some(), "flat has no filter");
     }
-
 
     /// Attaching a master to a session must not change what may be added to it
     /// afterwards.
