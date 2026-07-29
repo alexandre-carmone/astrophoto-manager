@@ -39,6 +39,14 @@ struct Overrides {
     target: RwSignal<String>,
     mosaic: RwSignal<bool>,
     panel: RwSignal<String>,
+    /// What these files are. Empty means "read it from the header", which is
+    /// right whenever the header says.
+    ///
+    /// Unlike the other three this is not in the collapsed overrides panel: it
+    /// is the one assertion that decides whether a file can be imported *at
+    /// all*, so it sits above the scan and upload controls where you choose
+    /// before you pick the files rather than after they were refused.
+    frame_type: RwSignal<String>,
 }
 
 impl Overrides {
@@ -47,6 +55,7 @@ impl Overrides {
             target: RwSignal::new(String::new()),
             mosaic: RwSignal::new(false),
             panel: RwSignal::new(String::new()),
+            frame_type: RwSignal::new(String::new()),
         }
     }
 
@@ -69,6 +78,10 @@ impl Overrides {
         if let Some(n) = self.panel_number() {
             map.insert("panel".into(), json!(n));
         }
+        let kind = self.frame_type.get();
+        if !kind.is_empty() {
+            map.insert("frame_type".into(), json!(kind));
+        }
         Value::Object(map)
     }
 
@@ -84,7 +97,59 @@ impl Overrides {
         if let Some(n) = self.panel_number() {
             parts.push(format!("panel={n}"));
         }
+        let kind = self.frame_type.get();
+        if !kind.is_empty() {
+            parts.push(format!("frame_type={kind}"));
+        }
         format!("?{}", parts.join("&"))
+    }
+}
+
+/// The frame types you can assert, and what to call them on a button.
+const FRAME_TYPES: [(&str, &str); 6] = [
+    ("", "From the header"),
+    ("light", "Lights"),
+    ("dark", "Darks"),
+    ("flat", "Flats"),
+    ("bias", "Bias"),
+    ("darkflat", "Dark-flats"),
+];
+
+/// The same, for a master. No "light": a light is not a master, and offering it
+/// would be offering a mistake.
+const MASTER_TYPES: [(&str, &str); 5] = [
+    ("", "From the header"),
+    ("dark", "Dark"),
+    ("flat", "Flat"),
+    ("bias", "Bias"),
+    ("darkflat", "Dark-flat"),
+];
+
+/// A row of buttons, one per type, exactly one of them current.
+///
+/// Buttons rather than a `<select>` because this is the first decision of the
+/// import and not an afterthought: every option is visible without opening
+/// anything, and choosing one is a single click.
+#[component]
+fn TypePicker(
+    #[prop(into)] options: Vec<(&'static str, &'static str)>,
+    selected: RwSignal<String>,
+) -> impl IntoView {
+    view! {
+        <div class="flex flex-wrap gap-sp-1">
+            {options.into_iter().map(|(value, label)| {
+                let is_current = move || selected.get() == value;
+                view! {
+                    <button
+                        class=move || format!(
+                            "btn {}",
+                            if is_current() { "btn--primary" } else { "" }
+                        )
+                        on:click=move |_| selected.set(value.to_string())
+                    >{label}</button>
+                }
+            }).collect_view()}
+        </div>
     }
 }
 
@@ -523,6 +588,27 @@ fn AddFrames(session_id: i64, session: Value) -> impl IntoView {
             </div>
 
             <div>
+                <label class="text-xs text-text-muted mb-sp-1 block">"What are these files?"</label>
+                <TypePicker options=FRAME_TYPES.to_vec() selected=overrides.frame_type />
+                <p class="mt-sp-1 text-xs text-text-faint">
+                    {move || match overrides.frame_type.get().as_str() {
+                        // The default, and the right answer whenever IMAGETYP is
+                        // present and understood — which is most of the time.
+                        "" => "Each file is classified from its own IMAGETYP. Choose a type \
+                               instead when your files carry none — a DSLR conversion, or \
+                               anything a script has rewritten — or when the header is simply \
+                               wrong.".to_string(),
+                        kind => format!(
+                            "Every file in this import is filed as {}, whatever its header says.",
+                            FRAME_TYPES.iter().find(|(v, _)| *v == kind)
+                                .map(|(_, l)| l.to_lowercase())
+                                .unwrap_or_else(|| kind.to_string())
+                        ),
+                    }}
+                </p>
+            </div>
+
+            <div>
                 <label class="text-xs text-text-muted mb-sp-1 block">"Scan a folder on the server"</label>
                 <div class="flex gap-sp-2">
                     <input
@@ -813,7 +899,19 @@ fn UploadPanel(session_id: i64, overrides: Overrides) -> impl IntoView {
                     }
                 }
             >
-                <div class="text-sm text-text-dim">"Drop FITS files here"</div>
+                // Echoes the chosen type, so a wrong choice is caught at the
+                // moment of dropping rather than in the results list.
+                <div class="text-sm text-text-dim">
+                    {move || match overrides.frame_type.get().as_str() {
+                        "" => "Drop FITS files here".to_string(),
+                        kind => format!(
+                            "Drop {} here",
+                            FRAME_TYPES.iter().find(|(v, _)| *v == kind)
+                                .map(|(_, l)| l.to_lowercase())
+                                .unwrap_or_else(|| kind.to_string())
+                        ),
+                    }}
+                </div>
                 <div class="mt-sp-2 text-xs text-text-faint">
                     "For a whole night, prefer the folder scan — it is much faster."
                 </div>
@@ -1182,28 +1280,20 @@ fn SessionMasters(session_id: i64, session: Value) -> impl IntoView {
 
             {move || show_form.get().then(|| view! {
                 <div class="border border-border-base rounded-lg p-sp-4 space-y-sp-4">
-                    <div class="grid gap-sp-4" style="grid-template-columns: 1fr 1fr">
-                        <div>
-                            <label class="text-xs text-text-muted mb-sp-1 block">"Type"</label>
-                            <select
-                                class="input"
-                                prop:value=move || form.master_type.get()
-                                on:change=move |ev| form.master_type.set(event_target_value(&ev))
-                            >
-                                <option value="">"Read it from the header"</option>
-                                <option value="dark">"Master dark"</option>
-                                <option value="bias">"Master bias"</option>
-                                <option value="flat">"Master flat"</option>
-                                <option value="darkflat">"Master dark-flat"</option>
-                            </select>
-                            <p class="mt-sp-1 text-xs text-text-faint">
-                                <span class="font-mono">"Master Dark"</span>", "
-                                <span class="font-mono">"MASTERFLAT"</span>" and the plain type \
-                                 names are all understood. Choose one when the header says \
-                                 nothing useful."
-                            </p>
-                        </div>
+                    <div>
+                        <label class="text-xs text-text-muted mb-sp-1 block">
+                            "Which kind of master?"
+                        </label>
+                        <TypePicker options=MASTER_TYPES.to_vec() selected=form.master_type />
+                        <p class="mt-sp-1 text-xs text-text-faint">
+                            <span class="font-mono">"Master Dark"</span>", "
+                            <span class="font-mono">"MASTERFLAT"</span>" and the plain type \
+                             names are all understood, so the default is usually right. \
+                             Choose one when the header says nothing useful."
+                        </p>
+                    </div>
 
+                    <div class="grid gap-sp-4" style="grid-template-columns: 1fr 1fr">
                         <div>
                             <label class="text-xs text-text-muted mb-sp-1 block">
                                 "Frames stacked into it"
@@ -1219,6 +1309,20 @@ fn SessionMasters(session_id: i64, session: Value) -> impl IntoView {
                             <p class="mt-sp-1 text-xs text-text-faint">
                                 "The matcher scores a master with an unknown count as a thin set, \
                                  so it is worth filling in when the header lost it."
+                            </p>
+                        </div>
+
+                        <div>
+                            <label class="text-xs text-text-muted mb-sp-1 block">"Built by"</label>
+                            <input
+                                class="input"
+                                placeholder="siril, pixinsight, wbpp, nina…"
+                                prop:value=move || form.built_by.get()
+                                on:input=move |ev| form.built_by.set(event_target_value(&ev))
+                            />
+                            <p class="mt-sp-1 text-xs text-text-faint">
+                                "Recorded as the master's provenance, so a rebuild years from now \
+                                 knows what produced this one."
                             </p>
                         </div>
                     </div>
@@ -1262,25 +1366,14 @@ fn SessionMasters(session_id: i64, session: Value) -> impl IntoView {
                         </span>
                     </label>
 
-                    <div class="grid gap-sp-4" style="grid-template-columns: 1fr 1fr">
-                        <div>
-                            <label class="text-xs text-text-muted mb-sp-1 block">"Name"</label>
-                            <input
-                                class="input"
-                                placeholder="optional — e.g. 300s dark library 2026"
-                                prop:value=move || form.name.get()
-                                on:input=move |ev| form.name.set(event_target_value(&ev))
-                            />
-                        </div>
-                        <div>
-                            <label class="text-xs text-text-muted mb-sp-1 block">"Built by"</label>
-                            <input
-                                class="input"
-                                placeholder="siril, pixinsight, wbpp, nina…"
-                                prop:value=move || form.built_by.get()
-                                on:input=move |ev| form.built_by.set(event_target_value(&ev))
-                            />
-                        </div>
+                    <div>
+                        <label class="text-xs text-text-muted mb-sp-1 block">"Name"</label>
+                        <input
+                            class="input"
+                            placeholder="optional — e.g. 300s dark library 2026"
+                            prop:value=move || form.name.get()
+                            on:input=move |ev| form.name.set(event_target_value(&ev))
+                        />
                     </div>
 
                     <div>

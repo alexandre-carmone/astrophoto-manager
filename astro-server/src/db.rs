@@ -223,7 +223,43 @@ mod tests {
         assert_eq!(db.setting("stacker_version", -1i64).await, 1);
         assert_eq!(db.setting("stack_min_frames", -1i64).await, 5);
         assert_eq!(db.setting("flat_min_divisor", 0.0).await, 0.05);
-        assert_eq!(db.setting("schema_version", -1i64).await, 4);
+    }
+
+    /// The asserted frame type from 0008, and the `schema_version` that says the
+    /// whole chain ran. Kept with the newest migration rather than an older
+    /// one, so adding a migration means touching the test that tracks it.
+    #[tokio::test]
+    async fn the_import_frame_type_override_is_in_place_and_constrained() {
+        let db = Db::open_in_memory().await.unwrap();
+
+        for frame_type in ["light", "dark", "flat", "bias", "darkflat"] {
+            sqlx::query(
+                "INSERT INTO ingest_jobs (kind, state, override_frame_type)
+                 VALUES ('upload', 'queued', ?)",
+            )
+            .bind(frame_type)
+            .execute(&db.write)
+            .await
+            .unwrap_or_else(|e| panic!("frame type {frame_type} was rejected: {e}"));
+        }
+
+        // NULL is the default and means "read it from the header".
+        sqlx::query("INSERT INTO ingest_jobs (kind, state) VALUES ('scan', 'queued')")
+            .execute(&db.write)
+            .await
+            .unwrap();
+
+        // The CHECK is declared on an added column, which SQLite permits and
+        // which no test would otherwise exercise.
+        let bad = sqlx::query(
+            "INSERT INTO ingest_jobs (kind, state, override_frame_type)
+             VALUES ('upload', 'queued', 'master')",
+        )
+        .execute(&db.write)
+        .await;
+        assert!(bad.is_err(), "a nonsense frame type was accepted");
+
+        assert_eq!(db.setting("schema_version", -1i64).await, 5);
     }
 
     #[tokio::test]

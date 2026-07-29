@@ -35,11 +35,12 @@ are mapped into columns with the vendor quirks handled (see
 which are not science data — focus runs, alignment exposures — are skipped rather
 than counted.
 
-**Import overrides** — three things genuinely cannot be read reliably from a
+**Import overrides** — a few things genuinely cannot be read reliably from a
 header, so the import form lets you assert them instead. All optional:
 
 | Field | What it does |
 |---|---|
+| Frame type | Files everything in the import as lights, darks, flats, bias or dark-flats, whatever `IMAGETYP` says — and whether or not it says anything. Pick one from the row of buttons above the scan and upload controls. |
 | Target | Files every light in the import under one target, whatever `OBJECT` says. For when the header holds a sequence name, or nothing. Calibration frames are unaffected. |
 | Date (night of) | Assigns everything to that session, and lets frames with no `DATE-OBS` be imported at all. Each frame keeps its own timestamp where it has one. |
 | Panel number | Puts every light on one mosaic panel, for the layout where each panel was captured into its own folder. |
@@ -47,6 +48,17 @@ header, so the import form lets you assert them instead. All optional:
 
 They apply to the folder scan and to uploads alike, and are recorded on the job
 so the import history still explains itself weeks later.
+
+The frame type is the one that decides whether a file can be imported *at all*.
+`IMAGETYP` is usually present and every spelling of it we have met is understood,
+so the default — read it from the header — is normally right; but a DSLR
+conversion or a script's output often carries none, the directory-name fallback
+only fires when the directory happens to be called `Darks`, and the file was then
+**skipped** with no way to answer the question. Choosing a type answers it. It
+wins outright, including over a header naming something we would otherwise refuse
+to import: it is an assertion you typed about files you chose. The protection
+against sweeping up focus runs and alignment exposures still applies to every
+import that leaves it unset, which is all of them by default.
 
 **Field identification** — a light whose `OBJECT` card is a sequence name, or
 blank, is not lost. Where the telescope pointed is read from the header's WCS,

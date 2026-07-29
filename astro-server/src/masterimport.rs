@@ -933,6 +933,62 @@ mod tests {
         assert!(row.get::<Option<i64>, _>(2).is_some(), "flat has no filter");
     }
 
+
+    /// Attaching a master to a session must not change what may be added to it
+    /// afterwards.
+    ///
+    /// The master import resolves — and where necessary creates — a camera, a
+    /// telescope, an optical train and a filter, which are the same rows the
+    /// ingest resolves for a frame. `session_mismatch` reads trains from
+    /// `frames`, so a master cannot make a light disagree with its session; this
+    /// test is what keeps that true.
+    #[tokio::test]
+    async fn lights_can_still_be_added_after_a_master_flat() {
+        let h = Harness::new().await;
+        let session = a_session(&h).await;
+
+        let master = h.write_frame_with(
+            "master_flat.fits",
+            &as_cards(&master_cards("Master Flat", "3.0", "Ha")),
+            |_| 20000,
+        );
+        import(
+            &h.state,
+            &master,
+            "master_flat.fits",
+            &MasterImport {
+                session_id: Some(session),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // Out of the way, so the scan below sees only the light.
+        std::fs::remove_file(&master).unwrap();
+
+        let mut light = master_cards("Light Frame", "300.0", "Ha");
+        light.push(("OBJECT", "'M 31'".to_string()));
+        h.write_frame_with("light/light_0.fits", &as_cards(&light), |_| 1600);
+
+        let job = h
+            .scan_with(
+                h.source.clone(),
+                false,
+                crate::ingest::ImportOverrides {
+                    session_id: Some(session),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let p = h.await_job(job).await.unwrap();
+        assert_eq!(
+            (p.imported, p.failed, p.held, p.skipped),
+            (1, 0, 0, 0),
+            "a master flat blocked the lights that follow it: {p:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_light_frame_is_not_accepted_as_a_master() {
         let h = Harness::new().await;

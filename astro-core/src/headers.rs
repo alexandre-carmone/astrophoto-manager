@@ -25,6 +25,13 @@ pub struct FrameMeta {
     /// Set when `IMAGETYP` names something we deliberately refuse to import
     /// (focus runs, alignment exposures, live-stack previews).
     pub skip_reason: Option<&'static str>,
+    /// Confidence deducted for uncertainty about the frame type specifically.
+    ///
+    /// Recorded separately from `confidence` so an import that *asserts* the
+    /// type can credit back exactly what was taken, rather than a guess at it —
+    /// the three ways of being unsure (unrecognised `IMAGETYP`, inferred from a
+    /// directory name, nothing at all) cost different amounts.
+    pub type_penalty: f64,
 
     pub date_obs_utc: Option<String>,
     pub exposure_s: Option<f64>,
@@ -211,6 +218,13 @@ fn extract_frame_type(header: &Header, path_hint: Option<&str>, m: &mut FrameMet
     // ASIAIR writes FRAME rather than IMAGETYP.
     m.imagetyp_text = text(header, &["IMAGETYP", "FRAME", "IMGTYPE", "FRAMETYP"]);
 
+    // Every `warn` below is also recorded in `type_penalty`, so an import that
+    // asserts the type can hand back precisely this much and no more.
+    let warn_type = |m: &mut FrameMeta, penalty: f64, message: String| {
+        m.type_penalty += penalty;
+        m.warn(penalty, message);
+    };
+
     if let Some(raw) = m.imagetyp_text.clone() {
         let norm = normalize_image_type(&raw);
         match classify_image_type(&norm) {
@@ -223,7 +237,7 @@ fn extract_frame_type(header: &Header, path_hint: Option<&str>, m: &mut FrameMet
                 return;
             }
             Ok(None) => {
-                m.warn(0.3, format!("unrecognised IMAGETYP {raw:?}"));
+                warn_type(m, 0.3, format!("unrecognised IMAGETYP {raw:?}"));
             }
         }
     }
@@ -231,7 +245,8 @@ fn extract_frame_type(header: &Header, path_hint: Option<&str>, m: &mut FrameMet
     if let Some(path) = path_hint {
         if let Some(ft) = classify_from_path(path) {
             m.frame_type = Some(ft);
-            m.warn(
+            warn_type(
+                m,
                 0.3,
                 format!("frame type {ft} inferred from the directory name, not the header"),
             );
@@ -239,7 +254,11 @@ fn extract_frame_type(header: &Header, path_hint: Option<&str>, m: &mut FrameMet
         }
     }
 
-    m.warn(0.6, "no IMAGETYP and no usable path hint; type is a guess");
+    warn_type(
+        m,
+        0.6,
+        "no IMAGETYP and no usable path hint; type is a guess".to_string(),
+    );
 }
 
 // ── Geometry, binning, ROI ───────────────────────────────────────────────────

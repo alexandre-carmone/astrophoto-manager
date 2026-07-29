@@ -82,6 +82,24 @@ pub struct ImportOverrides {
     /// the optical train, instead of holding them for confirmation.
     #[serde(default)]
     pub confirm_mismatch: bool,
+    /// Declares what every file in this import is: lights, darks, flats, bias or
+    /// dark-flats.
+    ///
+    /// The escape hatch for the one classification failure that used to have no
+    /// answer. `IMAGETYP` is usually present and usually understood, but a DSLR
+    /// conversion or a script's output frequently carries none, and the
+    /// directory-name fallback only fires when the directory happens to be named
+    /// after a frame type. Without this the file was *skipped* — the pipeline
+    /// refusing to guess, with no way for the user to say what they had plainly
+    /// just selected.
+    ///
+    /// It wins outright, including over a header we would otherwise refuse: this
+    /// is a per-job assertion someone typed about files they chose, and "these
+    /// are darks" has to mean these are darks or it is not worth having. The
+    /// protection against importing focus runs and alignment exposures still
+    /// applies to every import that leaves this unset, which is all of them by
+    /// default.
+    pub frame_type: Option<FrameType>,
 }
 
 impl ImportOverrides {
@@ -103,7 +121,7 @@ impl ImportOverrides {
     async fn load(pool: &sqlx::SqlitePool, job_id: i64) -> Self {
         let row = sqlx::query(
             "SELECT override_target, override_night_of, override_mosaic, override_panel,
-                    override_session, confirm_mismatch
+                    override_session, confirm_mismatch, override_frame_type
              FROM ingest_jobs WHERE id = ?",
         )
         .bind(job_id)
@@ -117,6 +135,11 @@ impl ImportOverrides {
                 panel: r.get(3),
                 session_id: r.get(4),
                 confirm_mismatch: r.get::<i64, _>(5) == 1,
+                // Round-trips through the same enum that wrote it, so a value
+                // the CHECK constraint would not admit cannot come back out.
+                frame_type: r
+                    .get::<Option<String>, _>(6)
+                    .and_then(|v| v.parse().ok()),
             },
             _ => ImportOverrides::default(),
         }
@@ -288,8 +311,8 @@ pub async fn start_scan(
         "INSERT INTO ingest_jobs
             (kind, root_path, delete_source, state,
              override_target, override_night_of, override_mosaic, override_panel,
-             override_session, confirm_mismatch)
-         VALUES ('scan', ?, ?, 'queued', ?, ?, ?, ?, ?, ?) RETURNING id",
+             override_session, confirm_mismatch, override_frame_type)
+         VALUES ('scan', ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(root.to_string_lossy().to_string())
     .bind(delete_source as i64)
@@ -299,6 +322,7 @@ pub async fn start_scan(
     .bind(overrides.panel)
     .bind(overrides.session_id)
     .bind(overrides.confirm_mismatch as i64)
+    .bind(overrides.frame_type.map(|t| t.as_str()))
     .fetch_one(&state.db.write)
     .await?;
     let job_id: i64 = row.get(0);
@@ -332,8 +356,9 @@ pub async fn start_upload_job(state: &AppState, overrides: ImportOverrides) -> R
         "INSERT INTO ingest_jobs
             (kind, delete_source, state, started_at,
              override_target, override_night_of, override_mosaic, override_panel,
-             override_session, confirm_mismatch)
-         VALUES ('upload', 1, 'running', strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?, ?, ?, ?, ?, ?)
+             override_session, confirm_mismatch, override_frame_type)
+         VALUES ('upload', 1, 'running', strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+                 ?, ?, ?, ?, ?, ?, ?)
          RETURNING id",
     )
     .bind(&overrides.target)
@@ -342,6 +367,7 @@ pub async fn start_upload_job(state: &AppState, overrides: ImportOverrides) -> R
     .bind(overrides.panel)
     .bind(overrides.session_id)
     .bind(overrides.confirm_mismatch as i64)
+    .bind(overrides.frame_type.map(|t| t.as_str()))
     .fetch_one(&state.db.write)
     .await?;
     Ok(row.get(0))
@@ -866,15 +892,28 @@ async fn process_file(
         }
     };
 
-    if let Some(reason) = meta.skip_reason {
-        return Ok(ItemOutcome::Skipped {
-            reason: reason.to_string(),
-        });
-    }
-    let Some(frame_type) = meta.frame_type else {
-        return Ok(ItemOutcome::Skipped {
-            reason: "could not determine whether this is a light, dark, flat or bias".into(),
-        });
+    // An asserted type answers both of the next two questions at once, so it is
+    // consulted before either is asked. See `ImportOverrides::frame_type` for
+    // why it also overrides a refusal: the alternative is telling someone their
+    // hand-picked darks are unimportable because a script wrote `IMAGETYP =
+    // 'FOCUS'` into them.
+    let frame_type = match overrides.frame_type {
+        Some(asserted) => asserted,
+        None => {
+            if let Some(reason) = meta.skip_reason {
+                return Ok(ItemOutcome::Skipped {
+                    reason: reason.to_string(),
+                });
+            }
+            let Some(from_header) = meta.frame_type else {
+                return Ok(ItemOutcome::Skipped {
+                    reason: "could not determine whether this is a light, dark, flat or bias — \
+                             say which on the import form and try again"
+                        .into(),
+                });
+            };
+            from_header
+        }
     };
     // A frame with no DATE-OBS normally cannot be placed in a session at all.
     // An explicit date makes it importable: noon UTC on the stated night is a
@@ -1218,6 +1257,11 @@ async fn resolve_context(
     let mut confidence = meta.confidence;
     if overrides.night_of.is_some() && meta.date_obs_utc.is_none() {
         confidence = (confidence + headers::MISSING_DATE_PENALTY).min(1.0);
+    }
+    // Likewise for the type: a frame imported *because* the user said what it is
+    // should not then sit in the review queue asking what it is.
+    if overrides.frame_type.is_some() {
+        confidence = (confidence + meta.type_penalty).min(1.0);
     }
     let mut needs_review = confidence < FrameMeta::REVIEW_THRESHOLD;
 
@@ -2049,6 +2093,18 @@ pub(crate) mod tests {
                 .await
                 .unwrap()
         }
+
+        /// One scalar of any type, for the assertions that are about a value
+        /// rather than a tally.
+        pub(crate) async fn one<T>(&self, sql: &str) -> T
+        where
+            T: for<'r> sqlx::Decode<'r, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite> + Send + Unpin,
+        {
+            sqlx::query_scalar(sql)
+                .fetch_one(&self.state.db.read)
+                .await
+                .unwrap()
+        }
     }
 
     /// Build a small but structurally valid FITS file: header blocks plus a
@@ -2845,6 +2901,114 @@ pub(crate) mod tests {
             h.count("SELECT COUNT(*) FROM frames WHERE needs_review = 1").await,
             0
         );
+    }
+
+    #[tokio::test]
+    async fn an_explicit_type_rescues_frames_with_no_imagetyp() {
+        // The symmetric case to the date: the pipeline refuses to guess what a
+        // typeless file is, and until there was somewhere to say, that refusal
+        // was final.
+        let h = Harness::new().await;
+        let mut c = light("2026-07-25T22:14:03.250", "Ha", "300.0");
+        c.retain(|(k, _)| *k != "IMAGETYP");
+        // A directory name that says nothing, so the path fallback cannot rescue
+        // it either — `capture/` is exactly the real-world shape of this.
+        h.write_frame("capture/x.fits", &as_cards(&c));
+
+        let job = h.scan().await.unwrap();
+        let p = h.progress(job).await;
+        assert_eq!((p.imported, p.skipped), (0, 1), "{p:?}");
+
+        let job = h
+            .scan_overridden(ImportOverrides {
+                frame_type: Some(FrameType::Dark),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let p = h.progress(job).await;
+        assert_eq!((p.imported, p.skipped), (1, 0), "{p:?}");
+
+        assert_eq!(
+            h.one::<String>("SELECT frame_type FROM frames").await,
+            "dark"
+        );
+        // And it must not then be queued to ask about the very type supplied.
+        assert_eq!(
+            h.count("SELECT COUNT(*) FROM frames WHERE needs_review = 1").await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn an_explicit_type_overrides_the_header_and_the_refusal() {
+        // Two separate claims. The first: a header that says one thing and a
+        // user who says another — the user wins, because they chose the files.
+        let h = Harness::new().await;
+        h.write_frame(
+            "a.fits",
+            &as_cards(&light("2026-07-25T22:14:03.250", "Ha", "300.0")),
+        );
+        let job = h
+            .scan_overridden(ImportOverrides {
+                frame_type: Some(FrameType::Flat),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(h.progress(job).await.imported, 1);
+        assert_eq!(
+            h.one::<String>("SELECT frame_type FROM frames").await,
+            "flat"
+        );
+
+        // The second: a type we deliberately refuse to import is still refused
+        // by default, and still importable when asserted. A capture folder full
+        // of focus runs must not silently become lights, but hand-picked files
+        // whose header a script mangled must not be unimportable either.
+        let h = Harness::new().await;
+        let mut c = light("2026-07-25T22:14:03.250", "Ha", "300.0");
+        for (k, v) in c.iter_mut() {
+            if *k == "IMAGETYP" {
+                *v = "'FOCUS'".to_string();
+            }
+        }
+        h.write_frame("f.fits", &as_cards(&c));
+
+        let job = h.scan().await.unwrap();
+        assert_eq!(h.progress(job).await.skipped, 1, "focus runs still skipped");
+
+        let job = h
+            .scan_overridden(ImportOverrides {
+                frame_type: Some(FrameType::Light),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(h.progress(job).await.imported, 1);
+    }
+
+    #[tokio::test]
+    async fn the_asserted_type_survives_the_job_row_it_is_stored_on() {
+        // A held job re-reads its overrides from `ingest_jobs` when confirmed,
+        // so a type that did not round-trip through the column would silently
+        // revert to whatever the header said on the second pass.
+        let h = Harness::new().await;
+        h.write_frame(
+            "a.fits",
+            &as_cards(&light("2026-07-25T22:14:03.250", "Ha", "300.0")),
+        );
+        let job = h
+            .scan_overridden(ImportOverrides {
+                frame_type: Some(FrameType::DarkFlat),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(h.progress(job).await.imported, 1);
+
+        let reloaded = ImportOverrides::load(&h.state.db.read, job).await;
+        assert_eq!(reloaded.frame_type, Some(FrameType::DarkFlat));
     }
 
     #[tokio::test]
