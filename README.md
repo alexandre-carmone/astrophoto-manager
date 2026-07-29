@@ -92,12 +92,24 @@ commanded setpoint, so its darks form a **reusable library** matched on set
 temperature. An uncooled camera tracks ambient, so its darks are **session-local**
 — and the data model enforces that structurally rather than in application code:
 uncooled dark groups carry a session id as part of their identity, cooled ones do
-not. The filesystem mirrors it too:
+not.
+
+On disk, everything you shot is filed under the session it was shot in — one
+night, one directory, calibration included — so a session is a self-contained
+unit that can be copied, archived or handed over whole:
 
 ```
-data/darks/ASI2600MM-Pro/b1x1_g100_o30/300s_m10C/…   ← reusable
-data/darks/session/2026-07-25/ASI178MM/…             ← that night only
+data/sessions/2026-07-25-balcon-12/
+├── lights/m-31/p00/esprit100-asi2600mm/ha/…
+├── flats/esprit100-asi2600mm/ha/…
+├── darks/zwo-asi2600mm-pro/b1x1_g100_o30/300s_m10C/…
+└── bias/zwo-asi2600mm-pro/b1x1_g100_o30/…
 ```
+
+Reusability is a property of the *group*, not of the tree: a cooled dark stays
+in the session directory it was shot in while its group spans every night that
+contributed to it. Masters are the exception and live in `data/masters/`, since
+one master belongs to no single session.
 
 **Importing a master you already have** — a session's Masters panel takes a
 master dark, bias, flat or dark-flat that was built somewhere else — Siril, WBPP,

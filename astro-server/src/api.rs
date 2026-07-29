@@ -430,6 +430,8 @@ pub(crate) async fn relocate_frame(state: &AppState, id: i64) -> anyhow::Result<
         frame_type,
         target: row.try_get("target_name").ok(),
         panel_index: row.try_get("panel_index").ok(),
+        session_id: row.try_get("session_id").ok(),
+        session_site: row.try_get("site_name").ok(),
         night_of: row.try_get("night_of").ok(),
         train: row.try_get("train_name").ok(),
         filter: row.try_get("filter_name").ok(),
@@ -441,7 +443,6 @@ pub(crate) async fn relocate_frame(state: &AppState, id: i64) -> anyhow::Result<
         readout_mode: row.try_get("readout_mode").ok(),
         exposure_s: row.get("exposure_s"),
         set_temp_c: row.try_get("set_temp_c").ok(),
-        camera_is_cooled: row.get::<i64, _>("is_cooled") == 1,
         date_obs_utc: row.get("date_obs_utc"),
         content_hash: row.get("content_hash"),
     };
@@ -457,6 +458,78 @@ pub(crate) async fn relocate_frame(state: &AppState, id: i64) -> anyhow::Result<
         }
         Ok(false) => {}
         Err(e) => tracing::warn!(frame = id, error = %e, "could not re-file frame after edit"),
+    }
+    Ok(())
+}
+
+/// Re-file everything a session owns after its night or its site changed.
+///
+/// Under the session-first layout the session directory is `<night>-<site>-<id>`
+/// and every frame hangs off it, so renaming either half is a bulk move rather
+/// than a metadata edit. Frames first, then the calibrated outputs derived from
+/// them, so the two trees stay folder-for-folder parallel.
+pub(crate) async fn relocate_session(state: &AppState, session_id: i64) -> anyhow::Result<()> {
+    let frame_ids: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM frames WHERE session_id = ? AND deleted_at IS NULL")
+            .bind(session_id)
+            .fetch_all(&state.db.read)
+            .await?;
+    for id in frame_ids {
+        relocate_frame(state, id).await?;
+    }
+
+    let rows = sqlx::query(
+        "SELECT cf.id AS cal_id, cf.path AS cal_path, cf.content_hash AS cal_hash,
+                v.target_name, v.panel_index, v.session_id, v.site_name, v.night_of,
+                v.train_name, v.filter_name, v.exposure_s, v.gain, v.date_obs_utc
+         FROM calibrated_frames cf
+         JOIN v_frames_full v ON v.id = cf.source_frame_id
+         WHERE v.session_id = ?",
+    )
+    .bind(session_id)
+    .fetch_all(&state.db.read)
+    .await?;
+
+    for row in rows {
+        let parts = crate::library::PathParts {
+            frame_type: astro_core::model::FrameType::Light,
+            target: row.try_get("target_name").ok(),
+            panel_index: row.try_get("panel_index").ok(),
+            session_id: row.try_get("session_id").ok(),
+            session_site: row.try_get("site_name").ok(),
+            night_of: row.try_get("night_of").ok(),
+            train: row.try_get("train_name").ok(),
+            filter: row.try_get("filter_name").ok(),
+            // The calibrated branch reads none of these.
+            camera: String::new(),
+            bin_x: 1,
+            bin_y: 1,
+            gain: row.try_get("gain").ok(),
+            offset_adu: None,
+            readout_mode: None,
+            exposure_s: row.get("exposure_s"),
+            set_temp_c: None,
+            date_obs_utc: row.get("date_obs_utc"),
+            content_hash: String::new(),
+        };
+        let cal_id: i64 = row.get("cal_id");
+        let old_path: String = row.get("cal_path");
+        let cal_hash: String = row.get("cal_hash");
+        let new_path = crate::library::calibrated_path(&parts, &cal_hash);
+
+        match crate::library::relocate(&state.config.library_root, &old_path, &new_path) {
+            Ok(true) => {
+                sqlx::query("UPDATE calibrated_frames SET path = ? WHERE id = ?")
+                    .bind(new_path.to_string_lossy().to_string())
+                    .bind(cal_id)
+                    .execute(&state.db.write)
+                    .await?;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(calibrated = cal_id, error = %e, "could not re-file calibrated frame")
+            }
+        }
     }
     Ok(())
 }
@@ -829,6 +902,9 @@ async fn patch_session(
             }
         };
     }
+    // Noted before the `set!`s consume the patch.
+    let directory_changed = p.night_of.is_some() || p.site_id.is_some();
+
     set!(p.name, "name = ?");
     set!(p.night_of, "night_of = ?");
     set!(p.bortle, "bortle = ?");
@@ -840,6 +916,16 @@ async fn patch_session(
     set!(p.notes, "notes = ?");
     set!(p.site_id, "site_id = ?");
     set!(p.is_confirmed.map(|v| v as i64), "is_confirmed = ?");
+
+    // The session directory is named after its night and its site, so editing
+    // either one moves every file the session owns. Same reasoning as
+    // `relocate_frame`: a failure here is logged, not fatal — the correction the
+    // user made is still right.
+    if directory_changed {
+        if let Err(e) = relocate_session(&state, id).await {
+            tracing::warn!(session = id, error = %e, "could not re-file session after edit");
+        }
+    }
 
     let row = sqlx::query("SELECT * FROM sessions WHERE id = ?")
         .bind(id)
@@ -2454,5 +2540,64 @@ mod tests {
     #[test]
     fn every_route_can_coexist() {
         let _: Router<AppState> = router();
+    }
+
+    /// Retyping a session's night renames the directory every one of its frames
+    /// lives in, so the files have to follow — otherwise the tree and the
+    /// database disagree about where the library is, which is the one thing the
+    /// deterministic layout exists to prevent.
+    #[tokio::test]
+    async fn renaming_a_session_moves_its_files() {
+        let h = crate::ingest::tests::Harness::new().await;
+        h.write_frame(
+            "Light/M31/frame_001.fits",
+            &[
+                ("IMAGETYP", "'LIGHT'"),
+                ("DATE-OBS", "'2026-07-25T22:14:03.250'"),
+                ("EXPTIME", "300.0"),
+                ("OBJECT", "'M 31'"),
+                ("INSTRUME", "'ZWO ASI2600MM Pro'"),
+                ("GAIN", "100"),
+            ],
+        );
+        h.scan().await.unwrap();
+
+        let (frame_id, before): (i64, String) =
+            sqlx::query_as("SELECT id, path FROM frames LIMIT 1")
+                .fetch_one(&h.state.db.read)
+                .await
+                .unwrap();
+        assert!(before.starts_with("data/sessions/2026-07-25-"), "{before}");
+        let session_id: i64 = sqlx::query_scalar("SELECT session_id FROM frames WHERE id = ?")
+            .bind(frame_id)
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+
+        sqlx::query("UPDATE sessions SET night_of = '2026-07-26' WHERE id = ?")
+            .bind(session_id)
+            .execute(&h.state.db.write)
+            .await
+            .unwrap();
+        relocate_session(&h.state, session_id).await.unwrap();
+
+        let after: String = sqlx::query_scalar("SELECT path FROM frames WHERE id = ?")
+            .bind(frame_id)
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+        assert!(after.starts_with("data/sessions/2026-07-26-"), "{after}");
+        assert!(h.state.config.library_root.join(&after).exists());
+        assert!(!h.state.config.library_root.join(&before).exists());
+        // The directory the frames left must not survive as an empty shell
+        // suggesting a night that produced nothing.
+        assert!(
+            !h.state
+                .config
+                .library_root
+                .join(before.rsplit_once("/lights/").unwrap().0)
+                .exists(),
+            "the old session directory should have been pruned"
+        );
     }
 }

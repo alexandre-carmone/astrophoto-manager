@@ -962,6 +962,8 @@ async fn process_file(
         frame_type,
         target: resolved.target_name.clone(),
         panel_index: resolved.panel_index,
+        session_id: Some(resolved.session_id),
+        session_site: resolved.session_site.clone(),
         night_of: Some(resolved.night_of.clone()),
         train: resolved.train_name.clone(),
         filter: resolved.filter_name.clone(),
@@ -973,7 +975,6 @@ async fn process_file(
         readout_mode: meta.readout_mode.clone(),
         exposure_s: meta.exposure_s.unwrap_or(0.0),
         set_temp_c: meta.set_temp_c,
-        camera_is_cooled: resolved.camera.is_cooled,
         date_obs_utc: date_obs.clone(),
         content_hash: hash.clone(),
     };
@@ -1122,6 +1123,10 @@ fn read_header(path: &Path, path_hint: &str) -> Result<(FrameMeta, Vec<fits::Car
 struct Resolved {
     camera: resolve::CameraInfo,
     session_id: i64,
+    /// The session's own site, not the frame's: the session directory is named
+    /// after the session, and a frame added to a session it disagrees with is
+    /// still filed with the rest of that session.
+    session_site: Option<String>,
     night_of: String,
     /// The night this frame's own `DATE-OBS` puts it in, before any override.
     /// Only used to notice that a frame disagrees with the session it is being
@@ -1191,6 +1196,19 @@ async fn resolve_context(
             night_of,
         ),
     };
+
+    // Read back through the session rather than reusing `site_id`: when a
+    // session was named explicitly, its site is the one that names its
+    // directory, and it need not be the one this frame's header implies.
+    let session_site: Option<String> = sqlx::query_scalar(
+        "SELECT si.name FROM sessions s
+         LEFT JOIN sites si ON si.id = s.site_id
+         WHERE s.id = ?",
+    )
+    .bind(session_id)
+    .fetch_optional(&db.read)
+    .await?
+    .flatten();
 
     // Plate scale: prefer what a plate solve measured over what the header
     // claims the focal length is, because FOCALLEN is typically the nominal
@@ -1285,6 +1303,7 @@ async fn resolve_context(
     Ok(Resolved {
         camera,
         session_id,
+        session_site,
         night_of,
         derived_night,
         train_id,
@@ -2213,7 +2232,8 @@ pub(crate) mod tests {
         assert!(row.get::<Option<i64>, _>(5).is_some(), "target not resolved");
 
         assert!(
-            path.starts_with("data/lights/m-31/p00/2026-07-25/"),
+            path.starts_with("data/sessions/2026-07-25-")
+                && path.contains("/lights/m-31/p00/"),
             "unexpected path {path}"
         );
         assert!(h.state.config.library_root.join(&path).exists());
@@ -2408,12 +2428,22 @@ pub(crate) mod tests {
         assert_eq!(row.get::<Option<i64>, _>(0), None);
         assert_eq!(row.get::<i64, _>(1), 2);
 
-        // And they are filed in the reusable part of the tree.
-        let path: String = sqlx::query_scalar("SELECT path FROM frames LIMIT 1")
-            .fetch_one(&h.state.db.read)
+        // Reusability is a property of the group, not of the tree: on disk each
+        // dark stays with the session it was shot in, and the two nights are
+        // two directories even though one group spans both.
+        let paths: Vec<String> = sqlx::query_scalar("SELECT path FROM frames ORDER BY id")
+            .fetch_all(&h.state.db.read)
             .await
             .unwrap();
-        assert!(path.starts_with("data/darks/zwo"), "{path}");
+        assert_eq!(paths.len(), 2);
+        for p in &paths {
+            assert!(p.starts_with("data/sessions/") && p.contains("/darks/zwo"), "{p}");
+        }
+        assert_ne!(
+            paths[0].split('/').nth(2),
+            paths[1].split('/').nth(2),
+            "two nights are two session directories: {paths:?}"
+        );
     }
 
     #[tokio::test]
@@ -2452,8 +2482,8 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(
-            path.starts_with("data/darks/session/"),
-            "uncooled darks belong under session/: {path}"
+            path.starts_with("data/sessions/") && path.contains("/darks/"),
+            "darks belong under their session: {path}"
         );
     }
 

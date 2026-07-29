@@ -151,7 +151,7 @@ impl Config {
         self.data_dir().join("masters")
     }
 
-    /// Where calibrated lights live, in a tree parallel to `data/lights`.
+    /// Where calibrated lights live, in a tree parallel to `data/sessions`.
     pub fn calibrated_dir(&self) -> PathBuf {
         self.data_dir().join("calibrated")
     }

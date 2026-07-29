@@ -12,7 +12,7 @@
 //! # The original is never touched
 //!
 //! A calibrated light is a new file with its own content hash, in a tree
-//! parallel to `data/lights`. That is not tidiness: `content_hash` is the
+//! parallel to `data/sessions`. That is not tidiness: `content_hash` is the
 //! identity that `frame_path` and `thumb_path` are both derived from, so
 //! modifying a frame in place would invalidate its own location.
 //!
@@ -158,6 +158,8 @@ struct LightRow {
     calib_sig: String,
     target: Option<String>,
     panel_index: Option<i64>,
+    session_id: Option<i64>,
+    session_site: Option<String>,
     night_of: Option<String>,
     train: Option<String>,
     filter: Option<String>,
@@ -170,6 +172,7 @@ async fn load_lights(db: &Db, req: &CalibrateRequest) -> Result<Vec<LightRow>> {
                 f.date_obs_utc, f.bayer_pattern, f.row_order, f.roi_x, f.roi_y,
                 f.gain, f.bin_x, f.bin_y, f.calib_sig,
                 t.name AS target, p.panel_index, s.night_of,
+                f.session_id, si.name AS session_site,
                 ot.name AS train, fi.name AS filter,
                 EXISTS (SELECT 1 FROM calibrated_frames cf
                          WHERE cf.source_frame_id = f.id AND cf.is_superseded = 0)
@@ -178,6 +181,7 @@ async fn load_lights(db: &Db, req: &CalibrateRequest) -> Result<Vec<LightRow>> {
          LEFT JOIN targets        t  ON t.id  = f.target_id
          LEFT JOIN mosaic_panels  p  ON p.id  = f.panel_id
          LEFT JOIN sessions       s  ON s.id  = f.session_id
+         LEFT JOIN sites          si ON si.id = s.site_id
          LEFT JOIN optical_trains ot ON ot.id = f.optical_train_id
          LEFT JOIN filters        fi ON fi.id = f.filter_id
          WHERE f.frame_type = 'light' AND f.deleted_at IS NULL
@@ -249,6 +253,8 @@ async fn load_lights(db: &Db, req: &CalibrateRequest) -> Result<Vec<LightRow>> {
             calib_sig: r.get("calib_sig"),
             target: r.get("target"),
             panel_index: r.get("panel_index"),
+            session_id: r.get("session_id"),
+            session_site: r.get("session_site"),
             night_of: r.get("night_of"),
             train: r.get("train"),
             filter: r.get("filter"),
@@ -597,6 +603,8 @@ async fn calibrate_one(
         frame_type: astro_core::model::FrameType::Light,
         target: light.target.clone(),
         panel_index: light.panel_index,
+        session_id: light.session_id,
+        session_site: light.session_site.clone(),
         night_of: light.night_of.clone(),
         train: light.train.clone(),
         filter: light.filter.clone(),
@@ -608,7 +616,6 @@ async fn calibrate_one(
         readout_mode: None,
         exposure_s: light.exposure_s,
         set_temp_c: None,
-        camera_is_cooled: true,
         date_obs_utc: light.date_obs_utc.clone(),
         content_hash: light.calib_sig.clone(),
     };

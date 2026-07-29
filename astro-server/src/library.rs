@@ -10,21 +10,27 @@
 //! ├── quarantine/<job>/…              materialized but later failed
 //! ├── thumbs/<ab>/<hash>.jpg          fanned out by the first two hex chars
 //! └── data/
-//!     ├── lights/<target>/p<NN>/<date>/<train>/<filter>/…
-//!     ├── flats/<date>/<train>/<filter>/…
-//!     ├── darkflats/<date>/<train>/<filter>/…
-//!     ├── darks/<camera>/<sig>/<exp>s_<temp>C/…          (cooled: reusable)
-//!     ├── darks/session/<date>/<camera>/<sig>/<exp>s/…    (uncooled: night-local)
-//!     ├── bias/<camera>/<sig>/…
+//!     ├── sessions/<night>-<site>-<id>/
+//!     │   ├── lights/<target>/p<NN>/<train>/<filter>/…
+//!     │   ├── flats/<train>/<filter>/…
+//!     │   ├── darkflats/<train>/<filter>/…
+//!     │   ├── darks/<camera>/<sig>/<exp>s[_<temp>C]/…
+//!     │   └── bias/<camera>/<sig>/…
 //!     ├── masters/{dark,bias,flat,darkflat}/<camera-or-train>/…
-//!     └── calibrated/lights/<target>/p<NN>/<date>/<train>/<filter>/…
+//!     └── calibrated/sessions/<night>-<site>-<id>/lights/<target>/p<NN>/<train>/<filter>/…
 //! ```
 //!
-//! The split between `darks/<camera>/…` and `darks/session/<date>/…` is
-//! deliberate: the filesystem mirrors the reuse semantics, so browsing the tree
-//! makes the invariant obvious without opening the database.
+//! Every acquired frame lives under the session it was shot in — one night, one
+//! directory, calibration included. That makes a session a self-contained unit
+//! on disk: it can be copied to a stacking machine, archived or handed to
+//! somebody else whole, and what a night actually produced is legible from the
+//! tree without opening the database. The session's own night and site are in
+//! the directory name, so the date does not repeat further down the path.
 //!
-//! `calibrated/` mirrors the `lights/` branch one level down rather than
+//! Masters are the exception, and stay in `masters/`: one master dark is built
+//! from, and used by, many sessions, so it belongs to none of them.
+//!
+//! `calibrated/` mirrors the session tree one level down rather than
 //! interleaving derived files with originals. Two reasons: the original FITS is
 //! never modified — `content_hash` → [`frame_path`] → [`thumb_path`] all key on
 //! its bytes — and keeping the trees parallel means a `diff -qr` between them
@@ -46,6 +52,12 @@ pub struct PathParts {
     pub frame_type: astro_core::model::FrameType,
     pub target: Option<String>,
     pub panel_index: Option<i64>,
+    /// The session this frame belongs to. Every path starts from it, so a frame
+    /// reassigned to another session is a frame that has to move.
+    pub session_id: Option<i64>,
+    /// Name of the session's site, for the human-readable half of the session
+    /// directory. Purely decorative — the id is what makes the name unique.
+    pub session_site: Option<String>,
     /// Local civil date of the session, `YYYY-MM-DD`.
     pub night_of: Option<String>,
     pub train: Option<String>,
@@ -58,8 +70,6 @@ pub struct PathParts {
     pub readout_mode: Option<String>,
     pub exposure_s: f64,
     pub set_temp_c: Option<f64>,
-    /// Drives the reusable-vs-session-local dark path split.
-    pub camera_is_cooled: bool,
     /// UTC observation timestamp, used for the filename prefix.
     pub date_obs_utc: String,
     pub content_hash: String,
@@ -74,15 +84,13 @@ pub fn frame_path(p: &PathParts) -> PathBuf {
 
     let stamp = timestamp_slug(&p.date_obs_utc);
     let hash8 = &p.content_hash[..8.min(p.content_hash.len())];
-    let date = p.night_of.clone().unwrap_or_else(|| date_only(&p.date_obs_utc));
 
-    let mut path = PathBuf::from("data");
+    let mut path = PathBuf::from("data").join("sessions").join(session_dir(p));
     match p.frame_type {
         FrameType::Light => {
             path.push("lights");
             path.push(slug(p.target.as_deref().unwrap_or("unsorted")));
             path.push(format!("p{:02}", p.panel_index.unwrap_or(0)));
-            path.push(&date);
             path.push(slug(p.train.as_deref().unwrap_or("unknown-train")));
             path.push(slug(p.filter.as_deref().unwrap_or("none")));
             path.push(format!(
@@ -97,7 +105,6 @@ pub fn frame_path(p: &PathParts) -> PathBuf {
             } else {
                 "darkflats"
             });
-            path.push(&date);
             path.push(slug(p.train.as_deref().unwrap_or("unknown-train")));
             path.push(slug(p.filter.as_deref().unwrap_or("none")));
             path.push(format!(
@@ -109,20 +116,14 @@ pub fn frame_path(p: &PathParts) -> PathBuf {
         }
         FrameType::Dark => {
             path.push("darks");
-            if !p.camera_is_cooled {
-                // Uncooled darks track ambient temperature, so they are only
-                // valid for the night they were shot. Filing them under the
-                // session makes that legible from the filesystem alone.
-                path.push("session");
-                path.push(&date);
-            }
             path.push(slug(&p.camera));
             path.push(signature_slug(p));
+            // The set point still names the directory when there is one: two
+            // exposure-matched darks at different temperatures are different
+            // calibration material, and the tree should say so.
             path.push(match p.set_temp_c {
-                Some(t) if p.camera_is_cooled => {
-                    format!("{}_{}C", exposure_slug(p.exposure_s), temp_slug(t))
-                }
-                _ => exposure_slug(p.exposure_s),
+                Some(t) => format!("{}_{}C", exposure_slug(p.exposure_s), temp_slug(t)),
+                None => exposure_slug(p.exposure_s),
             });
             path.push(format!("{stamp}_{hash8}.fits"));
         }
@@ -134,6 +135,27 @@ pub fn frame_path(p: &PathParts) -> PathBuf {
         }
     }
     path
+}
+
+/// The directory name for a session: `<night>-<site>-<id>`.
+///
+/// The night and the site are what a human recognises a session by; the id is
+/// what makes the name unique, because two rigs at the same site on the same
+/// night are two sessions and must not share a directory. Renaming a site
+/// therefore changes where its frames live — see `relocate_session` on the API
+/// side, which is what keeps the tree and the database agreeing about it.
+pub fn session_dir(p: &PathParts) -> String {
+    let night = p
+        .night_of
+        .clone()
+        .unwrap_or_else(|| date_only(&p.date_obs_utc));
+    let site = slug(p.session_site.as_deref().unwrap_or("unknown-site"));
+    match p.session_id {
+        Some(id) => format!("{}-{}-{}", slug(&night), site, id),
+        // Nothing in the pipeline files a frame without a session, but a path
+        // helper that can panic or collide on one is worse than a bucket.
+        None => format!("{}-{}-unassigned", slug(&night), site),
+    }
 }
 
 /// Where a master calibration file is filed.
@@ -164,17 +186,14 @@ pub fn master_path(
 pub fn calibrated_path(p: &PathParts, content_hash: &str) -> PathBuf {
     let stamp = timestamp_slug(&p.date_obs_utc);
     let hash8 = &content_hash[..8.min(content_hash.len())];
-    let date = p
-        .night_of
-        .clone()
-        .unwrap_or_else(|| date_only(&p.date_obs_utc));
 
     PathBuf::from("data")
         .join("calibrated")
+        .join("sessions")
+        .join(session_dir(p))
         .join("lights")
         .join(slug(p.target.as_deref().unwrap_or("unsorted")))
         .join(format!("p{:02}", p.panel_index.unwrap_or(0)))
-        .join(&date)
         .join(slug(p.train.as_deref().unwrap_or("unknown-train")))
         .join(slug(p.filter.as_deref().unwrap_or("none")))
         .join(format!(
@@ -506,6 +525,8 @@ mod tests {
             frame_type,
             target: Some("M 31".into()),
             panel_index: Some(0),
+            session_id: Some(12),
+            session_site: Some("Balcon".into()),
             night_of: Some("2026-07-25".into()),
             train: Some("Esprit100 + ASI2600MM".into()),
             filter: Some("Ha".into()),
@@ -517,19 +538,61 @@ mod tests {
             readout_mode: None,
             exposure_s: 300.0,
             set_temp_c: Some(-10.0),
-            camera_is_cooled: true,
             date_obs_utc: "2026-07-25T22:14:03.250Z".into(),
             content_hash: "abcdef0123456789".repeat(4),
         }
     }
 
     #[test]
-    fn light_paths_group_by_target_panel_date_train_and_filter() {
+    fn every_frame_type_lives_under_its_session() {
+        // The whole point of the layout: one night is one directory, whatever
+        // was shot that night.
+        for ty in [
+            FrameType::Light,
+            FrameType::Flat,
+            FrameType::DarkFlat,
+            FrameType::Dark,
+            FrameType::Bias,
+        ] {
+            let path = frame_path(&parts(ty));
+            assert!(
+                path.starts_with("data/sessions/2026-07-25-balcon-12"),
+                "{ty:?} went to {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn light_paths_group_by_target_panel_train_and_filter() {
+        // No date component below the session directory: the session already
+        // says which night this is.
         let p = frame_path(&parts(FrameType::Light));
         assert_eq!(
             p.to_str().unwrap(),
-            "data/lights/m-31/p00/2026-07-25/esprit100-asi2600mm/ha/20260725-221403_300s_g100_abcdef01.fits"
+            "data/sessions/2026-07-25-balcon-12/lights/m-31/p00/esprit100-asi2600mm/ha/\
+             20260725-221403_300s_g100_abcdef01.fits"
         );
+    }
+
+    #[test]
+    fn two_sessions_on_one_night_do_not_share_a_directory() {
+        // Two rigs at the same site on the same night: the id is what keeps
+        // them apart, which is why it is in the name at all.
+        let mut a = parts(FrameType::Light);
+        let mut b = parts(FrameType::Light);
+        a.session_id = Some(12);
+        b.session_id = Some(13);
+        assert_ne!(session_dir(&a), session_dir(&b));
+    }
+
+    #[test]
+    fn a_session_with_no_night_or_site_still_gets_a_stable_directory() {
+        let mut p = parts(FrameType::Light);
+        p.night_of = None;
+        p.session_site = None;
+        // Falls back to the frame's own observation date rather than inventing
+        // a bucket everything undated would pile into.
+        assert_eq!(session_dir(&p), "2026-07-25-unknown-site-12");
     }
 
     #[test]
@@ -558,13 +621,13 @@ mod tests {
 
         assert_eq!(
             calibrated.to_str().unwrap(),
-            "data/calibrated/lights/m-31/p00/2026-07-25/esprit100-asi2600mm/ha/\
+            "data/calibrated/sessions/2026-07-25-balcon-12/lights/m-31/p00/esprit100-asi2600mm/ha/\
              20260725-221403_300s_g100_cal_98765432.fits"
         );
         // Same directory structure below the two roots.
         assert_eq!(
-            calibrated.strip_prefix("data/calibrated/lights").unwrap().parent(),
-            original.strip_prefix("data/lights").unwrap().parent()
+            calibrated.strip_prefix("data/calibrated").unwrap().parent(),
+            original.strip_prefix("data").unwrap().parent()
         );
         // The output is named by its *own* hash, not the source frame's, which is
         // what lets a recalibration coexist with what it supersedes.
@@ -572,26 +635,25 @@ mod tests {
     }
 
     #[test]
-    fn cooled_darks_go_to_the_reusable_library_tree() {
+    fn darks_are_filed_under_the_session_by_camera_and_signature() {
         let p = frame_path(&parts(FrameType::Dark));
         assert_eq!(
             p.to_str().unwrap(),
-            "data/darks/zwo-asi2600mm-pro/b1x1_g100_o30/300s_m10C/20260725-221403_abcdef01.fits"
+            "data/sessions/2026-07-25-balcon-12/darks/zwo-asi2600mm-pro/b1x1_g100_o30/300s_m10C/\
+             20260725-221403_abcdef01.fits"
         );
     }
 
     #[test]
-    fn uncooled_darks_are_filed_under_their_session() {
-        // The filesystem layout is the documentation for the reuse rule: these
-        // are visibly night-local, the cooled ones visibly are not.
+    fn a_dark_with_no_set_point_drops_the_temperature_component() {
+        // Uncooled cameras report no set point; the exposure directory must not
+        // grow an empty or misleading temperature for them.
         let mut p = parts(FrameType::Dark);
-        p.camera_is_cooled = false;
         p.set_temp_c = None;
         let path = frame_path(&p);
-        assert_eq!(
-            path.to_str().unwrap(),
-            "data/darks/session/2026-07-25/zwo-asi2600mm-pro/b1x1_g100_o30/300s/20260725-221403_abcdef01.fits"
-        );
+        assert!(path.to_str().unwrap().ends_with(
+            "darks/zwo-asi2600mm-pro/b1x1_g100_o30/300s/20260725-221403_abcdef01.fits"
+        ), "{path:?}");
     }
 
     #[test]
@@ -612,7 +674,10 @@ mod tests {
         // appear in their path.
         let p = frame_path(&parts(FrameType::Flat));
         let s = p.to_str().unwrap();
-        assert!(s.starts_with("data/flats/2026-07-25/esprit100-asi2600mm/ha/"), "{s}");
+        assert!(
+            s.starts_with("data/sessions/2026-07-25-balcon-12/flats/esprit100-asi2600mm/ha/"),
+            "{s}"
+        );
         assert!(!s.contains("m-31"), "{s}");
     }
 
@@ -636,7 +701,8 @@ mod tests {
         let path = frame_path(&p);
         assert_eq!(
             path.to_str().unwrap(),
-            "data/lights/unsorted/p00/2026-07-25/unknown-train/none/20260725-221403_300s_g100_abcdef01.fits"
+            "data/sessions/2026-07-25-balcon-12/lights/unsorted/p00/unknown-train/none/\
+             20260725-221403_300s_g100_abcdef01.fits"
         );
     }
 

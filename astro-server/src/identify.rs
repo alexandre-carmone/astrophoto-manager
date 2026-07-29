@@ -1023,7 +1023,7 @@ mod tests {
         // The tree layout follows the classification, so the file moved under
         // the target's own directory rather than staying wherever it landed.
         let path: String = row.get(4);
-        assert!(path.starts_with("data/lights/m-31/"), "path was {path}");
+        assert!(path.contains("/lights/m-31/"), "path was {path}");
         assert!(h.state.config.library_root.join(&path).exists());
 
         // The target carries what the catalogue knows about it.
