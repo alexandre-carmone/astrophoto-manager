@@ -125,9 +125,27 @@ impl ImportOverrides {
 
 /// A progress snapshot, pushed to the UI over SSE and returned by the polling
 /// endpoint.
+///
+/// # One bus, four kinds of job
+///
+/// Scans, uploads, stacks and calibrations all publish here. They share the
+/// counter columns because their shapes really are the same — a total, a
+/// running count, and buckets for what happened to each unit — but the units
+/// differ, so the UI labels them from `kind`:
+///
+/// | field        | scan / upload    | stack                     | calibrate               |
+/// |--------------|------------------|---------------------------|-------------------------|
+/// | `total`      | files found      | groups to stack           | lights to calibrate     |
+/// | `processed`  | files done       | groups finished           | lights finished         |
+/// | `imported`   | frames added     | masters written           | outputs written         |
+/// | `duplicates` | already present  | identical master existed  | already calibrated      |
+/// | `skipped`    | not FITS/refused | too few frames            | no master assigned      |
+/// | `failed`     | errors           | errors                    | errors                  |
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobProgress {
     pub job_id: i64,
+    /// `scan` | `upload` | `stack` | `calibrate`.
+    pub kind: String,
     pub state: String,
     pub total: i64,
     pub processed: i64,
@@ -181,8 +199,42 @@ impl IngestHandle {
     }
 
     /// Queue a frame for thumbnail and quality-stat computation.
+    ///
+    /// Note this queue has a **single sequential consumer**. It is the right
+    /// place for a second of work per frame and the wrong place for a stack,
+    /// which would stall every thumbnail behind it for minutes; stack and
+    /// calibrate jobs spawn their own task and take a CPU permit instead.
     pub fn defer(&self, frame_id: i64) {
         let _ = self.deferred.send(frame_id);
+    }
+
+    /// Register a job's cancellation token, so `DELETE /api/ingest/:id` reaches
+    /// it. Extracted from [`start_scan`] because stack and calibrate jobs want
+    /// exactly the same lifecycle.
+    pub fn register(&self, job_id: i64) -> CancellationToken {
+        let token = CancellationToken::new();
+        self.cancels.lock().unwrap().insert(job_id, token.clone());
+        token
+    }
+
+    pub fn unregister(&self, job_id: i64) {
+        self.cancels.lock().unwrap().remove(&job_id);
+    }
+
+    /// A CPU permit, held across a `spawn_blocking` pixel stage so that pixel
+    /// work from every source shares one budget.
+    pub async fn cpu_permit(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.cpu
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the CPU semaphore is never closed")
+    }
+
+    /// Push a snapshot onto the shared bus. A send error only means nobody is
+    /// watching.
+    pub fn publish_snapshot(&self, progress: JobProgress) {
+        let _ = self.progress.send(progress);
     }
 }
 
@@ -251,13 +303,7 @@ pub async fn start_scan(
     .await?;
     let job_id: i64 = row.get(0);
 
-    let token = CancellationToken::new();
-    state
-        .ingest
-        .cancels
-        .lock()
-        .unwrap()
-        .insert(job_id, token.clone());
+    let token = state.ingest.register(job_id);
 
     tokio::spawn(async move {
         if let Err(e) = run_scan(state.clone(), job_id, root, delete_source, overrides, token).await
@@ -273,7 +319,7 @@ pub async fn start_scan(
             .await;
             let _ = publish(&state, job_id).await;
         }
-        state.ingest.cancels.lock().unwrap().remove(&job_id);
+        state.ingest.unregister(job_id);
     });
 
     Ok(job_id)
@@ -674,7 +720,7 @@ async fn publish(state: &AppState, job_id: i64) -> Result<()> {
 
 pub async fn job_progress(state: &AppState, job_id: i64) -> Result<JobProgress> {
     let r = sqlx::query(
-        "SELECT state, total, processed, imported, duplicates, skipped, failed, error, held
+        "SELECT state, total, processed, imported, duplicates, skipped, failed, error, held, kind
          FROM ingest_jobs WHERE id = ?",
     )
     .bind(job_id)
@@ -704,6 +750,7 @@ pub async fn job_progress(state: &AppState, job_id: i64) -> Result<JobProgress> 
 
     Ok(JobProgress {
         job_id,
+        kind: r.get(9),
         state: r.get(0),
         total: r.get(1),
         processed: r.get(2),
@@ -1794,6 +1841,39 @@ pub async fn reconcile(state: &AppState) -> Result<()> {
         }
     }
 
+    // Derived products whose file has vanished behind our back.
+    //
+    // The row is *retired* or *superseded*, never deleted: it still records what
+    // a master was built from and what a calibration applied, and that
+    // provenance stays worth having even once the bytes are gone. Deleting it
+    // would also fail — `calibrated_frame_masters` holds a RESTRICT reference —
+    // which is the schema making the same argument.
+    for (table, column, label) in [
+        ("calibration_masters", "is_retired", "master"),
+        ("calibrated_frames", "is_superseded", "calibrated frame"),
+    ] {
+        let rows = sqlx::query(&format!(
+            "SELECT id, path FROM {table} WHERE {column} = 0"
+        ))
+        .fetch_all(&state.db.read)
+        .await?;
+        let mut missing = 0;
+        for row in &rows {
+            let path: String = row.get(1);
+            if state.config.library_root.join(&path).exists() {
+                continue;
+            }
+            sqlx::query(&format!("UPDATE {table} SET {column} = 1 WHERE id = ?"))
+                .bind(row.get::<i64, _>(0))
+                .execute(&state.db.write)
+                .await?;
+            missing += 1;
+        }
+        if missing > 0 {
+            tracing::warn!(count = missing, kind = label, "files are missing; rows retired");
+        }
+    }
+
     // Re-queue deferred work that never ran.
     let todo = sqlx::query(
         "SELECT id FROM frames
@@ -1889,10 +1969,40 @@ pub(crate) mod tests {
 
         /// Write a synthetic FITS file into the fake capture directory.
         pub(crate) fn write_frame(&self, relative: &str, cards: &[(&str, &str)]) -> PathBuf {
+            self.write_frame_with(relative, cards, |i| (i % 97) as u16)
+        }
+
+        /// As [`Harness::write_frame`], with control over the pixel values.
+        ///
+        /// The stacking tests need to assert arithmetic, which means knowing what
+        /// went in; `write_frame`'s ramp is only designed to make two frames hash
+        /// differently.
+        pub(crate) fn write_frame_with(
+            &self,
+            relative: &str,
+            cards: &[(&str, &str)],
+            pixel: impl Fn(usize) -> u16,
+        ) -> PathBuf {
             let path = self.source.join(relative);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, build_fits(cards)).unwrap();
+            std::fs::write(&path, build_fits_with(cards, pixel)).unwrap();
             path
+        }
+
+        /// Wait for any job — scan, upload, stack or calibrate — to reach a
+        /// terminal state.
+        pub(crate) async fn await_job(&self, job_id: i64) -> Result<JobProgress> {
+            for _ in 0..600 {
+                let p = job_progress(&self.state, job_id).await?;
+                if matches!(
+                    p.state.as_str(),
+                    "done" | "failed" | "cancelled" | "needs_confirmation"
+                ) {
+                    return Ok(p);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            anyhow::bail!("job {job_id} did not finish in time");
         }
 
         pub(crate) async fn scan(&self) -> Result<i64> {
@@ -1944,6 +2054,17 @@ pub(crate) mod tests {
     /// Build a small but structurally valid FITS file: header blocks plus a
     /// 16x16 unsigned-16 image, sized so `NAXIS1`/`NAXIS2` and the data agree.
     pub(crate) fn build_fits(extra: &[(&str, &str)]) -> Vec<u8> {
+        // Deterministic pixel values, varied enough that two frames differing
+        // only in a header card still hash differently via that header.
+        build_fits_with(extra, |i| (i % 97) as u16)
+    }
+
+    /// [`build_fits`] with the physical pixel values chosen by the caller, for
+    /// tests that assert on arithmetic rather than on bookkeeping.
+    pub(crate) fn build_fits_with(
+        extra: &[(&str, &str)],
+        pixel: impl Fn(usize) -> u16,
+    ) -> Vec<u8> {
         let overrides: HashMap<&str, &str> = extra.iter().copied().collect();
         let mut cards: Vec<(&str, &str)> = vec![
             ("SIMPLE", "T"),
@@ -1960,11 +2081,9 @@ pub(crate) mod tests {
         let _ = overrides;
 
         let mut bytes = fits::build_header_blocks(&cards);
-        // Deterministic pixel values, varied enough that two frames differing
-        // only in a header card still hash differently via that header.
         for i in 0..(16 * 16) {
-            // i16::MIN is physical 0 once BZERO=32768 is applied.
-            let v = i16::MIN + (i % 97) as i16;
+            // BZERO = 32768, so physical p is stored as p - 32768.
+            let v = (pixel(i) as i32 - 32768) as i16;
             bytes.extend_from_slice(&v.to_be_bytes());
         }
         bytes
@@ -1994,7 +2113,7 @@ pub(crate) mod tests {
         ]
     }
 
-    fn as_cards<'a>(v: &'a [(&'static str, String)]) -> Vec<(&'a str, &'a str)> {
+    pub(crate) fn as_cards<'a>(v: &'a [(&'static str, String)]) -> Vec<(&'a str, &'a str)> {
         v.iter().map(|(k, val)| (*k, val.as_str())).collect()
     }
 

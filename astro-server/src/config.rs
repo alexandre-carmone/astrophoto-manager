@@ -146,6 +146,16 @@ impl Config {
         self.library_root.join("data")
     }
 
+    /// Where built master frames live.
+    pub fn masters_dir(&self) -> PathBuf {
+        self.data_dir().join("masters")
+    }
+
+    /// Where calibrated lights live, in a tree parallel to `data/lights`.
+    pub fn calibrated_dir(&self) -> PathBuf {
+        self.data_dir().join("calibrated")
+    }
+
     pub fn cpu_workers(&self) -> usize {
         self.cpu_workers
             .unwrap_or_else(|| num_cpus::get().saturating_sub(1).max(1))

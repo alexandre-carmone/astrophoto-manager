@@ -659,6 +659,16 @@ fn DetailPanel(
                 })}
             </div>
 
+            // Present only once this light has been calibrated. The original
+            // above is untouched by that — this is a separate file.
+            {api::i(&frame, "calibrated_id").map(|id| view! {
+                <div class="p-sp-3 border-b border-border-base flex items-center gap-sp-2">
+                    <span class="badge text-state-ok">"calibrated"</span>
+                    <a class="btn ml-auto" download=true
+                       href=format!("/api/calibrated/{id}/file")>"Download"</a>
+                </div>
+            })}
+
             <SuggestionCard frame=frame.clone() />
 
             <div class="p-sp-3 border-b border-border-base">

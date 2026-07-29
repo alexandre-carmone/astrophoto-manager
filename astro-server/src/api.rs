@@ -21,7 +21,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::{identify, ingest, matcher, trash};
+use crate::{calibratejob, identify, ingest, matcher, stackjob, trash};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -61,6 +61,19 @@ pub fn router() -> Router<AppState> {
         .route("/api/calibration/candidates", get(list_candidates))
         .route("/api/calibration/assign", post(assign_calibration))
         .route("/api/calibration/unpin", post(unpin_calibration))
+        .route("/api/calibration/stack", post(start_stack))
+        .route("/api/calibration/stack/preview", post(preview_stack))
+        .route("/api/calibration/masters", get(list_masters))
+        .route(
+            "/api/calibration/masters/:id",
+            axum::routing::patch(patch_master).delete(delete_master),
+        )
+        .route("/api/calibration/masters/:id/file", get(master_file))
+        .route("/api/calibrate", post(start_calibrate))
+        .route("/api/calibrate/preview", post(preview_calibrate))
+        .route("/api/calibrated", get(list_calibrated))
+        .route("/api/calibrated/:id", delete(delete_calibrated))
+        .route("/api/calibrated/:id/file", get(calibrated_file))
         .route("/api/ingest/scan", post(start_scan))
         .route("/api/ingest/upload", post(upload))
         .route("/api/ingest/jobs", get(list_jobs))
@@ -237,7 +250,16 @@ async fn list_frames(
     }
     let total = count_query.fetch_one(&state.db.read).await?;
 
-    let sql = format!("SELECT * FROM v_frames_full {where_sql} ORDER BY {order} LIMIT ? OFFSET ?");
+    // The calibrated flag is added here rather than to `v_frames_full`: the view
+    // has been rewritten wholesale by two migrations already, and a third
+    // rewrite for one boolean the rest of the API does not read is cost with no
+    // user.
+    let sql = format!(
+        "SELECT *, EXISTS (SELECT 1 FROM calibrated_frames cf
+                            WHERE cf.source_frame_id = v_frames_full.id
+                              AND cf.is_superseded = 0) AS is_calibrated
+         FROM v_frames_full {where_sql} ORDER BY {order} LIMIT ? OFFSET ?"
+    );
     let mut query = sqlx::query(&sql);
     for b in &binds {
         query = bind_json_row(query, b);
@@ -281,7 +303,11 @@ fn bind_json_row<'a>(
 }
 
 async fn get_frame(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
-    let row = sqlx::query("SELECT * FROM v_frames_full WHERE id = ?")
+    let row = sqlx::query("SELECT *,
+                (SELECT id FROM calibrated_frames cf
+                  WHERE cf.source_frame_id = v_frames_full.id AND cf.is_superseded = 0)
+                  AS calibrated_id
+         FROM v_frames_full WHERE id = ?")
         .bind(id)
         .fetch_optional(&state.db.read)
         .await?
@@ -1655,8 +1681,13 @@ async fn job_items(
     Ok(Json(rows_to_json(rows)))
 }
 
-/// Live progress. Server-to-client only, and an `EventSource` reconnects by
-/// itself, which is why this is SSE rather than a WebSocket.
+/// Live progress for a job of any kind — scan, upload, stack or calibrate.
+///
+/// Server-to-client only, and an `EventSource` reconnects by itself, which is
+/// why this is SSE rather than a WebSocket. Nothing here is import-specific:
+/// `state.ingest` owns one process-wide bus and `JobProgress.job_id` is the
+/// filter, so a new kind of job becomes visible here by publishing to it. The
+/// snapshot carries `kind` so the client can label the counters correctly.
 async fn job_events(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -1691,6 +1722,289 @@ async fn job_events(
     };
 
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+// ── Stacking and calibration ─────────────────────────────────────────────────
+
+/// Start a stack job. 202 + `{job_id}`, exactly like `/api/ingest/scan`;
+/// progress is followed on the existing `/api/ingest/:id/events` stream, which
+/// carries stack snapshots because they publish to the same bus.
+async fn start_stack(
+    State(state): State<AppState>,
+    Json(req): Json<stackjob::StackRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let plans = stackjob::preview(&state.db, &req).await?;
+    if plans.is_empty() {
+        return Err(ApiError::bad_request(
+            "nothing to stack: no calibration group matched that scope",
+        ));
+    }
+    if !plans.iter().any(|p| p.eligible) {
+        // Every group was excluded, and the preview already knows why. Saying so
+        // beats a job that finishes instantly having done nothing.
+        let reasons: Vec<String> = plans
+            .iter()
+            .flat_map(|p| p.warnings.iter().cloned())
+            .collect();
+        return Err(ApiError::bad_request(format!(
+            "nothing to stack: {}",
+            reasons.join("; ")
+        )));
+    }
+
+    let job_id = stackjob::start(state, req).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job_id": job_id }))))
+}
+
+/// What a stack request would do, without doing it. Drives the form's live
+/// summary, so it must stay cheap: queries only, no file IO.
+async fn preview_stack(
+    State(state): State<AppState>,
+    Json(req): Json<stackjob::StackRequest>,
+) -> ApiResult<Json<Value>> {
+    let plans = stackjob::preview(&state.db, &req).await?;
+    let eligible: Vec<_> = plans.iter().filter(|p| p.eligible).collect();
+    Ok(Json(json!({
+        "groups": plans,
+        "eligible_groups": eligible.len(),
+        "eligible_frames": eligible.iter().map(|p| p.frame_ids.len()).sum::<usize>(),
+        "read_bytes": eligible.iter().map(|p| p.read_bytes).sum::<i64>(),
+    })))
+}
+
+async fn list_masters(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT m.*, c.name AS camera_name, f.name AS filter_name, t.name AS train_name,
+                (SELECT COUNT(*) FROM master_source_frames s WHERE s.master_id = m.id)
+                  AS live_source_frames,
+                (SELECT COUNT(*) FROM calibrated_frame_masters cm
+                  WHERE cm.master_id = m.id) AS used_by_count
+         FROM calibration_masters m
+         JOIN      cameras        c ON c.id = m.camera_id
+         LEFT JOIN filters        f ON f.id = m.filter_id
+         LEFT JOIN optical_trains t ON t.id = m.optical_train_id
+         ORDER BY m.is_retired, m.master_type, m.created_at DESC",
+    )
+    .fetch_all(&state.db.read)
+    .await?;
+    Ok(Json(rows_to_json(rows)))
+}
+
+#[derive(Deserialize)]
+struct MasterPatch {
+    name: Option<String>,
+    notes: Option<String>,
+    is_retired: Option<bool>,
+}
+
+async fn patch_master(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(patch): Json<MasterPatch>,
+) -> ApiResult<Json<Value>> {
+    let row = sqlx::query(
+        "UPDATE calibration_masters
+            SET name       = COALESCE(?, name),
+                notes      = COALESCE(?, notes),
+                is_retired = COALESCE(?, is_retired)
+          WHERE id = ? RETURNING *",
+    )
+    .bind(patch.name)
+    .bind(patch.notes)
+    .bind(patch.is_retired.map(|v| v as i64))
+    .bind(id)
+    .fetch_optional(&state.db.write)
+    .await?
+    .ok_or_else(|| ApiError::not_found("master"))?;
+    Ok(Json(row_to_json(&row)))
+}
+
+/// Delete a master and its file.
+///
+/// Refused while a calibrated frame depends on it. The foreign key would refuse
+/// it too, but a raw constraint violation is not a sentence anyone can act on,
+/// so the dependency is checked first and the answer names the alternative.
+async fn delete_master(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let used: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM calibrated_frame_masters WHERE master_id = ?",
+    )
+    .bind(id)
+    .fetch_one(&state.db.read)
+    .await?;
+    if used > 0 {
+        return Err(ApiError::Conflict(format!(
+            "this master was used to calibrate {used} frame{}; retire it instead, so \
+             their provenance stays answerable",
+            if used == 1 { "" } else { "s" }
+        )));
+    }
+
+    let path: Option<String> = sqlx::query_scalar("SELECT path FROM calibration_masters WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await?;
+    let path = path.ok_or_else(|| ApiError::not_found("master"))?;
+
+    sqlx::query("DELETE FROM calibration_masters WHERE id = ?")
+        .bind(id)
+        .execute(&state.db.write)
+        .await?;
+    // Row first: an orphaned file is recoverable, a row pointing at nothing is
+    // a broken calibration.
+    let _ = tokio::fs::remove_file(state.config.library_root.join(&path)).await;
+
+    Ok(Json(json!({ "deleted": id })))
+}
+
+async fn master_file(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<axum::response::Response, ApiError> {
+    let row = sqlx::query("SELECT path FROM calibration_masters WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await?
+        .ok_or_else(|| ApiError::not_found("master"))?;
+    serve_library_file(&state, row.get(0)).await
+}
+
+/// Start a calibrate job.
+async fn start_calibrate(
+    State(state): State<AppState>,
+    Json(req): Json<calibratejob::CalibrateRequest>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let plan = calibratejob::preview(&state.db, &req).await?;
+    if plan.total_lights == 0 {
+        return Err(ApiError::bad_request(
+            "nothing to calibrate: no light frame matched that scope",
+        ));
+    }
+    if plan.ready == 0 {
+        return Err(ApiError::bad_request(format!(
+            "nothing to calibrate: {} light{} already calibrated, {} still waiting on a \
+             master that has not been stacked",
+            plan.already_calibrated,
+            if plan.already_calibrated == 1 { " is" } else { "s are" },
+            plan.missing_masters,
+        )));
+    }
+
+    let job_id = calibratejob::start(state, req).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job_id": job_id }))))
+}
+
+async fn preview_calibrate(
+    State(state): State<AppState>,
+    Json(req): Json<calibratejob::CalibrateRequest>,
+) -> ApiResult<Json<calibratejob::CalibratePlan>> {
+    Ok(Json(calibratejob::preview(&state.db, &req).await?))
+}
+
+#[derive(Deserialize)]
+struct CalibratedQuery {
+    frame_id: Option<i64>,
+    session_id: Option<i64>,
+    #[serde(default)]
+    include_superseded: bool,
+}
+
+async fn list_calibrated(
+    State(state): State<AppState>,
+    Query(q): Query<CalibratedQuery>,
+) -> ApiResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT cf.*, f.path AS source_path, f.date_obs_utc, f.exposure_s,
+                t.name AS target_name, fi.name AS filter_name
+         FROM calibrated_frames cf
+         JOIN      frames  f  ON f.id  = cf.source_frame_id
+         LEFT JOIN targets t  ON t.id  = f.target_id
+         LEFT JOIN filters fi ON fi.id = f.filter_id
+         WHERE (? = 1 OR cf.is_superseded = 0)
+           AND (?2 IS NULL OR cf.source_frame_id = ?2)
+           AND (?3 IS NULL OR f.session_id = ?3)
+         ORDER BY cf.created_at DESC, cf.id DESC",
+    )
+    .bind(q.include_superseded as i64)
+    .bind(q.frame_id)
+    .bind(q.session_id)
+    .fetch_all(&state.db.read)
+    .await?;
+    Ok(Json(rows_to_json(rows)))
+}
+
+/// Delete a calibrated output and its file. Always allowed: it is derived, and
+/// the light it came from is untouched.
+async fn delete_calibrated(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let path: Option<String> =
+        sqlx::query_scalar("SELECT path FROM calibrated_frames WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&state.db.read)
+            .await?;
+    let path = path.ok_or_else(|| ApiError::not_found("calibrated frame"))?;
+
+    sqlx::query("DELETE FROM calibrated_frames WHERE id = ?")
+        .bind(id)
+        .execute(&state.db.write)
+        .await?;
+    let _ = tokio::fs::remove_file(state.config.library_root.join(&path)).await;
+    Ok(Json(json!({ "deleted": id })))
+}
+
+async fn calibrated_file(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<axum::response::Response, ApiError> {
+    let row = sqlx::query("SELECT path FROM calibrated_frames WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await?
+        .ok_or_else(|| ApiError::not_found("calibrated frame"))?;
+    serve_library_file(&state, row.get(0)).await
+}
+
+/// Stream a library file as a download.
+///
+/// The path comes from the database rather than the request, so traversal is not
+/// reachable — but these are the first endpoints to serve an arbitrary stored
+/// path, and a stored path is only as trustworthy as whatever wrote it, so the
+/// shape is checked anyway.
+async fn serve_library_file(
+    state: &AppState,
+    relative: String,
+) -> Result<axum::response::Response, ApiError> {
+    let path = std::path::Path::new(&relative);
+    if path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(ApiError::bad_request("stored path is not library-relative"));
+    }
+    let absolute = state.config.library_root.join(path);
+    let file = tokio::fs::File::open(&absolute)
+        .await
+        .map_err(|_| ApiError::not_found("file"))?;
+    let filename = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "frame.fits".into());
+
+    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file));
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/fits".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 // ── Stats ────────────────────────────────────────────────────────────────────

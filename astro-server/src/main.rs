@@ -16,16 +16,19 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
 mod api;
+mod calibratejob;
 mod catalog;
 mod config;
 mod db;
 mod error;
+mod frameset;
 mod identify;
 mod ingest;
 mod library;
 mod matcher;
 mod resolve;
 mod solver;
+mod stackjob;
 mod trash;
 
 use config::Config;
@@ -69,6 +72,8 @@ async fn main() -> Result<()> {
         config.thumbs_dir(),
         config.quarantine_dir(),
         config.solve_dir(),
+        config.masters_dir(),
+        config.calibrated_dir(),
     ] {
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("creating {}", dir.display()))?;

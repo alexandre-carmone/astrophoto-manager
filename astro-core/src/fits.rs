@@ -51,6 +51,20 @@ pub enum FitsError {
     UnsupportedDimensions(&'static str, i64),
     #[error("pixel data is truncated: expected {expected} bytes, found {found}")]
     TruncatedData { expected: usize, found: usize },
+    #[error("row range {y0}..{y1} is outside an image of height {height}")]
+    RowRange {
+        y0: usize,
+        y1: usize,
+        height: usize,
+    },
+    #[error("output buffer holds {found} samples, expected {expected}")]
+    BufferSize { expected: usize, found: usize },
+    #[error("card `{0}` does not fit in 80 columns")]
+    CardTooLong(String),
+    #[error("keyword `{0}` is longer than 8 characters")]
+    KeywordTooLong(String),
+    #[error("{0} is not representable in a FITS header card")]
+    UnrepresentableValue(f64),
 }
 
 /// One header card, preserved as written.
@@ -378,45 +392,114 @@ pub fn image_spec(header: &Header) -> Result<ImageSpec, FitsError> {
 /// and planar-RGB FITS is vanishingly rare in capture output.
 pub fn read_image(bytes: &[u8], header: &Header) -> Result<Image, FitsError> {
     let spec = image_spec(header)?;
-    let plane_pixels = spec.width * spec.height;
-    let needed = plane_pixels * spec.bitpix.bytes();
-    let available = bytes.len().saturating_sub(header.data_offset);
-    if available < needed {
-        return Err(FitsError::TruncatedData {
-            expected: needed,
-            found: available,
+    let mut data = vec![0f32; spec.width * spec.height];
+    read_rows_with_spec(bytes, header.data_offset, &spec, 0, spec.height, &mut data)?;
+    Ok(Image { spec, data })
+}
+
+/// Decode rows `[y0, y1)` of the primary HDU into `out`, which must hold exactly
+/// `(y1 - y0) * width` samples.
+///
+/// This is what lets the stacker combine N frames in O(strip) memory rather than
+/// O(N × frame): a 40-frame stack of 26 MP images is 4.2 GB if every frame is
+/// held decoded, and a few megabytes if it walks the images in strips.
+pub fn read_rows(
+    bytes: &[u8],
+    header: &Header,
+    y0: usize,
+    y1: usize,
+    out: &mut [f32],
+) -> Result<(), FitsError> {
+    let spec = image_spec(header)?;
+    read_rows_with_spec(bytes, header.data_offset, &spec, y0, y1, out)
+}
+
+/// [`read_rows`] with the geometry already in hand.
+///
+/// The stacker calls this once per frame per strip, so re-deriving the spec from
+/// the header each time would be pure waste — it caches the spec instead.
+pub fn read_rows_with_spec(
+    bytes: &[u8],
+    data_offset: usize,
+    spec: &ImageSpec,
+    y0: usize,
+    y1: usize,
+    out: &mut [f32],
+) -> Result<(), FitsError> {
+    if y0 > y1 || y1 > spec.height {
+        return Err(FitsError::RowRange {
+            y0,
+            y1,
+            height: spec.height,
+        });
+    }
+    let wanted = (y1 - y0) * spec.width;
+    if out.len() != wanted {
+        return Err(FitsError::BufferSize {
+            expected: wanted,
+            found: out.len(),
         });
     }
 
-    let raw = &bytes[header.data_offset..header.data_offset + needed];
+    // Truncation is judged against the whole first plane, not just the requested
+    // strip: a file missing its last row is broken however little of it we read,
+    // and finding that out at strip 0 beats finding it out twenty minutes in.
+    let sample = spec.bitpix.bytes();
+    let plane_bytes = spec.width * spec.height * sample;
+    let available = bytes.len().saturating_sub(data_offset);
+    if available < plane_bytes {
+        return Err(FitsError::TruncatedData {
+            expected: plane_bytes,
+            found: available,
+        });
+    }
+    if wanted == 0 {
+        return Ok(());
+    }
+
+    let start = data_offset + y0 * spec.width * sample;
+    let raw = &bytes[start..start + wanted * sample];
     let bzero = spec.bzero as f32;
     let bscale = spec.bscale as f32;
-    let mut data = Vec::with_capacity(plane_pixels);
 
     // FITS is big-endian regardless of host. The `from_be_bytes` calls compile
     // to a bswap on x86, so this stays memory-bound rather than compute-bound.
     match spec.bitpix {
-        BitPix::U8 => data.extend(raw.iter().map(|&b| bzero + bscale * b as f32)),
-        BitPix::I16 => data.extend(raw.chunks_exact(2).map(|c| {
-            bzero + bscale * i16::from_be_bytes([c[0], c[1]]) as f32
-        })),
-        BitPix::I32 => data.extend(raw.chunks_exact(4).map(|c| {
-            bzero + bscale * i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32
-        })),
-        BitPix::I64 => data.extend(raw.chunks_exact(8).map(|c| {
-            let v = i64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-            bzero + bscale * v as f32
-        })),
-        BitPix::F32 => data.extend(raw.chunks_exact(4).map(|c| {
-            bzero + bscale * f32::from_be_bytes([c[0], c[1], c[2], c[3]])
-        })),
-        BitPix::F64 => data.extend(raw.chunks_exact(8).map(|c| {
-            let v = f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-            (spec.bzero + spec.bscale * v) as f32
-        })),
+        BitPix::U8 => {
+            for (o, &b) in out.iter_mut().zip(raw.iter()) {
+                *o = bzero + bscale * b as f32;
+            }
+        }
+        BitPix::I16 => {
+            for (o, c) in out.iter_mut().zip(raw.chunks_exact(2)) {
+                *o = bzero + bscale * i16::from_be_bytes([c[0], c[1]]) as f32;
+            }
+        }
+        BitPix::I32 => {
+            for (o, c) in out.iter_mut().zip(raw.chunks_exact(4)) {
+                *o = bzero + bscale * i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32;
+            }
+        }
+        BitPix::I64 => {
+            for (o, c) in out.iter_mut().zip(raw.chunks_exact(8)) {
+                let v = i64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+                *o = bzero + bscale * v as f32;
+            }
+        }
+        BitPix::F32 => {
+            for (o, c) in out.iter_mut().zip(raw.chunks_exact(4)) {
+                *o = bzero + bscale * f32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+            }
+        }
+        BitPix::F64 => {
+            for (o, c) in out.iter_mut().zip(raw.chunks_exact(8)) {
+                let v = f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+                *o = (spec.bzero + spec.bscale * v) as f32;
+            }
+        }
     }
 
-    Ok(Image { spec, data })
+    Ok(())
 }
 
 /// How many leading bytes of a file are worth mapping to be sure of catching the
@@ -575,6 +658,441 @@ impl fmt::Display for Card {
             (None, None) => write!(f, "{}", self.keyword),
         }
     }
+}
+
+// ── Writing ──────────────────────────────────────────────────────────────────
+//
+// Reading is lenient because capture software writes whatever it likes; writing
+// is strict, because everything we emit has to be readable by Siril, PixInsight
+// and by our own parser, and a card we silently mangle would only be discovered
+// by a user whose stack came out wrong.
+//
+// One property is load-bearing throughout: **the output is a pure function of
+// the inputs**. No wall clock, no hash map iteration order, no thread count.
+// `calibration_masters.content_hash` is UNIQUE, so re-running an identical stack
+// has to produce identical bytes for that to mean "already built" rather than
+// "write a second near-identical 100 MB file".
+
+/// The sample type of a file being written.
+///
+/// Deliberately narrower than [`BitPix`]: nothing here needs to emit i32, i64 or
+/// f64, and offering them would only invite someone to write a master in a format
+/// that costs twice the disk for no precision that survives the arithmetic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SampleFormat {
+    /// `BITPIX = -32`, no scaling. The default for anything that will be
+    /// arithmetic'd again — which is every product this crate writes.
+    F32,
+    /// `BITPIX = 16` with `BZERO = 32768`, the ubiquitous unsigned-16 encoding.
+    /// Values are rounded and clamped to `[0, 65535]`.
+    U16,
+}
+
+impl SampleFormat {
+    pub fn bitpix(self) -> BitPix {
+        match self {
+            SampleFormat::F32 => BitPix::F32,
+            SampleFormat::U16 => BitPix::I16,
+        }
+    }
+
+    pub fn bytes(self) -> usize {
+        self.bitpix().bytes()
+    }
+}
+
+/// A value as it should be *written*.
+///
+/// Reading gives back strings because the header is archived verbatim; writing
+/// needs the type, because FITS lays strings out differently from numbers (left
+/// justified from column 11 versus right justified to column 30).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CardValue {
+    Str(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    /// A valueless card carrying free text in columns 9-80: `COMMENT`, `HISTORY`.
+    Text(String),
+}
+
+/// One card to emit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutCard {
+    pub keyword: String,
+    pub value: CardValue,
+    pub comment: Option<String>,
+}
+
+impl OutCard {
+    pub fn str(keyword: &str, value: impl Into<String>) -> Self {
+        Self::new(keyword, CardValue::Str(value.into()))
+    }
+
+    pub fn int(keyword: &str, value: i64) -> Self {
+        Self::new(keyword, CardValue::Int(value))
+    }
+
+    pub fn float(keyword: &str, value: f64) -> Self {
+        Self::new(keyword, CardValue::Float(value))
+    }
+
+    pub fn bool(keyword: &str, value: bool) -> Self {
+        Self::new(keyword, CardValue::Bool(value))
+    }
+
+    fn new(keyword: &str, value: CardValue) -> Self {
+        OutCard {
+            keyword: keyword.to_ascii_uppercase(),
+            value,
+            comment: None,
+        }
+    }
+
+    pub fn with_comment(mut self, comment: &str) -> Self {
+        self.comment = Some(comment.to_string());
+        self
+    }
+}
+
+/// Split provenance text into as many `HISTORY` cards as it takes.
+///
+/// Splitting rather than truncating: a HISTORY line is the only record of how a
+/// master was built, and losing its tail loses exactly the parameters someone
+/// would be reading it for. Breaks on whitespace where it can.
+pub fn history_cards(text: &str) -> Vec<OutCard> {
+    const WIDTH: usize = CARD_SIZE - 8;
+    let mut out = Vec::new();
+    let mut rest = text.trim();
+    while !rest.is_empty() {
+        if rest.len() <= WIDTH {
+            out.push(history_card(rest));
+            break;
+        }
+        // Prefer a word boundary, but never make no progress on a long token.
+        let split = rest[..=WIDTH]
+            .rfind(char::is_whitespace)
+            .filter(|&i| i > 0)
+            .unwrap_or(WIDTH);
+        out.push(history_card(rest[..split].trim_end()));
+        rest = rest[split..].trim_start();
+    }
+    out
+}
+
+fn history_card(text: &str) -> OutCard {
+    OutCard {
+        keyword: "HISTORY".to_string(),
+        value: CardValue::Text(text.to_string()),
+        comment: None,
+    }
+}
+
+/// Keywords the writer synthesizes from the actual image, and therefore drops
+/// from any carried-over set rather than letting a stale copy shadow the truth.
+///
+/// The `Z*` entries matter more than they look: a source frame that was once
+/// tile-compressed can carry them, and leaving them in would make [`image_spec`]
+/// refuse to read the very file we just wrote.
+pub const RESERVED_KEYWORDS: &[&str] = &[
+    "SIMPLE", "BITPIX", "NAXIS", "NAXIS1", "NAXIS2", "NAXIS3", "BZERO", "BSCALE", "BLANK", "END",
+    "EXTEND", "CONTINUE", "ZIMAGE", "ZCMPTYPE", "ZBITPIX", "ZNAXIS", "ZNAXIS1", "ZNAXIS2",
+    "DATAMIN", "DATAMAX",
+];
+
+/// Cards worth carrying from a source frame into *any* derived product.
+///
+/// Everything here is sensor or geometry identity, which the matcher and the
+/// calibrator both key on: a master that lost its `XBINNING` cannot be matched
+/// back to the frames it serves, and one that lost its `BAYERPAT` would be
+/// subtracted red-from-green.
+pub const CARRY_ALWAYS: &[&str] = &[
+    "INSTRUME", "XBINNING", "YBINNING", "GAIN", "OFFSET", "READOUTM", "BAYERPAT", "XBAYROFF",
+    "YBAYROFF", "ROWORDER", "XPIXSZ", "YPIXSZ", "SET-TEMP", "CCD-TEMP",
+];
+
+/// Cards carried into a calibrated *light* but not into a master.
+///
+/// A master dark has no sky position and no target, so propagating pointing into
+/// one would be a lie the matcher could later act on. A calibrated light is the
+/// same exposure of the same sky, so dropping its WCS would throw away a plate
+/// solve that cost real time to obtain.
+pub const CARRY_LIGHT_ONLY: &[&str] = &[
+    "OBJECT", "TELESCOP", "FOCALLEN", "FILTER", "DATE-OBS", "DATE-LOC", "OBJCTRA", "OBJCTDEC",
+    "RA", "DEC", "AIRMASS", "OBJCTALT", "OBJCTAZ", "SITELAT", "SITELONG", "CRVAL1", "CRVAL2",
+    "CRPIX1", "CRPIX2", "CD1_1", "CD1_2", "CD2_1", "CD2_2", "CDELT1", "CDELT2", "CTYPE1", "CTYPE2",
+    "CROTA1", "CROTA2", "EQUINOX", "EXPTIME", "EXPOSURE",
+];
+
+/// Re-type the requested cards from a source header so they can be written back.
+///
+/// Values come out of the parser as strings because the header is archived
+/// verbatim, so the type has to be recovered here. Order follows `keywords`, not
+/// the source header, which is one more thing keeping the output deterministic.
+pub fn carry_cards(src: &Header, keywords: &[&str]) -> Vec<OutCard> {
+    let mut out = Vec::new();
+    for &kw in keywords {
+        if kw.len() > 8 || RESERVED_KEYWORDS.contains(&kw) {
+            continue;
+        }
+        let Some(raw) = src.get(kw) else { continue };
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let value = match raw {
+            "T" => CardValue::Bool(true),
+            "F" => CardValue::Bool(false),
+            _ => {
+                if let Ok(i) = raw.parse::<i64>() {
+                    CardValue::Int(i)
+                } else if let Some(f) = parse_f64(raw).filter(|f| f.is_finite()) {
+                    CardValue::Float(f)
+                } else {
+                    CardValue::Str(raw.to_string())
+                }
+            }
+        };
+        let comment = src
+            .cards
+            .iter()
+            .find(|c| c.keyword == kw)
+            .and_then(|c| c.comment.clone());
+        out.push(OutCard {
+            keyword: kw.to_string(),
+            value,
+            comment,
+        });
+    }
+    out
+}
+
+/// Format one 80-byte fixed-format card (FITS 4.0 §4.1.2).
+///
+/// Keyword left justified and upper-cased in columns 1-8; `= ` in 9-10; strings
+/// quoted from column 11 and padded to at least 8 characters; numeric and logical
+/// values right justified to column 30; the comment follows as ` / …`.
+///
+/// A value that will not fit is an error rather than a truncation — silently
+/// shortening an `OBJECT` name inside a master's provenance is the kind of bug
+/// that surfaces months later. A *comment* that will not fit is dropped, since it
+/// carries no data.
+fn format_card(card: &OutCard) -> Result<[u8; CARD_SIZE], FitsError> {
+    let mut buf = [b' '; CARD_SIZE];
+    let keyword = card.keyword.to_ascii_uppercase();
+    if keyword.len() > 8 || !keyword.is_ascii() {
+        return Err(FitsError::KeywordTooLong(keyword));
+    }
+    buf[..keyword.len()].copy_from_slice(keyword.as_bytes());
+
+    if let CardValue::Text(text) = &card.value {
+        let text = text.trim_end();
+        if !text.is_ascii() || text.len() > CARD_SIZE - 8 {
+            return Err(FitsError::CardTooLong(keyword));
+        }
+        buf[8..8 + text.len()].copy_from_slice(text.as_bytes());
+        return Ok(buf);
+    }
+
+    buf[8] = b'=';
+
+    let (rendered, left_justified) = match &card.value {
+        CardValue::Str(s) => (format_string_value(s)?, true),
+        CardValue::Int(i) => (i.to_string(), false),
+        CardValue::Float(f) => (format_float_value(*f)?, false),
+        CardValue::Bool(b) => ((if *b { "T" } else { "F" }).to_string(), false),
+        CardValue::Text(_) => unreachable!("handled above"),
+    };
+    if !rendered.is_ascii() {
+        return Err(FitsError::CardTooLong(keyword));
+    }
+
+    // Column 11 is index 10; the conventional value field ends at column 30
+    // (index 29). Anything longer simply runs on, which is legal.
+    let start = if left_justified || rendered.len() > 20 {
+        10
+    } else {
+        30 - rendered.len()
+    };
+    let end = start + rendered.len();
+    if end > CARD_SIZE {
+        return Err(FitsError::CardTooLong(keyword));
+    }
+    buf[start..end].copy_from_slice(rendered.as_bytes());
+
+    if let Some(comment) = card.comment.as_deref() {
+        let comment = comment.trim();
+        // ` / ` plus at least one character, or there is no point.
+        if comment.is_ascii() && !comment.is_empty() && end + 4 <= CARD_SIZE {
+            let room = CARD_SIZE - end - 3;
+            let text = &comment[..room.min(comment.len())];
+            buf[end + 1] = b'/';
+            buf[end + 3..end + 3 + text.len()].copy_from_slice(text.as_bytes());
+        }
+    }
+
+    Ok(buf)
+}
+
+/// Quote a string value, doubling any embedded quote.
+///
+/// The 8-character minimum is the convention every reader expects, and it is what
+/// makes `parse_value_and_comment`'s trailing-space trim safe to rely on.
+fn format_string_value(s: &str) -> Result<String, FitsError> {
+    let escaped = s.replace('\'', "''");
+    let padded = if escaped.len() < 8 {
+        format!("{escaped:<8}")
+    } else {
+        escaped
+    };
+    Ok(format!("'{padded}'"))
+}
+
+/// Render a float so that parsing it back gives the same value.
+///
+/// Rust's `{:?}` is the shortest round-trip representation and switches to
+/// exponent form for extreme magnitudes, which is exactly the trade FITS wants.
+/// The mantissa gets a decimal point put back where Rust omitted it, because a
+/// bare `1E-30` is an integer-with-exponent to a strict reader.
+fn format_float_value(v: f64) -> Result<String, FitsError> {
+    if !v.is_finite() {
+        return Err(FitsError::UnrepresentableValue(v));
+    }
+    let s = format!("{v:?}");
+    let s = s.to_ascii_uppercase();
+    Ok(match s.split_once('E') {
+        Some((mantissa, exponent)) => {
+            let mantissa = if mantissa.contains('.') {
+                mantissa.to_string()
+            } else {
+                format!("{mantissa}.0")
+            };
+            let exponent = if exponent.starts_with('-') {
+                exponent.to_string()
+            } else {
+                format!("+{exponent}")
+            };
+            format!("{mantissa}E{exponent}")
+        }
+        None => s,
+    })
+}
+
+/// Build the padded header blocks for a 2-D image HDU.
+///
+/// `extra` is appended after the mandatory cards in the order given. Cards whose
+/// keyword is in [`RESERVED_KEYWORDS`] are dropped rather than rejected, because
+/// the caller is usually forwarding a whole source header and should not have to
+/// filter it twice.
+pub fn write_header(
+    width: usize,
+    height: usize,
+    format: SampleFormat,
+    extra: &[OutCard],
+) -> Result<Vec<u8>, FitsError> {
+    let mut cards = vec![
+        OutCard::bool("SIMPLE", true).with_comment("conforms to FITS standard"),
+        OutCard::int("BITPIX", format.bitpix().code()),
+        OutCard::int("NAXIS", 2),
+        OutCard::int("NAXIS1", width as i64),
+        OutCard::int("NAXIS2", height as i64),
+    ];
+    if format == SampleFormat::U16 {
+        cards.push(OutCard::float("BZERO", 32768.0).with_comment("unsigned 16-bit offset"));
+        cards.push(OutCard::float("BSCALE", 1.0));
+    }
+    for card in extra {
+        let keyword = card.keyword.to_ascii_uppercase();
+        if RESERVED_KEYWORDS.contains(&keyword.as_str()) {
+            continue;
+        }
+        cards.push(card.clone());
+    }
+
+    let mut out = Vec::with_capacity((cards.len() + 1) * CARD_SIZE + BLOCK_SIZE);
+    for card in &cards {
+        out.extend_from_slice(&format_card(card)?);
+    }
+    let mut end = [b' '; CARD_SIZE];
+    end[..3].copy_from_slice(b"END");
+    out.extend_from_slice(&end);
+    // Headers pad with spaces; only the data unit pads with zeros.
+    while out.len() % BLOCK_SIZE != 0 {
+        out.push(b' ');
+    }
+    Ok(out)
+}
+
+/// Append `data` as big-endian samples of `format`. Does not pad — call
+/// [`pad_to_block`] once the last strip has been written.
+///
+/// Returns how many samples had to be clamped, which the caller surfaces as a
+/// warning: a bias-subtracted master dark written as `U16` is centred near zero
+/// and loses its entire lower half, and the user should hear about that rather
+/// than discover it in the stack.
+pub fn write_pixels(out: &mut Vec<u8>, data: &[f32], format: SampleFormat) -> u64 {
+    let mut clamped = 0u64;
+    match format {
+        SampleFormat::F32 => {
+            out.reserve(data.len() * 4);
+            for &v in data {
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        SampleFormat::U16 => {
+            out.reserve(data.len() * 2);
+            for &v in data {
+                // NaN is not orderable, so it is handled before the clamp rather
+                // than by it; it becomes 0 and counts as clamped.
+                let rounded = if v.is_nan() { f32::NAN } else { v.round() };
+                let physical = if rounded.is_nan() {
+                    clamped += 1;
+                    0.0
+                } else if rounded < 0.0 {
+                    clamped += 1;
+                    0.0
+                } else if rounded > 65535.0 {
+                    clamped += 1;
+                    65535.0
+                } else {
+                    rounded
+                };
+                let raw = (physical - 32768.0) as i16;
+                out.extend_from_slice(&raw.to_be_bytes());
+            }
+        }
+    }
+    clamped
+}
+
+/// Pad the data unit out to a whole 2880-byte block with zeros.
+pub fn pad_to_block(out: &mut Vec<u8>) {
+    while out.len() % BLOCK_SIZE != 0 {
+        out.push(0);
+    }
+}
+
+/// Header, pixels and padding in one buffer. Returns the buffer and the number of
+/// clamped samples.
+pub fn write_image(
+    width: usize,
+    height: usize,
+    data: &[f32],
+    format: SampleFormat,
+    extra: &[OutCard],
+) -> Result<(Vec<u8>, u64), FitsError> {
+    if data.len() != width * height {
+        return Err(FitsError::BufferSize {
+            expected: width * height,
+            found: data.len(),
+        });
+    }
+    let mut out = write_header(width, height, format, extra)?;
+    out.reserve(data.len() * format.bytes() + BLOCK_SIZE);
+    let clamped = write_pixels(&mut out, data, format);
+    pad_to_block(&mut out);
+    Ok((out, clamped))
 }
 
 // ── Test helpers ─────────────────────────────────────────────────────────────
@@ -831,5 +1349,344 @@ mod tests {
         let h = parse_header(&bytes).unwrap();
         let img = read_image(&bytes, &h).unwrap();
         assert_eq!(img.data, vec![1.5, -2.25]);
+    }
+
+    // ── Writing ──────────────────────────────────────────────────────────────
+
+    /// Write, then read back with our own parser. Every writer test goes through
+    /// this, because "the bytes look right" is a much weaker claim than "the
+    /// reader that has to consume them agrees".
+    fn round_trip(
+        width: usize,
+        height: usize,
+        data: &[f32],
+        format: SampleFormat,
+        extra: &[OutCard],
+    ) -> (Header, Image) {
+        let (bytes, _) = write_image(width, height, data, format, extra).unwrap();
+        assert_eq!(bytes.len() % BLOCK_SIZE, 0, "output is not block-aligned");
+        let header = parse_header(&bytes).unwrap();
+        let image = read_image(&bytes, &header).unwrap();
+        (header, image)
+    }
+
+    #[test]
+    fn a_written_f32_image_reads_back_identically() {
+        // Deliberately awkward: signed zero, a subnormal-ish magnitude, and the
+        // extremes. A writer that round-trips through a decimal string with too
+        // few digits fails here and nowhere else.
+        let data = vec![
+            0.0f32,
+            -0.0,
+            1e-30,
+            -12345.678,
+            f32::MAX,
+            f32::MIN,
+            1.0 / 3.0,
+        ];
+        let (header, image) = round_trip(7, 1, &data, SampleFormat::F32, &[]);
+        assert_eq!(header.get_i64("BITPIX"), Some(-32));
+        assert_eq!(header.data_offset % BLOCK_SIZE, 0);
+        assert_eq!(image.data, data);
+        // No BZERO/BSCALE for float output: the samples are already physical.
+        assert!(!header.contains("BZERO"));
+    }
+
+    #[test]
+    fn a_written_u16_image_round_trips_through_bzero() {
+        let data = vec![0.0f32, 1.0, 32767.0, 32768.0, 65535.0, 1234.0];
+        let (header, image) = round_trip(3, 2, &data, SampleFormat::U16, &[]);
+        assert_eq!(header.get_i64("BITPIX"), Some(16));
+        assert_eq!(header.get_f64("BZERO"), Some(32768.0));
+        assert_eq!(image.data, data);
+        assert_eq!(image.spec.saturation_value(), 65535.0);
+    }
+
+    #[test]
+    fn u16_output_clamps_out_of_range_samples_and_counts_them() {
+        let data = vec![-500.0f32, 70000.0, f32::NAN, 100.0];
+        let (bytes, clamped) = write_image(4, 1, &data, SampleFormat::U16, &[]).unwrap();
+        assert_eq!(clamped, 3);
+        let header = parse_header(&bytes).unwrap();
+        let image = read_image(&bytes, &header).unwrap();
+        // Clamped, never wrapped: -500 must not come back as 65036.
+        assert_eq!(image.data, vec![0.0, 65535.0, 0.0, 100.0]);
+    }
+
+    #[test]
+    fn every_output_is_a_multiple_of_2880() {
+        // 1440 f32 samples is exactly two blocks; 1441 spills into a third and
+        // must be padded.
+        for pixels in [1usize, 1439, 1440, 1441, 5000] {
+            let data = vec![1.0f32; pixels];
+            let (bytes, _) = write_image(pixels, 1, &data, SampleFormat::F32, &[]).unwrap();
+            assert_eq!(bytes.len() % BLOCK_SIZE, 0, "{pixels} samples");
+        }
+    }
+
+    #[test]
+    fn string_values_are_quoted_and_embedded_quotes_doubled() {
+        let extra = vec![
+            OutCard::str("TELESCOP", "8\""),
+            OutCard::str("OBJECT", "O'Brien's 'Nebula'"),
+            OutCard::str("FILTER", "Ha"),
+        ];
+        let (header, _) = round_trip(2, 1, &[1.0, 2.0], SampleFormat::F32, &extra);
+        assert_eq!(header.get("TELESCOP"), Some("8\""));
+        assert_eq!(header.get("OBJECT"), Some("O'Brien's 'Nebula'"));
+        // Short values are padded to 8 characters inside the quotes; the reader
+        // trims the padding back off.
+        assert_eq!(header.get("FILTER"), Some("Ha"));
+    }
+
+    #[test]
+    fn numeric_and_logical_values_round_trip_with_their_types() {
+        let extra = vec![
+            OutCard::int("GAIN", 100),
+            OutCard::int("OFFSET", -30),
+            OutCard::float("EXPTIME", 300.0),
+            OutCard::float("SET-TEMP", -10.5),
+            OutCard::float("XPIXSZ", 3.76),
+            OutCard::bool("SWMODIFY", false),
+        ];
+        let (header, _) = round_trip(2, 1, &[1.0, 2.0], SampleFormat::F32, &extra);
+        assert_eq!(header.get_i64("GAIN"), Some(100));
+        assert_eq!(header.get_i64("OFFSET"), Some(-30));
+        assert_eq!(header.get_f64("EXPTIME"), Some(300.0));
+        assert_eq!(header.get_f64("SET-TEMP"), Some(-10.5));
+        assert_eq!(header.get_f64("XPIXSZ"), Some(3.76));
+        assert_eq!(header.get_bool("SWMODIFY"), Some(false));
+    }
+
+    #[test]
+    fn extreme_floats_use_exponent_notation_and_survive() {
+        let extra = vec![
+            OutCard::float("TINY", 1e-30),
+            OutCard::float("HUGE", 1.5e300),
+        ];
+        let (header, _) = round_trip(1, 1, &[0.0], SampleFormat::F32, &extra);
+        assert_eq!(header.get_f64("TINY"), Some(1e-30));
+        assert_eq!(header.get_f64("HUGE"), Some(1.5e300));
+    }
+
+    #[test]
+    fn bayer_pattern_and_roworder_survive_a_carry() {
+        // The whole "calibrate in the CFA domain" decision rests on this: a
+        // master or calibrated light that loses its mosaic description would be
+        // debayered wrongly, or subtracted red-from-green.
+        let mut cards = minimal_cards();
+        cards.push(("BAYERPAT", "'RGGB'"));
+        cards.push(("ROWORDER", "'BOTTOM-UP'"));
+        cards.push(("XBINNING", "1"));
+        cards.push(("INSTRUME", "'ZWO ASI2600MC Pro'"));
+        let source = parse_header(&build_header_blocks(&cards)).unwrap();
+
+        let carried = carry_cards(&source, CARRY_ALWAYS);
+        let (header, _) = round_trip(2, 1, &[1.0, 2.0], SampleFormat::F32, &carried);
+
+        assert_eq!(header.get("BAYERPAT"), Some("RGGB"));
+        assert_eq!(header.get("ROWORDER"), Some("BOTTOM-UP"));
+        assert_eq!(header.get_i64("XBINNING"), Some(1));
+        assert_eq!(header.get("INSTRUME"), Some("ZWO ASI2600MC Pro"));
+    }
+
+    #[test]
+    fn carrying_light_only_cards_keeps_a_plate_solve() {
+        let mut cards = minimal_cards();
+        cards.push(("CTYPE1", "'RA---TAN'"));
+        cards.push(("CRVAL1", "10.6847"));
+        cards.push(("CD1_1", "-0.000123"));
+        cards.push(("OBJECT", "'M 31'"));
+        let source = parse_header(&build_header_blocks(&cards)).unwrap();
+
+        let carried = carry_cards(&source, CARRY_LIGHT_ONLY);
+        let (header, _) = round_trip(2, 1, &[1.0, 2.0], SampleFormat::F32, &carried);
+
+        assert_eq!(header.get("CTYPE1"), Some("RA---TAN"));
+        assert_eq!(header.get_f64("CRVAL1"), Some(10.6847));
+        assert_eq!(header.get_f64("CD1_1"), Some(-0.000123));
+        assert_eq!(header.get("OBJECT"), Some("M 31"));
+    }
+
+    #[test]
+    fn reserved_cards_from_the_source_do_not_shadow_the_written_geometry() {
+        // Carrying a whole source header is the normal case, and that header
+        // describes a *different* image. The writer's geometry has to win.
+        let extra = vec![
+            OutCard::int("NAXIS1", 99),
+            OutCard::int("BITPIX", 8),
+            OutCard::bool("ZIMAGE", true),
+            OutCard::str("ZCMPTYPE", "RICE_1"),
+            OutCard::int("GAIN", 100),
+        ];
+        let (header, image) = round_trip(2, 3, &[1.0; 6], SampleFormat::F32, &extra);
+        assert_eq!(header.get_i64("NAXIS1"), Some(2));
+        assert_eq!(header.get_i64("NAXIS2"), Some(3));
+        assert_eq!(header.get_i64("BITPIX"), Some(-32));
+        // Had ZIMAGE survived, image_spec would have refused the file outright.
+        assert!(!header.contains("ZIMAGE"));
+        assert_eq!(header.get_i64("GAIN"), Some(100));
+        assert_eq!(image.spec.width, 2);
+    }
+
+    #[test]
+    fn history_longer_than_a_card_is_split_not_truncated() {
+        let text = "astro-manager stack v1: combine=mean reject=winsorized_sigma(3.00/3.00, \
+                    iterations=3) norm=multiplicative pedestal=0 output=f32 frames=42";
+        let cards = history_cards(text);
+        assert!(cards.len() >= 2, "expected a split, got {cards:?}");
+
+        let (header, _) = round_trip(1, 1, &[0.0], SampleFormat::F32, &cards);
+        let rejoined = header
+            .cards
+            .iter()
+            .filter(|c| c.keyword == "HISTORY")
+            .filter_map(|c| c.comment.as_deref())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(rejoined, text);
+    }
+
+    #[test]
+    fn a_history_line_with_no_whitespace_still_makes_progress() {
+        let text = "x".repeat(200);
+        let cards = history_cards(&text);
+        assert_eq!(cards.len(), 3);
+        let (header, _) = round_trip(1, 1, &[0.0], SampleFormat::F32, &cards);
+        let rejoined = header
+            .cards
+            .iter()
+            .filter(|c| c.keyword == "HISTORY")
+            .filter_map(|c| c.comment.as_deref())
+            .collect::<String>();
+        assert_eq!(rejoined, text);
+    }
+
+    #[test]
+    fn an_over_long_value_is_refused_rather_than_truncated() {
+        let extra = vec![OutCard::str("OBJECT", "M".repeat(80))];
+        assert!(matches!(
+            write_header(1, 1, SampleFormat::F32, &extra),
+            Err(FitsError::CardTooLong(_))
+        ));
+    }
+
+    #[test]
+    fn a_comment_that_does_not_fit_is_dropped_but_the_value_survives() {
+        let extra =
+            vec![OutCard::str("OBJECT", "M 31").with_comment(&"very wordy ".repeat(20))];
+        let (header, _) = round_trip(1, 1, &[0.0], SampleFormat::F32, &extra);
+        assert_eq!(header.get("OBJECT"), Some("M 31"));
+    }
+
+    #[test]
+    fn writing_is_deterministic() {
+        // `calibration_masters.content_hash` is UNIQUE, so identical inputs must
+        // give identical bytes or every re-stack writes a second copy.
+        let data = vec![1.5f32, 2.5, 3.5, 4.5];
+        let extra = vec![OutCard::str("IMAGETYP", "Master Dark"), OutCard::int("STACKCNT", 42)];
+        let (a, _) = write_image(2, 2, &data, SampleFormat::F32, &extra).unwrap();
+        let (b, _) = write_image(2, 2, &data, SampleFormat::F32, &extra).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_written_file_carries_no_wall_clock() {
+        let (bytes, _) = write_image(
+            1,
+            1,
+            &[0.0],
+            SampleFormat::F32,
+            &[OutCard::str("DATE-OBS", "2026-07-21T21:04:11")],
+        )
+        .unwrap();
+        let header = parse_header(&bytes).unwrap();
+        // DATE is the "when was this file written" card; DATE-OBS is the source
+        // frame's and is fine. Emitting DATE would break determinism.
+        assert!(!header.contains("DATE"));
+        assert_eq!(header.get("DATE-OBS"), Some("2026-07-21T21:04:11"));
+    }
+
+    // ── read_rows ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn read_rows_agrees_with_read_image_on_every_bitpix() {
+        for (bitpix, sample_bytes) in [(8i64, 1usize), (16, 2), (32, 4), (64, 8), (-32, 4), (-64, 8)]
+        {
+            let (w, h) = (5usize, 4usize);
+            let mut bytes = build_header_blocks(&[
+                ("SIMPLE", "T"),
+                ("BITPIX", &bitpix.to_string()),
+                ("NAXIS", "2"),
+                ("NAXIS1", &w.to_string()),
+                ("NAXIS2", &h.to_string()),
+            ]);
+            // Deterministic filler; the exact values do not matter, only that the
+            // two code paths agree on them.
+            for i in 0..(w * h * sample_bytes) {
+                bytes.push((i % 251) as u8);
+            }
+            while bytes.len() % BLOCK_SIZE != 0 {
+                bytes.push(0);
+            }
+
+            let header = parse_header(&bytes).unwrap();
+            let whole = read_image(&bytes, &header).unwrap();
+
+            // Read the same image one row at a time and reassemble it.
+            let mut striped = vec![0f32; w * h];
+            for y in 0..h {
+                read_rows(&bytes, &header, y, y + 1, &mut striped[y * w..(y + 1) * w]).unwrap();
+            }
+            assert_eq!(striped, whole.data, "BITPIX={bitpix}");
+
+            // And in one uneven strip, to catch an offset bug that a
+            // row-at-a-time walk would hide.
+            let mut middle = vec![0f32; w * 2];
+            read_rows(&bytes, &header, 1, 3, &mut middle).unwrap();
+            assert_eq!(middle, whole.data[w..3 * w], "BITPIX={bitpix}");
+        }
+    }
+
+    #[test]
+    fn read_rows_refuses_a_bad_range_or_buffer() {
+        let mut bytes = build_header_blocks(&minimal_cards());
+        bytes.extend(std::iter::repeat(0u8).take(BLOCK_SIZE));
+        let header = parse_header(&bytes).unwrap();
+
+        let mut buf = vec![0f32; 4];
+        assert!(matches!(
+            read_rows(&bytes, &header, 0, 9, &mut buf),
+            Err(FitsError::RowRange { .. })
+        ));
+        assert!(matches!(
+            read_rows(&bytes, &header, 1, 0, &mut buf),
+            Err(FitsError::RowRange { .. })
+        ));
+        let mut wrong = vec![0f32; 3];
+        assert!(matches!(
+            read_rows(&bytes, &header, 0, 1, &mut wrong),
+            Err(FitsError::BufferSize { .. })
+        ));
+    }
+
+    #[test]
+    fn a_truncated_file_is_caught_at_the_first_strip() {
+        // The failure a stack has to catch early: a file that was never fully
+        // written. Reading only its first row must still refuse.
+        let mut bytes = build_header_blocks(&[
+            ("SIMPLE", "T"),
+            ("BITPIX", "16"),
+            ("NAXIS", "2"),
+            ("NAXIS1", "100"),
+            ("NAXIS2", "100"),
+        ]);
+        bytes.extend(std::iter::repeat(0u8).take(BLOCK_SIZE));
+        let header = parse_header(&bytes).unwrap();
+        let mut row = vec![0f32; 100];
+        assert!(matches!(
+            read_rows(&bytes, &header, 0, 1, &mut row),
+            Err(FitsError::TruncatedData { .. })
+        ));
     }
 }

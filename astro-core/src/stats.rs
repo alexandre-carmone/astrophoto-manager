@@ -294,7 +294,11 @@ fn clipped_median_mad(values: &mut Vec<f32>) -> (f32, f32) {
 
 /// Median via quickselect — O(n) rather than the O(n log n) of a full sort,
 /// which is worth it when this runs once per tile on a 26 MP frame.
-fn median_of(values: &mut [f32]) -> f32 {
+///
+/// Returns the upper of the two middle values for an even count. That is fine
+/// for a background tile estimate; [`crate::stack`] deliberately does not use it
+/// for median combination, where the half-step bias is measurable.
+pub(crate) fn median_of(values: &mut [f32]) -> f32 {
     if values.is_empty() {
         return 0.0;
     }
@@ -303,7 +307,7 @@ fn median_of(values: &mut [f32]) -> f32 {
     *m
 }
 
-fn mad_of(values: &[f32], median: f32) -> f32 {
+pub(crate) fn mad_of(values: &[f32], median: f32) -> f32 {
     if values.is_empty() {
         return 0.0;
     }
@@ -312,7 +316,7 @@ fn mad_of(values: &[f32], median: f32) -> f32 {
 }
 
 /// Percentile of an already-populated slice, by quickselect.
-fn percentile_of(values: &mut [f32], p: f32) -> f32 {
+pub(crate) fn percentile_of(values: &mut [f32], p: f32) -> f32 {
     if values.is_empty() {
         return 0.0;
     }

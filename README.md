@@ -186,6 +186,16 @@ best single place to understand the data model.
   that would require re-hashing the whole library to find.
 - **Scoring is a sum of penalties, lower is better**, so a new rule can be added
   without rebalancing the existing ones. Zero is a perfect match.
+- **Masters and calibrated frames are content-addressed and deterministic.**
+  Nothing written into a derived FITS header reads the clock, so re-running an
+  identical stack produces identical bytes — which turns the `content_hash`
+  unique constraint into "already built" rather than a second copy on disk.
+- **Stacking is never automatic.** Rejection settings, normalization and bit
+  depth change the result and depend on things the server cannot see, so they
+  are a form with a live preview rather than a default applied on import.
+- **Calibration happens in the CFA domain.** Debayering before calibration
+  spreads a defect across its neighbours before it has been removed, so masters
+  and calibrated lights both keep `BAYERPAT` and stay mosaiced.
 - **A plate solve never assigns a target.** It says where the telescope pointed,
   which is not the same fact as what the picture is *of* — a field holds several
   catalogued objects, and a reframing is indistinguishable from a different
@@ -240,6 +250,8 @@ Attribution is in `astro-server/data/dso.LICENSE`.
 
 ## Not in this version
 
-Master frame *building* (stacking) is out of scope — the schema models imported
-masters and their scalability, but nothing here integrates frames. Tile-compressed
-`.fz` files are refused with a message rather than mis-decoded.
+Registration and alignment are out of scope: calibrated frames are handed to a
+stacker (Siril, PixInsight, APP) to be registered and integrated. Calibrating a
+frame from a cropped readout is refused rather than mis-aligned, since the
+masters are full-frame and nothing here re-indexes them. Tile-compressed `.fz`
+files are refused with a message rather than mis-decoded.

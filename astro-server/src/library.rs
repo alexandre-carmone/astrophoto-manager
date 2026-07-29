@@ -16,12 +16,19 @@
 //!     ├── darks/<camera>/<sig>/<exp>s_<temp>C/…          (cooled: reusable)
 //!     ├── darks/session/<date>/<camera>/<sig>/<exp>s/…    (uncooled: night-local)
 //!     ├── bias/<camera>/<sig>/…
-//!     └── masters/{dark,bias,flat,darkflat}/…
+//!     ├── masters/{dark,bias,flat,darkflat}/<camera-or-train>/…
+//!     └── calibrated/lights/<target>/p<NN>/<date>/<train>/<filter>/…
 //! ```
 //!
 //! The split between `darks/<camera>/…` and `darks/session/<date>/…` is
 //! deliberate: the filesystem mirrors the reuse semantics, so browsing the tree
 //! makes the invariant obvious without opening the database.
+//!
+//! `calibrated/` mirrors the `lights/` branch one level down rather than
+//! interleaving derived files with originals. Two reasons: the original FITS is
+//! never modified — `content_hash` → [`frame_path`] → [`thumb_path`] all key on
+//! its bytes — and keeping the trees parallel means a `diff -qr` between them
+//! answers "what have I calibrated so far".
 
 use std::fs;
 use std::io::{Read, Write};
@@ -142,6 +149,39 @@ pub fn master_path(
         .join(master_type.as_str())
         .join(slug(camera_or_train))
         .join(format!("master_{}_{}_{hash8}.fits", master_type, slug(detail)))
+}
+
+/// Where a calibrated light is filed.
+///
+/// Mirrors [`frame_path`]'s light branch exactly, one level down under
+/// `data/calibrated/`, so the two trees line up folder for folder. The `_cal`
+/// marker in the filename means a file that escapes into a stacking tool's
+/// import folder is still identifiable as ours and as derived.
+///
+/// `content_hash` here is the *calibrated* file's hash, not the source frame's:
+/// two different calibrations of the same light are two different files, which
+/// is what lets a recalibration supersede rather than overwrite.
+pub fn calibrated_path(p: &PathParts, content_hash: &str) -> PathBuf {
+    let stamp = timestamp_slug(&p.date_obs_utc);
+    let hash8 = &content_hash[..8.min(content_hash.len())];
+    let date = p
+        .night_of
+        .clone()
+        .unwrap_or_else(|| date_only(&p.date_obs_utc));
+
+    PathBuf::from("data")
+        .join("calibrated")
+        .join("lights")
+        .join(slug(p.target.as_deref().unwrap_or("unsorted")))
+        .join(format!("p{:02}", p.panel_index.unwrap_or(0)))
+        .join(&date)
+        .join(slug(p.train.as_deref().unwrap_or("unknown-train")))
+        .join(slug(p.filter.as_deref().unwrap_or("none")))
+        .join(format!(
+            "{stamp}_{}_{}_cal_{hash8}.fits",
+            exposure_slug(p.exposure_s),
+            gain_slug(p.gain)
+        ))
 }
 
 /// Thumbnail path, fanned out by the first two hex characters of the hash so no
@@ -490,6 +530,45 @@ mod tests {
             p.to_str().unwrap(),
             "data/lights/m-31/p00/2026-07-25/esprit100-asi2600mm/ha/20260725-221403_300s_g100_abcdef01.fits"
         );
+    }
+
+    #[test]
+    fn master_paths_group_by_type_and_camera() {
+        let hash = "abcdef0123456789".repeat(4);
+        let p = master_path(
+            astro_core::model::CalibRole::Dark,
+            "ZWO ASI2600MM Pro",
+            "300s -10C",
+            &hash,
+        );
+        assert_eq!(
+            p.to_str().unwrap(),
+            "data/masters/dark/zwo-asi2600mm-pro/master_dark_300s-10c_abcdef01.fits"
+        );
+    }
+
+    #[test]
+    fn calibrated_lights_mirror_the_light_tree() {
+        // Folder for folder the same as `frame_path`'s light branch, one level
+        // down: the point is that the two trees can be compared directly.
+        let parts = parts(FrameType::Light);
+        let out_hash = "9876543210fedcba".repeat(4);
+        let calibrated = calibrated_path(&parts, &out_hash);
+        let original = frame_path(&parts);
+
+        assert_eq!(
+            calibrated.to_str().unwrap(),
+            "data/calibrated/lights/m-31/p00/2026-07-25/esprit100-asi2600mm/ha/\
+             20260725-221403_300s_g100_cal_98765432.fits"
+        );
+        // Same directory structure below the two roots.
+        assert_eq!(
+            calibrated.strip_prefix("data/calibrated/lights").unwrap().parent(),
+            original.strip_prefix("data/lights").unwrap().parent()
+        );
+        // The output is named by its *own* hash, not the source frame's, which is
+        // what lets a recalibration coexist with what it supersedes.
+        assert!(!calibrated.to_str().unwrap().contains("abcdef01"));
     }
 
     #[test]

@@ -202,6 +202,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stacking_schema_is_in_place() {
+        let db = Db::open_in_memory().await.unwrap();
+
+        for sql in [
+            "SELECT stack_params_json, stack_job_id, stacker_version, bitpix,
+                    bayer_pattern, row_order, rejected_sample_count, thumb_state
+             FROM calibration_masters",
+            "SELECT id, source_frame_id, path, content_hash, file_size, width_px,
+                    height_px, bitpix, bayer_pattern, row_order, pedestal_adu,
+                    dark_scale, flat_norm_value, background_median, cosmetic_fixed,
+                    params_json, job_id, calibrator_version, is_superseded, created_at
+             FROM calibrated_frames",
+            "SELECT calibrated_id, role, master_id FROM calibrated_frame_masters",
+            "SELECT params_json FROM ingest_jobs",
+        ] {
+            sqlx::query(sql).fetch_optional(&db.read).await.unwrap();
+        }
+
+        assert_eq!(db.setting("stacker_version", -1i64).await, 1);
+        assert_eq!(db.setting("stack_min_frames", -1i64).await, 5);
+        assert_eq!(db.setting("flat_min_divisor", 0.0).await, 0.05);
+        assert_eq!(db.setting("schema_version", -1i64).await, 4);
+    }
+
+    #[tokio::test]
+    async fn the_new_job_kinds_are_accepted_and_nonsense_still_is_not() {
+        // The writable_schema edit in 0007 is the kind of change that can leave
+        // the table describing one thing and enforcing another, so exercise the
+        // constraint rather than trusting the DDL text.
+        let db = Db::open_in_memory().await.unwrap();
+        for kind in ["scan", "upload", "stack", "calibrate"] {
+            sqlx::query("INSERT INTO ingest_jobs (kind, state) VALUES (?, 'queued')")
+                .bind(kind)
+                .execute(&db.write)
+                .await
+                .unwrap_or_else(|e| panic!("kind {kind} was rejected: {e}"));
+        }
+        assert!(
+            sqlx::query("INSERT INTO ingest_jobs (kind, state) VALUES ('nonsense', 'queued')")
+                .execute(&db.write)
+                .await
+                .is_err(),
+            "the CHECK stopped being enforced"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_master_in_use_cannot_be_deleted_out_from_under_a_calibrated_frame() {
+        // ON DELETE RESTRICT is the whole reason retiring exists as a concept;
+        // if it degraded to CASCADE the provenance would vanish silently.
+        let db = Db::open_in_memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO cameras (id, name) VALUES (1, 'Test');
+             INSERT INTO calibration_masters
+                (id, master_type, path, content_hash, file_size, camera_id,
+                 calib_sig, bin_x, bin_y, width_px, height_px)
+             VALUES (1, 'bias', 'p.fits', 'h', 1, 1, 'sig', 1, 1, 10, 10);
+             INSERT INTO sessions (id) VALUES (1);
+             INSERT INTO frames
+                (id, path, content_hash, file_size, frame_type, camera_id,
+                 bin_x, bin_y, width_px, height_px, exposure_s, date_obs_utc)
+             VALUES (1, 'f.fits', 'fh', 1, 'light', 1, 1, 1, 10, 10, 300,
+                     '2026-07-21T21:04:11Z');
+             INSERT INTO calibrated_frames
+                (id, source_frame_id, path, content_hash, file_size, width_px,
+                 height_px, bitpix, params_json, calibrator_version)
+             VALUES (1, 1, 'c.fits', 'ch', 1, 10, 10, -32, '{}', 1);
+             INSERT INTO calibrated_frame_masters (calibrated_id, role, master_id)
+             VALUES (1, 'bias', 1);",
+        )
+        .execute(&db.write)
+        .await
+        .unwrap();
+
+        assert!(
+            sqlx::query("DELETE FROM calibration_masters WHERE id = 1")
+                .execute(&db.write)
+                .await
+                .is_err(),
+            "a master in use was deleted"
+        );
+
+        // Deleting the calibrated frame first releases it.
+        sqlx::query("DELETE FROM calibrated_frames WHERE id = 1")
+            .execute(&db.write)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM calibration_masters WHERE id = 1")
+            .execute(&db.write)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_one_live_calibration_per_light() {
+        let db = Db::open_in_memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO cameras (id, name) VALUES (1, 'Test');
+             INSERT INTO frames
+                (id, path, content_hash, file_size, frame_type, camera_id,
+                 bin_x, bin_y, width_px, height_px, exposure_s, date_obs_utc)
+             VALUES (1, 'f.fits', 'fh', 1, 'light', 1, 1, 1, 10, 10, 300,
+                     '2026-07-21T21:04:11Z');
+             INSERT INTO calibrated_frames
+                (id, source_frame_id, path, content_hash, file_size, width_px,
+                 height_px, bitpix, params_json, calibrator_version)
+             VALUES (1, 1, 'a.fits', 'ah', 1, 10, 10, -32, '{}', 1);",
+        )
+        .execute(&db.write)
+        .await
+        .unwrap();
+
+        let second = "INSERT INTO calibrated_frames
+                (id, source_frame_id, path, content_hash, file_size, width_px,
+                 height_px, bitpix, params_json, calibrator_version)
+             VALUES (2, 1, 'b.fits', 'bh', 1, 10, 10, -32, '{}', 1)";
+        assert!(
+            sqlx::query(second).execute(&db.write).await.is_err(),
+            "two live calibrations of one light"
+        );
+
+        // Superseding the first makes room, which is exactly how a recalibration
+        // is meant to work.
+        sqlx::query("UPDATE calibrated_frames SET is_superseded = 1 WHERE id = 1")
+            .execute(&db.write)
+            .await
+            .unwrap();
+        sqlx::query(second).execute(&db.write).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn settings_round_trip_with_a_fallback() {
         let db = Db::open_in_memory().await.unwrap();
         assert_eq!(db.setting("flat_max_age_days", 99.0).await, 14.0);

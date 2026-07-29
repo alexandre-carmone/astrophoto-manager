@@ -25,11 +25,9 @@
 
 use leptos::prelude::*;
 use serde_json::{Value, json};
-use wasm_bindgen::JsCast;
-use wasm_bindgen::prelude::Closure;
 
 use crate::api;
-use crate::components::common::{Field, Load, bump_revision, fetch_into};
+use crate::components::common::{Field, Load, ProgressPanel, bump_revision, fetch_into, follow_job};
 use crate::components::fields::SessionFields;
 
 /// The optional facts a user can assert about an import, overriding the headers.
@@ -476,40 +474,7 @@ fn AddFrames(session_id: i64, session: Value) -> impl IntoView {
 
     let title = session_title(&session);
 
-    // Follow the active job over SSE. The EventSource is closed when the effect
-    // re-runs, and `needs_confirmation` is a terminal state like any other — the
-    // job is finished asking, and waiting on an answer.
-    Effect::new(move |prev: Option<Option<web_sys::EventSource>>| {
-        if let Some(Some(old)) = prev {
-            old.close();
-        }
-        let Some(job_id) = active_job.get() else {
-            return None;
-        };
-        let source = web_sys::EventSource::new(&format!("/api/ingest/{job_id}/events")).ok()?;
-
-        let on_message = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
-            move |ev: web_sys::MessageEvent| {
-                let Some(text) = ev.data().as_string() else { return };
-                let Ok(value) = serde_json::from_str::<Value>(&text) else { return };
-                let state = api::s(&value, "state");
-                progress.set(Some(value));
-                if matches!(
-                    state.as_str(),
-                    "done" | "failed" | "cancelled" | "needs_confirmation"
-                ) {
-                    // The library changed; let every tab know.
-                    bump_revision();
-                }
-            },
-        );
-        source.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
-        // Leaked deliberately: the closure must outlive this scope for as long
-        // as the EventSource can fire, and the source is closed above.
-        on_message.forget();
-
-        Some(source)
-    });
+    follow_job(active_job, progress);
 
     let start_scan = move |_| {
         let path = scan_path.get();
@@ -767,76 +732,6 @@ fn OverridesPanel(overrides: Overrides) -> impl IntoView {
                         >"Clear overrides"</button>
                     })}
                 </div>
-            })}
-        </div>
-    }
-}
-
-#[component]
-fn ProgressPanel<F>(progress: Value, on_cancel: F) -> impl IntoView
-where
-    F: Fn(leptos::ev::MouseEvent) + 'static,
-{
-    let state = api::s(&progress, "state");
-    let total = api::i(&progress, "total").unwrap_or(0);
-    let processed = api::i(&progress, "processed").unwrap_or(0);
-    let imported = api::i(&progress, "imported").unwrap_or(0);
-    let duplicates = api::i(&progress, "duplicates").unwrap_or(0);
-    let skipped = api::i(&progress, "skipped").unwrap_or(0);
-    let failed = api::i(&progress, "failed").unwrap_or(0);
-    let held = api::i(&progress, "held").unwrap_or(0);
-    let running = matches!(state.as_str(), "queued" | "discovering" | "running");
-    // While discovery is still walking the tree the denominator grows, so the
-    // bar is deliberately shown as indeterminate rather than jumping backwards.
-    let pct = if total > 0 {
-        (processed as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
-
-    view! {
-        <div class="border-t border-border-base pt-sp-3">
-            <div class="flex items-center gap-sp-2 mb-sp-3">
-                <h2 class="section-title">"Import progress"</h2>
-                <span class="badge">{state.clone()}</span>
-                {running.then(|| view! {
-                    <button class="btn btn--danger ml-auto" on:click=on_cancel>"Cancel"</button>
-                })}
-            </div>
-
-            <div class="h-[8px] bg-bg-input rounded-pill overflow-hidden">
-                <div
-                    class="h-full bg-accent-dim transition-[width] duration-base"
-                    style=format!("width: {pct:.1}%")
-                />
-            </div>
-
-            <div class="mt-sp-3 flex flex-wrap gap-sp-2 text-sm">
-                <span class="badge">{processed}" / "{total}" processed"</span>
-                <span class="badge text-state-ok">{imported}" imported"</span>
-                {(held > 0).then(|| view! {
-                    <span class="badge text-state-warn">{held}" awaiting confirmation"</span>
-                })}
-                {(duplicates > 0).then(|| view! {
-                    <span class="badge">{duplicates}" already in library"</span>
-                })}
-                {(skipped > 0).then(|| view! {
-                    <span class="badge">{skipped}" skipped"</span>
-                })}
-                {(failed > 0).then(|| view! {
-                    <span class="badge text-state-err">{failed}" failed"</span>
-                })}
-            </div>
-
-            {api::opt_s(&progress, "error").map(|e| view! {
-                <div class="mt-sp-2 text-sm text-state-err">{e}</div>
-            })}
-
-            {(state == "done").then(|| view! {
-                <p class="mt-sp-3 text-xs text-text-faint">
-                    "Thumbnails and star measurements are computed in the background — frames are \
-                     browsable immediately and the images fill in as they finish."
-                </p>
             })}
         </div>
     }

@@ -193,6 +193,23 @@ impl RowOrder {
     }
 }
 
+impl FromStr for RowOrder {
+    type Err = ParseEnumError;
+
+    /// Accepts both the FITS spelling and the stored one, since this parses
+    /// header cards and database columns alike.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "BOTTOM-UP" | "BOTTOMUP" => Ok(RowOrder::BottomUp),
+            "TOP-DOWN" | "TOPDOWN" => Ok(RowOrder::TopDown),
+            other => Err(ParseEnumError {
+                kind: "RowOrder",
+                value: other.to_string(),
+            }),
+        }
+    }
+}
+
 /// Colour filter array layout as written in `BAYERPAT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BayerPattern {

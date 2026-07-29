@@ -195,6 +195,10 @@ pub struct CandidateView {
     pub panel_id: Option<i64>,
     pub session_id: Option<i64>,
     pub obs_day: f64,
+    /// Whether a master may be scaled to another exposure. The picker shows it
+    /// because it is the difference between a dark that can serve a 180 s light
+    /// and one that cannot, and nothing else on the row reveals it.
+    pub is_scalable: bool,
 }
 
 /// List the candidates for the class a light belongs to.
@@ -234,6 +238,7 @@ pub async fn candidates_for_light(
             set_temp_c: s.candidate.set_temp_c,
             panel_id: s.candidate.panel_id,
             session_id: s.candidate.session_id,
+            is_scalable: s.candidate.is_scalable,
             obs_day: s.candidate.obs_day,
         })
         .collect())
