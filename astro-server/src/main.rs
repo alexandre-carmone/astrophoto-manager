@@ -23,6 +23,7 @@ mod ingest;
 mod library;
 mod matcher;
 mod resolve;
+mod trash;
 
 use config::Config;
 use db::Db;
@@ -90,6 +91,21 @@ async fn main() -> Result<()> {
     }
 
     tokio::spawn(ingest::run_deferred_worker(state.clone(), deferred_rx));
+
+    // Empty the trash of anything past its retention window, now and every hour
+    // after. Hourly is far more often than a 30-day window needs, but it is what
+    // makes a *short* retention behave the way someone who shortened it expects.
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Err(e) = trash::purge_expired(&state).await {
+                    tracing::warn!(error = %e, "purging expired trash did not complete");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            }
+        });
+    }
 
     let dist = config.dist_dir.clone();
     if !dist.exists() {

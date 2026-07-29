@@ -53,6 +53,26 @@ pub async fn patch_json<T: serde::de::DeserializeOwned>(url: &str, body: &Value)
     parse(resp).await
 }
 
+/// DELETE, for the endpoints that answer `204 No Content`.
+///
+/// Separate from the others because there is nothing to deserialize on success,
+/// but the `{ error, code }` body on failure still matters — a refused session
+/// delete says *why*, and that sentence is the entire user-facing feedback.
+pub async fn delete(url: &str) -> ApiResult<()> {
+    let resp = gloo_net::http::Request::delete(url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if resp.ok() {
+        return Ok(());
+    }
+    let body = resp.text().await.unwrap_or_default();
+    Err(serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+        .unwrap_or_else(|| format!("HTTP {}", resp.status())))
+}
+
 // ── Value accessors ──────────────────────────────────────────────────────────
 //
 // SQLite is dynamically typed and the API passes values through as they come

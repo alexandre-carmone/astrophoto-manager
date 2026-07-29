@@ -21,20 +21,32 @@ use tokio::io::AsyncWriteExt;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::{ingest, matcher};
+use crate::{ingest, matcher, trash};
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/frames", get(list_frames))
-        .route("/api/frames/:id", get(get_frame).patch(patch_frame))
+        .route(
+            "/api/frames/:id",
+            get(get_frame).patch(patch_frame).delete(trash_frame),
+        )
+        .route("/api/frames/trash", post(trash_frames))
+        .route("/api/trash", get(list_trash))
+        .route("/api/trash/restore", post(restore_frames))
+        .route("/api/trash/purge", post(purge_frames))
         .route("/api/frames/:id/headers", get(frame_headers))
         .route("/api/frames/:id/calibration", get(frame_calibration))
         .route("/api/thumb/:hash", get(thumbnail))
         .route("/api/targets", get(list_targets))
         .route("/api/targets/:id/panels", get(list_panels))
         .route("/api/sessions", get(list_sessions).post(create_session))
-        .route("/api/sessions/:id", axum::routing::patch(patch_session))
+        .route(
+            "/api/sessions/:id",
+            get(get_session)
+                .patch(patch_session)
+                .delete(delete_session),
+        )
         .route("/api/sites", get(list_sites).post(create_site))
         .route("/api/equipment", get(list_equipment))
         .route("/api/cameras/:id", axum::routing::patch(patch_camera))
@@ -53,6 +65,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/ingest/upload", post(upload))
         .route("/api/ingest/jobs", get(list_jobs))
         .route("/api/ingest/:id", get(get_job).delete(cancel_job))
+        .route("/api/ingest/:id/confirm", post(confirm_held))
+        .route("/api/ingest/:id/discard", post(discard_held))
         .route("/api/ingest/:id/items", get(job_items))
         .route("/api/ingest/:id/events", get(job_events))
         .route("/api/stats/integration", get(integration))
@@ -201,6 +215,9 @@ async fn list_frames(
         Some("eccentricity") => "eccentricity ASC NULLS LAST",
         Some("rating") => "rating DESC NULLS LAST, date_obs_utc DESC",
         Some("exposure") => "exposure_s DESC",
+        // Groups a night together and keeps it in shooting order inside, which
+        // is how a session is actually read.
+        Some("session") => "session_id DESC, date_obs_utc ASC",
         _ => "date_obs_utc DESC",
     };
 
@@ -275,6 +292,9 @@ pub struct FramePatch {
     pub panel_id: Option<i64>,
     pub filter_id: Option<i64>,
     pub optical_train_id: Option<i64>,
+    /// Move this frame into another session. The one correction the old import
+    /// overrides could not make without re-importing the file.
+    pub session_id: Option<i64>,
     pub needs_review: Option<bool>,
 }
 
@@ -308,12 +328,14 @@ async fn patch_frame(
     set!(p.panel_id, "panel_id = ?");
     set!(p.filter_id, "filter_id = ?");
     set!(p.optical_train_id, "optical_train_id = ?");
+    set!(p.session_id, "session_id = ?");
     set!(p.needs_review.map(|v| v as i64), "needs_review = ?");
 
     let classification_changed = p.target_id.is_some()
         || p.panel_id.is_some()
         || p.filter_id.is_some()
-        || p.optical_train_id.is_some();
+        || p.optical_train_id.is_some()
+        || p.session_id.is_some();
     if classification_changed {
         sqlx::query("UPDATE frames SET user_locked = 1, needs_review = 0 WHERE id = ?")
             .bind(id)
@@ -322,12 +344,176 @@ async fn patch_frame(
     }
     tx.commit().await?;
 
+    if classification_changed {
+        // The canonical path is derived from exactly these fields, so the file
+        // has to follow them.
+        relocate_frame(&state, id).await?;
+        // What a frame may be calibrated with depends on its session, filter and
+        // train, so a correction to any of them invalidates its assignments.
+        matcher::run(&state.db, None)
+            .await
+            .map_err(ApiError::Internal)?;
+    }
+
     let row = sqlx::query("SELECT * FROM v_frames_full WHERE id = ?")
         .bind(id)
         .fetch_optional(&state.db.read)
         .await?
         .ok_or_else(|| ApiError::not_found("frame"))?;
     Ok(Json(row_to_json(&row)))
+}
+
+/// Re-file a frame under the path its current classification implies.
+///
+/// A failure here is deliberately not fatal to the edit: the correction the user
+/// made is still right, and a frame whose row and file disagree is a smaller
+/// problem than refusing to record the correction at all. It is logged and the
+/// row keeps pointing at wherever the file actually is.
+async fn relocate_frame(state: &AppState, id: i64) -> ApiResult<()> {
+    let Some(row) = sqlx::query("SELECT * FROM v_frames_full WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await?
+    else {
+        return Ok(());
+    };
+
+    let old_path: String = row.get("path");
+    let frame_type = match row
+        .get::<String, _>("frame_type")
+        .parse::<astro_core::model::FrameType>()
+    {
+        Ok(t) => t,
+        Err(_) => return Ok(()),
+    };
+
+    let parts = crate::library::PathParts {
+        frame_type,
+        target: row.try_get("target_name").ok(),
+        panel_index: row.try_get("panel_index").ok(),
+        night_of: row.try_get("night_of").ok(),
+        train: row.try_get("train_name").ok(),
+        filter: row.try_get("filter_name").ok(),
+        camera: row.get("camera_name"),
+        bin_x: row.get("bin_x"),
+        bin_y: row.get("bin_y"),
+        gain: row.try_get("gain").ok(),
+        offset_adu: row.try_get("offset_adu").ok(),
+        readout_mode: row.try_get("readout_mode").ok(),
+        exposure_s: row.get("exposure_s"),
+        set_temp_c: row.try_get("set_temp_c").ok(),
+        camera_is_cooled: row.get::<i64, _>("is_cooled") == 1,
+        date_obs_utc: row.get("date_obs_utc"),
+        content_hash: row.get("content_hash"),
+    };
+    let new_path = crate::library::frame_path(&parts);
+
+    match crate::library::relocate(&state.config.library_root, &old_path, &new_path) {
+        Ok(true) => {
+            sqlx::query("UPDATE frames SET path = ? WHERE id = ?")
+                .bind(new_path.to_string_lossy().to_string())
+                .bind(id)
+                .execute(&state.db.write)
+                .await?;
+        }
+        Ok(false) => {}
+        Err(e) => tracing::warn!(frame = id, error = %e, "could not re-file frame after edit"),
+    }
+    Ok(())
+}
+
+// ── Trash ────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct FrameIds {
+    #[serde(default)]
+    pub ids: Vec<i64>,
+    /// Purge only: act on the whole trash rather than a list. Explicit rather
+    /// than implied by an empty list, so a client bug that sends `[]` empties
+    /// nothing instead of everything.
+    #[serde(default)]
+    pub all: bool,
+}
+
+async fn trash_frame(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    let moved = trash::trash(&state, &[id])
+        .await
+        .map_err(ApiError::Internal)?;
+    if moved == 0 {
+        return Err(ApiError::not_found("frame"));
+    }
+    Ok(Json(json!({
+        "trashed": moved,
+        "retention_days": trash::retention_days(&state).await,
+    })))
+}
+
+async fn trash_frames(
+    State(state): State<AppState>,
+    Json(body): Json<FrameIds>,
+) -> ApiResult<Json<Value>> {
+    let moved = trash::trash(&state, &body.ids)
+        .await
+        .map_err(ApiError::Internal)?;
+    Ok(Json(json!({
+        "trashed": moved,
+        "retention_days": trash::retention_days(&state).await,
+    })))
+}
+
+/// What is in the trash, soonest to expire first — the order in which you would
+/// want to notice something you did not mean to delete.
+async fn list_trash(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let days = trash::retention_days(&state).await;
+    let rows = sqlx::query(&format!(
+        "SELECT f.id, f.frame_type, f.path, f.content_hash, f.date_obs_utc, f.exposure_s,
+                f.file_size, f.deleted_at, f.thumb_state, f.session_id,
+                t.name AS target_name, fi.name AS filter_name, c.name AS camera_name,
+                s.name AS session_name, s.night_of,
+                CAST(julianday(f.deleted_at, '+{days} days') - julianday('now') AS INTEGER)
+                    AS days_remaining
+         FROM frames f
+         JOIN      cameras  c  ON c.id  = f.camera_id
+         LEFT JOIN targets  t  ON t.id  = f.target_id
+         LEFT JOIN filters  fi ON fi.id = f.filter_id
+         LEFT JOIN sessions s  ON s.id  = f.session_id
+         WHERE f.deleted_at IS NOT NULL
+         ORDER BY f.deleted_at ASC"
+    ))
+    .fetch_all(&state.db.read)
+    .await?;
+    Ok(Json(json!({
+        "frames": rows_to_json(rows),
+        "retention_days": days,
+    })))
+}
+
+async fn restore_frames(
+    State(state): State<AppState>,
+    Json(body): Json<FrameIds>,
+) -> ApiResult<Json<Value>> {
+    let restored = trash::restore(&state, &body.ids)
+        .await
+        .map_err(ApiError::Internal)?;
+    Ok(Json(json!({ "restored": restored })))
+}
+
+/// Destroy trashed frames now instead of waiting out the retention window.
+async fn purge_frames(
+    State(state): State<AppState>,
+    Json(body): Json<FrameIds>,
+) -> ApiResult<Json<Value>> {
+    let ids = if body.all {
+        sqlx::query_scalar("SELECT id FROM frames WHERE deleted_at IS NOT NULL")
+            .fetch_all(&state.db.read)
+            .await?
+    } else {
+        body.ids
+    };
+    let purged = trash::purge(&state, &ids)
+        .await
+        .map_err(ApiError::Internal)?;
+    Ok(Json(json!({ "purged": purged })))
 }
 
 async fn frame_headers(
@@ -415,10 +601,13 @@ async fn list_targets(State(state): State<AppState>) -> ApiResult<Json<Vec<Value
     let rows = sqlx::query(
         "SELECT t.*,
                 (SELECT COUNT(*) FROM mosaic_panels p WHERE p.target_id = t.id) AS panel_count,
-                (SELECT COUNT(*) FROM frames f WHERE f.target_id = t.id AND f.frame_type='light') AS light_count,
+                (SELECT COUNT(*) FROM frames f
+                   WHERE f.target_id = t.id AND f.frame_type='light' AND f.deleted_at IS NULL) AS light_count,
                 (SELECT COALESCE(SUM(f.exposure_s),0) FROM frames f
-                   WHERE f.target_id = t.id AND f.frame_type='light' AND f.is_rejected = 0) AS total_exposure_s,
-                (SELECT MAX(f.date_obs_utc) FROM frames f WHERE f.target_id = t.id) AS last_obs_utc
+                   WHERE f.target_id = t.id AND f.frame_type='light' AND f.is_rejected = 0
+                     AND f.deleted_at IS NULL) AS total_exposure_s,
+                (SELECT MAX(f.date_obs_utc) FROM frames f
+                   WHERE f.target_id = t.id AND f.deleted_at IS NULL) AS last_obs_utc
          FROM targets t ORDER BY t.name",
     )
     .fetch_all(&state.db.read)
@@ -432,9 +621,11 @@ async fn list_panels(
 ) -> ApiResult<Json<Vec<Value>>> {
     let rows = sqlx::query(
         "SELECT p.*,
-                (SELECT COUNT(*) FROM frames f WHERE f.panel_id = p.id) AS frame_count,
+                (SELECT COUNT(*) FROM frames f
+                   WHERE f.panel_id = p.id AND f.deleted_at IS NULL) AS frame_count,
                 (SELECT COALESCE(SUM(f.exposure_s),0) FROM frames f
-                   WHERE f.panel_id = p.id AND f.is_rejected = 0) AS total_exposure_s
+                   WHERE f.panel_id = p.id AND f.is_rejected = 0
+                     AND f.deleted_at IS NULL) AS total_exposure_s
          FROM mosaic_panels p WHERE p.target_id = ? ORDER BY p.panel_index",
     )
     .bind(id)
@@ -443,21 +634,108 @@ async fn list_panels(
     Ok(Json(rows_to_json(rows)))
 }
 
+/// The columns every session listing carries beyond the row itself.
+///
+/// A session created empty knows nothing about itself; what it *is* comes from
+/// the frames added to it. `effective_night_of` is the heart of that — the date
+/// you typed if you typed one, otherwise the date the files imply — and it is
+/// what the UI shows and sorts on.
+const SESSION_DERIVED: &str = "
+    si.name AS site_name,
+    COALESCE(s.bortle, si.bortle) AS effective_bortle,
+    COALESCE(s.night_of, (SELECT MIN(date(f.date_obs_utc)) FROM frames f
+                          WHERE f.session_id = s.id AND f.deleted_at IS NULL))
+        AS effective_night_of,
+    (SELECT MIN(f.date_obs_utc) FROM frames f
+     WHERE f.session_id = s.id AND f.deleted_at IS NULL) AS first_obs_utc,
+    (SELECT MAX(f.date_obs_utc) FROM frames f
+     WHERE f.session_id = s.id AND f.deleted_at IS NULL) AS last_obs_utc,
+    (SELECT COUNT(DISTINCT f.optical_train_id) FROM frames f
+     WHERE f.session_id = s.id AND f.deleted_at IS NULL
+       AND f.optical_train_id IS NOT NULL) AS train_count,
+    (SELECT COUNT(*) FROM frames f
+     WHERE f.session_id = s.id AND f.deleted_at IS NULL) AS frame_count,
+    (SELECT COUNT(*) FROM frames f
+     WHERE f.session_id = s.id AND f.deleted_at IS NULL AND f.frame_type='light') AS light_count,
+    (SELECT COUNT(*) FROM frames f
+     WHERE f.session_id = s.id AND f.deleted_at IS NULL AND f.frame_type='dark') AS dark_count,
+    (SELECT COUNT(*) FROM frames f
+     WHERE f.session_id = s.id AND f.deleted_at IS NULL AND f.frame_type='flat') AS flat_count,
+    (SELECT COUNT(*) FROM frames f
+     WHERE f.session_id = s.id AND f.deleted_at IS NULL AND f.frame_type='bias') AS bias_count,
+    (SELECT COUNT(*) FROM frames f
+     WHERE f.session_id = s.id AND f.deleted_at IS NULL AND f.frame_type='darkflat') AS darkflat_count,
+    (SELECT COALESCE(SUM(f.exposure_s),0) FROM frames f
+     WHERE f.session_id = s.id AND f.deleted_at IS NULL
+       AND f.frame_type='light' AND f.is_rejected = 0) AS kept_exposure_s
+";
+
 async fn list_sessions(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
-        "SELECT s.*, si.name AS site_name, COALESCE(s.bortle, si.bortle) AS effective_bortle,
-                (SELECT COUNT(*) FROM frames f WHERE f.session_id = s.id) AS frame_count,
-                (SELECT COUNT(*) FROM frames f WHERE f.session_id = s.id AND f.frame_type='light') AS light_count
-         FROM sessions s JOIN sites si ON si.id = s.site_id
-         ORDER BY s.night_of DESC",
-    )
+    // Newest-created first: the session you are working in is the one you just
+    // made, which is not necessarily the most recent night.
+    //
+    // LEFT JOIN, because a session created before you have said where you were
+    // has no site.
+    let rows = sqlx::query(&format!(
+        "SELECT s.*, {SESSION_DERIVED}
+         FROM sessions s LEFT JOIN sites si ON si.id = s.site_id
+         ORDER BY s.created_at DESC, s.id DESC"
+    ))
     .fetch_all(&state.db.read)
     .await?;
     Ok(Json(rows_to_json(rows)))
 }
 
+/// One session, with the facts its frames imply rather than only what it stores.
+async fn get_session(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let row = sqlx::query(&format!(
+        "SELECT s.*, {SESSION_DERIVED}
+         FROM sessions s LEFT JOIN sites si ON si.id = s.site_id
+         WHERE s.id = ?"
+    ))
+    .bind(id)
+    .fetch_optional(&state.db.read)
+    .await?
+    .ok_or_else(|| ApiError::not_found("session"))?;
+    let mut session = row_to_json(&row);
+
+    // Trains and targets are lists, not counts: a session legitimately holds
+    // more than one of each, and seeing which is how you notice you dropped the
+    // wrong folder in.
+    let trains = sqlx::query(
+        "SELECT DISTINCT ot.id, ot.name FROM frames f
+         JOIN optical_trains ot ON ot.id = f.optical_train_id
+         WHERE f.session_id = ? AND f.deleted_at IS NULL
+         ORDER BY ot.name",
+    )
+    .bind(id)
+    .fetch_all(&state.db.read)
+    .await?;
+    let targets = sqlx::query(
+        "SELECT t.id, t.name, COUNT(*) AS frame_count,
+                COALESCE(SUM(f.exposure_s),0) AS total_exposure_s
+         FROM frames f JOIN targets t ON t.id = f.target_id
+         WHERE f.session_id = ? AND f.deleted_at IS NULL
+         GROUP BY t.id ORDER BY t.name",
+    )
+    .bind(id)
+    .fetch_all(&state.db.read)
+    .await?;
+
+    if let Some(obj) = session.as_object_mut() {
+        obj.insert("trains".into(), Value::Array(rows_to_json(trains)));
+        obj.insert("targets".into(), Value::Array(rows_to_json(targets)));
+    }
+    Ok(Json(session))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SessionPatch {
+    pub name: Option<String>,
+    pub night_of: Option<String>,
     pub bortle: Option<i64>,
     pub sqm: Option<f64>,
     pub seeing_arcsec: Option<f64>,
@@ -485,6 +763,8 @@ async fn patch_session(
             }
         };
     }
+    set!(p.name, "name = ?");
+    set!(p.night_of, "night_of = ?");
     set!(p.bortle, "bortle = ?");
     set!(p.sqm, "sqm = ?");
     set!(p.seeing_arcsec, "seeing_arcsec = ?");
@@ -503,26 +783,93 @@ async fn patch_session(
     Ok(Json(row_to_json(&row)))
 }
 
-#[derive(Debug, Deserialize)]
+/// Everything optional, including the body itself.
+///
+/// Creating a session is the first thing you do, before you necessarily know
+/// anything: the night, the site and even the name are all things the frames you
+/// add can supply, or that you can fill in later.
+#[derive(Debug, Default, Deserialize)]
 pub struct NewSession {
-    pub night_of: String,
-    pub site_id: i64,
+    pub name: Option<String>,
+    pub night_of: Option<String>,
+    pub site_id: Option<i64>,
+    pub notes: Option<String>,
 }
 
 async fn create_session(
     State(state): State<AppState>,
-    Json(s): Json<NewSession>,
-) -> ApiResult<Json<Value>> {
+    body: Option<Json<NewSession>>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let s = body.map(|Json(s)| s).unwrap_or_default();
+
+    // `auto_key` stays NULL: this session is yours, so no later scan can decide
+    // it is the obvious home for some night's frames and pour them in.
     let row = sqlx::query(
-        "INSERT INTO sessions (night_of, site_id, is_confirmed) VALUES (?, ?, 1)
-         ON CONFLICT(night_of, site_id) DO UPDATE SET is_confirmed = 1
-         RETURNING *",
+        "INSERT INTO sessions (name, night_of, site_id, notes, is_confirmed)
+         VALUES (?, ?, ?, ?, 1) RETURNING *",
     )
+    .bind(&s.name)
     .bind(&s.night_of)
     .bind(s.site_id)
+    .bind(&s.notes)
     .fetch_one(&state.db.write)
     .await?;
-    Ok(Json(row_to_json(&row)))
+    Ok((StatusCode::CREATED, Json(row_to_json(&row))))
+}
+
+/// Delete a session, but only once it is empty.
+///
+/// Deleting a session that still holds frames would either destroy them or
+/// silently unassign them, and both are worse than being told to deal with them
+/// first. The refusal names the counts so it is actionable rather than merely a
+/// "no".
+async fn delete_session(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    sqlx::query("SELECT id FROM sessions WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await?
+        .ok_or_else(|| ApiError::not_found("session"))?;
+
+    let frames: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM frames WHERE session_id = ? AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .fetch_one(&state.db.read)
+    .await?;
+    let groups: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM calibration_groups WHERE session_id = ?")
+            .bind(id)
+            .fetch_one(&state.db.read)
+            .await?;
+
+    if frames > 0 || groups > 0 {
+        let mut parts = Vec::new();
+        if frames > 0 {
+            parts.push(format!(
+                "{frames} frame{}",
+                if frames == 1 { "" } else { "s" }
+            ));
+        }
+        if groups > 0 {
+            parts.push(format!(
+                "{groups} calibration group{}",
+                if groups == 1 { "" } else { "s" }
+            ));
+        }
+        return Err(ApiError::Conflict(format!(
+            "this session still holds {}; move or delete them first",
+            parts.join(" and ")
+        )));
+    }
+
+    sqlx::query("DELETE FROM sessions WHERE id = ?")
+        .bind(id)
+        .execute(&state.db.write)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_sites(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
@@ -686,7 +1033,8 @@ async fn regroup_darks(state: &AppState, camera_id: i64, is_cooled: bool) -> Api
 
     let frames = sqlx::query(
         "SELECT id, calib_sig, session_id, exposure_s, set_temp_c, date_obs_utc
-         FROM frames WHERE camera_id = ? AND frame_type = 'dark' ORDER BY date_obs_utc",
+         FROM frames WHERE camera_id = ? AND frame_type = 'dark' AND deleted_at IS NULL
+          ORDER BY date_obs_utc",
     )
     .bind(camera_id)
     .fetch_all(&mut *tx)
@@ -740,9 +1088,11 @@ async fn regroup_darks(state: &AppState, camera_id: i64, is_cooled: bool) -> Api
 async fn list_trains(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
     let rows = sqlx::query(
         "SELECT ot.*, t.name AS telescope_name, c.name AS camera_name,
-                (SELECT COUNT(*) FROM frames f WHERE f.optical_train_id = ot.id) AS frame_count,
                 (SELECT COUNT(*) FROM frames f
-                   WHERE f.optical_train_id = ot.id AND f.frame_type = 'flat') AS flat_count
+                   WHERE f.optical_train_id = ot.id AND f.deleted_at IS NULL) AS frame_count,
+                (SELECT COUNT(*) FROM frames f
+                   WHERE f.optical_train_id = ot.id AND f.frame_type = 'flat'
+                     AND f.deleted_at IS NULL) AS flat_count
          FROM optical_trains ot
          JOIN telescopes t ON t.id = ot.telescope_id
          JOIN cameras    c ON c.id = ot.camera_id
@@ -1075,7 +1425,7 @@ async fn coverage(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> 
          LEFT JOIN filters fi ON fi.id = f.filter_id
          LEFT JOIN optical_trains ot ON ot.id = f.optical_train_id
          LEFT JOIN mosaic_panels  p  ON p.id  = f.panel_id
-         WHERE f.frame_type = 'light' AND f.is_rejected = 0
+         WHERE f.frame_type = 'light' AND f.is_rejected = 0 AND f.deleted_at IS NULL
          GROUP BY f.target_id, f.filter_id, f.optical_train_id, f.panel_id, f.exposure_s
          ORDER BY target_name, p.panel_index, filter_name",
     )
@@ -1196,10 +1546,15 @@ async fn upload(
 
         total += 1;
         let outcome = ingest::ingest_uploaded_file(&state, job_id, &staged, &filename).await;
-        // The staged copy is ours, so it is always cleaned up.
+        // The staged copy is ours, so it is always cleaned up — unless the file
+        // was held, in which case the ingest has already moved it somewhere it
+        // can be confirmed from, and this is a no-op.
         tokio::fs::remove_file(&staged).await.ok();
 
         results.push(match outcome {
+            Ok(ingest::ItemOutcome::Held { reason }) => {
+                json!({ "file": filename, "outcome": "held", "detail": reason })
+            }
             Ok(ingest::ItemOutcome::Imported { frame_id }) => {
                 json!({ "file": filename, "outcome": "imported", "frame_id": frame_id })
             }
@@ -1229,6 +1584,28 @@ async fn upload(
         StatusCode::OK,
         Json(json!({ "job_id": job_id, "results": results })),
     ))
+}
+
+/// Accept the frames a job held back, mismatch and all.
+async fn confirm_held(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let imported = ingest::confirm_held(&state, id)
+        .await
+        .map_err(ApiError::Internal)?;
+    Ok(Json(json!({ "job_id": id, "imported": imported })))
+}
+
+/// Drop the frames a job held back, and the copies staged behind them.
+async fn discard_held(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let discarded = ingest::discard_held(&state, id)
+        .await
+        .map_err(ApiError::Internal)?;
+    Ok(Json(json!({ "job_id": id, "discarded": discarded })))
 }
 
 async fn list_jobs(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
@@ -1321,19 +1698,19 @@ async fn integration(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>
 async fn overview(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let row = sqlx::query(
         "SELECT
-            (SELECT COUNT(*) FROM frames WHERE frame_type='light')    AS lights,
-            (SELECT COUNT(*) FROM frames WHERE frame_type='dark')     AS darks,
-            (SELECT COUNT(*) FROM frames WHERE frame_type='flat')     AS flats,
-            (SELECT COUNT(*) FROM frames WHERE frame_type='bias')     AS bias,
-            (SELECT COUNT(*) FROM frames WHERE frame_type='darkflat') AS darkflats,
+            (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND frame_type='light')    AS lights,
+            (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND frame_type='dark')     AS darks,
+            (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND frame_type='flat')     AS flats,
+            (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND frame_type='bias')     AS bias,
+            (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND frame_type='darkflat') AS darkflats,
             (SELECT COUNT(*) FROM targets)  AS targets,
             (SELECT COUNT(*) FROM sessions) AS sessions,
-            (SELECT COUNT(*) FROM frames WHERE needs_review = 1) AS needs_review,
-            (SELECT COUNT(*) FROM frames WHERE thumb_state = 'pending') AS thumbs_pending,
-            (SELECT COUNT(*) FROM frames WHERE stats_state = 'pending') AS stats_pending,
+            (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND needs_review = 1) AS needs_review,
+            (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND thumb_state = 'pending') AS thumbs_pending,
+            (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND stats_state = 'pending') AS stats_pending,
             (SELECT COALESCE(SUM(exposure_s),0) FROM frames
-               WHERE frame_type='light' AND is_rejected = 0) AS total_integration_s,
-            (SELECT COALESCE(SUM(file_size),0) FROM frames) AS total_bytes",
+               WHERE deleted_at IS NULL AND frame_type='light' AND is_rejected = 0) AS total_integration_s,
+            (SELECT COALESCE(SUM(file_size),0) FROM frames WHERE deleted_at IS NULL) AS total_bytes",
     )
     .fetch_one(&state.db.read)
     .await?;

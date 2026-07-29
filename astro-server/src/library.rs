@@ -153,6 +153,55 @@ pub fn thumb_path(content_hash: &str) -> PathBuf {
         .join(format!("{content_hash}.jpg"))
 }
 
+/// Move an already-filed frame to the path its current classification implies.
+///
+/// Correcting a frame's target, panel, filter, train or session changes where
+/// [`frame_path`] says it belongs, and leaving the file where it was would make
+/// the tree disagree with the database — the one thing the deterministic layout
+/// exists to prevent. Both are on the same filesystem by construction, so the
+/// rename is atomic and there is no window where the file is in neither place.
+///
+/// Returns `false` when nothing needed doing.
+pub fn relocate(root: &Path, old_relative: &str, new_relative: &Path) -> Result<bool> {
+    if Path::new(old_relative) == new_relative {
+        return Ok(false);
+    }
+    let from = root.join(old_relative);
+    let to = root.join(new_relative);
+    if !from.exists() {
+        bail!("{} is not where the library says it is", old_relative);
+    }
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    fs::rename(&from, &to)
+        .with_context(|| format!("moving {} to {}", from.display(), to.display()))?;
+    prune_empty_parents(root, old_relative);
+    Ok(true)
+}
+
+/// Remove the directories a departed file leaves behind, up to but never
+/// including `data/`.
+///
+/// The tree's shape is its documentation — `lights/<target>/p02/<night>/…` says
+/// what is in it at a glance — and empty branches that outlive their frames make
+/// it lie: a target directory holding nothing reads as a target you shot and
+/// lost. Stops at the first non-empty parent, and treats every failure as
+/// "somebody else is using it", which is the safe reading.
+pub fn prune_empty_parents(root: &Path, relative: &str) {
+    let data = root.join("data");
+    let mut dir = root.join(relative);
+    while dir.pop() {
+        if !dir.starts_with(&data) || dir == data {
+            return;
+        }
+        if fs::remove_dir(&dir).is_err() {
+            return;
+        }
+    }
+}
+
 // ── Slugs ────────────────────────────────────────────────────────────────────
 
 /// Lowercase ASCII, non-alphanumerics collapsed to a single `-`, capped at 48

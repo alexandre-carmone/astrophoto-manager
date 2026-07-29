@@ -332,7 +332,13 @@ pub async fn resolve_site(db: &Db, lat: Option<f64>, lon: Option<f64>) -> Result
     Ok(default_id)
 }
 
-/// Get or create the session for a night at a site, and widen its time bounds.
+/// Get or create the *automatic* session for a night at a site, and widen its
+/// time bounds.
+///
+/// Only used when the import was not aimed at a session explicitly. The upsert
+/// key is `auto_key`, not `(night_of, site_id)`: sessions you create by hand
+/// leave `auto_key` NULL and are therefore invisible to this, so an unattended
+/// scan can never swallow its frames into a run you were curating.
 pub async fn get_or_create_session(
     db: &Db,
     night_of: &str,
@@ -340,13 +346,15 @@ pub async fn get_or_create_session(
     observed_at: &str,
 ) -> Result<i64> {
     let row = sqlx::query(
-        "INSERT INTO sessions (night_of, site_id, started_at, ended_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(night_of, site_id) DO UPDATE SET
+        "INSERT INTO sessions (night_of, site_id, auto_key, started_at, ended_at)
+         VALUES (?, ?, ? || '|' || ?, ?, ?)
+         ON CONFLICT(auto_key) WHERE auto_key IS NOT NULL DO UPDATE SET
              started_at = MIN(COALESCE(sessions.started_at, excluded.started_at), excluded.started_at),
              ended_at   = MAX(COALESCE(sessions.ended_at,   excluded.ended_at),   excluded.ended_at)
          RETURNING id",
     )
+    .bind(night_of)
+    .bind(site_id)
     .bind(night_of)
     .bind(site_id)
     .bind(observed_at)
@@ -355,6 +363,30 @@ pub async fn get_or_create_session(
     .await
     .context("creating session")?;
     Ok(row.get(0))
+}
+
+/// Widen a session's observed time bounds to include another frame.
+///
+/// The bounds are what a session reports as its date range, and they have to
+/// hold whether the session was resolved automatically or handed to us by the
+/// user, so this is factored out of [`get_or_create_session`] rather than
+/// duplicated at the call site that already knows its session id.
+pub async fn touch_session(db: &Db, session_id: i64, observed_at: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE sessions SET
+             started_at = MIN(COALESCE(started_at, ?), ?),
+             ended_at   = MAX(COALESCE(ended_at,   ?), ?)
+         WHERE id = ?",
+    )
+    .bind(observed_at)
+    .bind(observed_at)
+    .bind(observed_at)
+    .bind(observed_at)
+    .bind(session_id)
+    .execute(&db.write)
+    .await
+    .context("widening session bounds")?;
+    Ok(())
 }
 
 /// Site timezone, for the `night_of` computation.

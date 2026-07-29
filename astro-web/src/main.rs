@@ -50,7 +50,7 @@ fn App() -> impl IntoView {
                     Tab::Targets => view! { <components::targets::TargetsTab /> }.into_any(),
                     Tab::Calibration => view! { <components::calibration::CalibrationTab /> }.into_any(),
                     Tab::Gear => view! { <components::gear::GearTab /> }.into_any(),
-                    Tab::Import => view! { <components::import::ImportTab /> }.into_any(),
+                    Tab::Sessions => view! { <components::sessions::SessionsTab /> }.into_any(),
                 }}
             </main>
         </div>

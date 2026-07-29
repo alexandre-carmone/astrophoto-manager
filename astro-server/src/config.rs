@@ -60,6 +60,14 @@ impl Config {
         self.library_root.join("quarantine")
     }
 
+    /// Where an uploaded file waits while you decide whether it really belongs
+    /// in the session it was dropped into. Under staging so it shares the
+    /// filesystem with the library and can still be renamed into place, and
+    /// per-job so discarding one confirmation cannot delete another's files.
+    pub fn held_dir(&self, job_id: i64) -> PathBuf {
+        self.staging_dir().join("held").join(job_id.to_string())
+    }
+
     pub fn thumbs_dir(&self) -> PathBuf {
         self.library_root.join("thumbs")
     }

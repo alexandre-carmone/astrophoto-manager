@@ -70,6 +70,18 @@ pub struct ImportOverrides {
     /// layout where each panel was captured into its own directory, and for
     /// capture software that does not record the panel in `OBJECT` at all.
     pub panel: Option<i64>,
+    /// Files every frame in the job — lights *and* calibration — into this
+    /// session, whatever their headers say the date is.
+    ///
+    /// This is the point of the session-first flow. A set of flats belongs to
+    /// the run you shot it for, and you know which run that is; deriving it from
+    /// `DATE-OBS` is a guess that goes wrong the moment you shoot flats the next
+    /// morning, or reuse a session across a weekend.
+    pub session_id: Option<i64>,
+    /// Commit frames that disagree with the target session about the night or
+    /// the optical train, instead of holding them for confirmation.
+    #[serde(default)]
+    pub confirm_mismatch: bool,
 }
 
 impl ImportOverrides {
@@ -90,7 +102,8 @@ impl ImportOverrides {
 
     async fn load(pool: &sqlx::SqlitePool, job_id: i64) -> Self {
         let row = sqlx::query(
-            "SELECT override_target, override_night_of, override_mosaic, override_panel
+            "SELECT override_target, override_night_of, override_mosaic, override_panel,
+                    override_session, confirm_mismatch
              FROM ingest_jobs WHERE id = ?",
         )
         .bind(job_id)
@@ -102,6 +115,8 @@ impl ImportOverrides {
                 night_of: r.get(1),
                 mosaic: r.get::<i64, _>(2) == 1,
                 panel: r.get(3),
+                session_id: r.get(4),
+                confirm_mismatch: r.get::<i64, _>(5) == 1,
             },
             _ => ImportOverrides::default(),
         }
@@ -120,8 +135,21 @@ pub struct JobProgress {
     pub duplicates: i64,
     pub skipped: i64,
     pub failed: i64,
+    /// Parsed but not imported, waiting on the user to confirm they really do
+    /// belong in this session.
+    pub held: i64,
+    /// The distinct reasons behind `held`, with how many files each covers, so
+    /// the confirmation dialog can say what the disagreement actually is rather
+    /// than only how many files it affects.
+    pub mismatches: Vec<Mismatch>,
     pub current_path: Option<String>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Mismatch {
+    pub reason: String,
+    pub count: i64,
 }
 
 /// Shared ingest machinery: the progress bus, the CPU permit pool, and the
@@ -207,8 +235,9 @@ pub async fn start_scan(
     let row = sqlx::query(
         "INSERT INTO ingest_jobs
             (kind, root_path, delete_source, state,
-             override_target, override_night_of, override_mosaic, override_panel)
-         VALUES ('scan', ?, ?, 'queued', ?, ?, ?, ?) RETURNING id",
+             override_target, override_night_of, override_mosaic, override_panel,
+             override_session, confirm_mismatch)
+         VALUES ('scan', ?, ?, 'queued', ?, ?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(root.to_string_lossy().to_string())
     .bind(delete_source as i64)
@@ -216,6 +245,8 @@ pub async fn start_scan(
     .bind(&overrides.night_of)
     .bind(overrides.mosaic as i64)
     .bind(overrides.panel)
+    .bind(overrides.session_id)
+    .bind(overrides.confirm_mismatch as i64)
     .fetch_one(&state.db.write)
     .await?;
     let job_id: i64 = row.get(0);
@@ -254,14 +285,17 @@ pub async fn start_upload_job(state: &AppState, overrides: ImportOverrides) -> R
     let row = sqlx::query(
         "INSERT INTO ingest_jobs
             (kind, delete_source, state, started_at,
-             override_target, override_night_of, override_mosaic, override_panel)
-         VALUES ('upload', 1, 'running', strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?, ?, ?, ?)
+             override_target, override_night_of, override_mosaic, override_panel,
+             override_session, confirm_mismatch)
+         VALUES ('upload', 1, 'running', strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?, ?, ?, ?, ?, ?)
          RETURNING id",
     )
     .bind(&overrides.target)
     .bind(&overrides.night_of)
     .bind(overrides.mosaic as i64)
     .bind(overrides.panel)
+    .bind(overrides.session_id)
+    .bind(overrides.confirm_mismatch as i64)
     .fetch_one(&state.db.write)
     .await?;
     Ok(row.get(0))
@@ -279,21 +313,178 @@ pub async fn ingest_uploaded_file(
 ) -> Result<ItemOutcome> {
     let overrides = ImportOverrides::load(&state.db.read, job_id).await;
     let outcome = process_file(state, job_id, staged, Some(original_name), true, &overrides).await;
-    record_outcome(state, job_id, staged, &outcome).await?;
+
+    // A held upload has to keep its bytes: confirming must not mean asking the
+    // browser to send a 50 MB file a second time. The staged copy is moved
+    // somewhere the caller will not clean up, and the item points at it.
+    let recorded = match &outcome {
+        Ok(ItemOutcome::Held { .. }) => {
+            let dir = state.config.held_dir(job_id);
+            tokio::fs::create_dir_all(&dir).await?;
+            let name = staged.file_name().unwrap_or_else(|| "held.fits".as_ref());
+            let kept = dir.join(name);
+            tokio::fs::rename(staged, &kept).await?;
+            kept
+        }
+        _ => staged.to_path_buf(),
+    };
+
+    record_outcome(state, job_id, &recorded, &outcome).await?;
     publish(&state.clone(), job_id).await.ok();
     outcome
 }
 
 pub async fn finish_upload_job(state: &AppState, job_id: i64) -> Result<()> {
+    finish_job(state, job_id, "done").await
+}
+
+/// Close a job, downgrading `done` to `needs_confirmation` when something is
+/// still waiting on the user.
+///
+/// A job that held frames is not finished — it is paused mid-question — and
+/// saying "done" while files sit unimported would be a lie the UI then has to
+/// work around.
+async fn finish_job(state: &AppState, job_id: i64, state_if_clean: &str) -> Result<()> {
+    let held: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ingest_items WHERE job_id = ? AND state = 'held'")
+            .bind(job_id)
+            .fetch_one(&state.db.read)
+            .await?;
+    let final_state = if held > 0 {
+        "needs_confirmation"
+    } else {
+        state_if_clean
+    };
+    // Everything the job still owes is settled *before* it says it is finished.
+    // A watcher that sees a terminal state and immediately reads the session
+    // must not catch it half-updated.
+    backfill_session_night(state, job_id).await?;
     sqlx::query(
-        "UPDATE ingest_jobs SET state = 'done',
+        "UPDATE ingest_jobs SET state = ?,
             finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?",
     )
+    .bind(final_state)
     .bind(job_id)
     .execute(&state.db.write)
     .await?;
     publish(state, job_id).await.ok();
     Ok(())
+}
+
+/// Give an undated session the date its frames imply.
+///
+/// This is the other half of "create a session with no information": you make an
+/// empty session, drop a night's files into it, and it knows when it was. Only
+/// ever fills a blank — a date you typed is never overwritten by one guessed
+/// from a header.
+async fn backfill_session_night(state: &AppState, job_id: i64) -> Result<()> {
+    let Some(session_id): Option<i64> =
+        sqlx::query_scalar("SELECT override_session FROM ingest_jobs WHERE id = ?")
+            .bind(job_id)
+            .fetch_optional(&state.db.read)
+            .await?
+            .flatten()
+    else {
+        return Ok(());
+    };
+
+    sqlx::query(
+        "UPDATE sessions SET night_of = (
+             SELECT MIN(date(f.date_obs_utc)) FROM frames f
+             WHERE f.session_id = sessions.id AND f.deleted_at IS NULL)
+         WHERE id = ? AND night_of IS NULL",
+    )
+    .bind(session_id)
+    .execute(&state.db.write)
+    .await?;
+    Ok(())
+}
+
+// ── Confirming what was held ─────────────────────────────────────────────────
+
+/// Re-run every held item in a job, this time accepting the mismatch.
+///
+/// The held item's `source_path` is deliberately a file that still exists — the
+/// user's own for a scan, the retained staging copy for an upload — so this
+/// never needs the bytes sent again.
+pub async fn confirm_held(state: &AppState, job_id: i64) -> Result<i64> {
+    let job = sqlx::query("SELECT kind, delete_source FROM ingest_jobs WHERE id = ?")
+        .bind(job_id)
+        .fetch_optional(&state.db.read)
+        .await?
+        .context("no such job")?;
+    let kind: String = job.get(0);
+    // An upload's held copy is ours, so consuming it is right; a scan's is the
+    // user's original and obeys the job's own setting.
+    let delete_source = kind == "upload" || job.get::<i64, _>(1) == 1;
+
+    let held: Vec<String> = sqlx::query_scalar(
+        "SELECT source_path FROM ingest_items WHERE job_id = ? AND state = 'held'",
+    )
+    .bind(job_id)
+    .fetch_all(&state.db.read)
+    .await?;
+    if held.is_empty() {
+        return Ok(0);
+    }
+
+    // These items were already counted once when they were held. Undo that so
+    // re-recording them below does not double the totals.
+    sqlx::query("UPDATE ingest_jobs SET processed = processed - ?, held = held - ? WHERE id = ?")
+        .bind(held.len() as i64)
+        .bind(held.len() as i64)
+        .bind(job_id)
+        .execute(&state.db.write)
+        .await?;
+
+    let mut overrides = ImportOverrides::load(&state.db.read, job_id).await;
+    overrides.confirm_mismatch = true;
+
+    let mut imported = 0i64;
+    for source in &held {
+        let path = PathBuf::from(source);
+        let outcome = process_file(state, job_id, &path, None, delete_source, &overrides).await;
+        if matches!(outcome, Ok(ItemOutcome::Imported { .. })) {
+            imported += 1;
+        }
+        record_outcome(state, job_id, &path, &outcome).await?;
+    }
+
+    sqlx::query("UPDATE ingest_jobs SET confirm_mismatch = 1 WHERE id = ?")
+        .bind(job_id)
+        .execute(&state.db.write)
+        .await?;
+    let _ = tokio::fs::remove_dir_all(state.config.held_dir(job_id)).await;
+    finish_job(state, job_id, "done").await?;
+    Ok(imported)
+}
+
+/// Drop everything a job held, and the staged copies behind it.
+pub async fn discard_held(state: &AppState, job_id: i64) -> Result<i64> {
+    let held: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM ingest_items WHERE job_id = ? AND state = 'held'")
+            .bind(job_id)
+            .fetch_one(&state.db.read)
+            .await?;
+
+    sqlx::query(
+        "UPDATE ingest_items SET state = 'skipped',
+             error = 'not added: ' || COALESCE(error, 'did not match the session'),
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE job_id = ? AND state = 'held'",
+    )
+    .bind(job_id)
+    .execute(&state.db.write)
+    .await?;
+    sqlx::query("UPDATE ingest_jobs SET held = 0, skipped = skipped + ? WHERE id = ?")
+        .bind(held)
+        .bind(job_id)
+        .execute(&state.db.write)
+        .await?;
+
+    let _ = tokio::fs::remove_dir_all(state.config.held_dir(job_id)).await;
+    finish_job(state, job_id, "done").await?;
+    Ok(held)
 }
 
 async fn run_scan(
@@ -353,14 +544,7 @@ async fn run_scan(
         publish(&state, job_id).await.ok();
     }
 
-    sqlx::query(
-        "UPDATE ingest_jobs SET state = 'done',
-            finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?",
-    )
-    .bind(job_id)
-    .execute(&state.db.write)
-    .await?;
-    publish(&state, job_id).await.ok();
+    finish_job(&state, job_id, "done").await?;
     Ok(())
 }
 
@@ -405,6 +589,10 @@ pub enum ItemOutcome {
     /// Deliberately not imported: a focus frame, an alignment exposure, a
     /// tile-compressed file we cannot read.
     Skipped { reason: String },
+    /// Parsed and resolved, but it disagrees with the session it was aimed at
+    /// about the night or the optical train. Nothing has been written and the
+    /// file is still where it was; the user is being asked first.
+    Held { reason: String },
     Failed { stage: &'static str, error: String },
 }
 
@@ -414,6 +602,7 @@ impl ItemOutcome {
             ItemOutcome::Imported { .. } => "committed",
             ItemOutcome::Duplicate { .. } => "duplicate",
             ItemOutcome::Skipped { .. } => "skipped",
+            ItemOutcome::Held { .. } => "held",
             ItemOutcome::Failed { .. } => "failed",
         }
     }
@@ -432,7 +621,9 @@ async fn record_outcome(
             ItemOutcome::Imported { frame_id } | ItemOutcome::Duplicate { frame_id } => {
                 (o.state(), Some(*frame_id), None, None)
             }
-            ItemOutcome::Skipped { reason } => (o.state(), None, None, Some(reason.clone())),
+            ItemOutcome::Skipped { reason } | ItemOutcome::Held { reason } => {
+                (o.state(), None, None, Some(reason.clone()))
+            }
             ItemOutcome::Failed { stage, error } => {
                 (o.state(), None, Some(*stage), Some(error.clone()))
             }
@@ -462,6 +653,7 @@ async fn record_outcome(
         "committed" => "imported",
         "duplicate" => "duplicates",
         "skipped" => "skipped",
+        "held" => "held",
         _ => "failed",
     };
     sqlx::query(&format!(
@@ -482,12 +674,34 @@ async fn publish(state: &AppState, job_id: i64) -> Result<()> {
 
 pub async fn job_progress(state: &AppState, job_id: i64) -> Result<JobProgress> {
     let r = sqlx::query(
-        "SELECT state, total, processed, imported, duplicates, skipped, failed, error
+        "SELECT state, total, processed, imported, duplicates, skipped, failed, error, held
          FROM ingest_jobs WHERE id = ?",
     )
     .bind(job_id)
     .fetch_one(&state.db.read)
     .await?;
+    let held: i64 = r.get(8);
+
+    // Only worth a query when something is actually waiting.
+    let mismatches = if held > 0 {
+        sqlx::query(
+            "SELECT COALESCE(error, 'does not match the session') AS reason, COUNT(*) AS n
+             FROM ingest_items WHERE job_id = ? AND state = 'held'
+             GROUP BY reason ORDER BY n DESC",
+        )
+        .bind(job_id)
+        .fetch_all(&state.db.read)
+        .await?
+        .iter()
+        .map(|r| Mismatch {
+            reason: r.get(0),
+            count: r.get(1),
+        })
+        .collect()
+    } else {
+        Vec::new()
+    };
+
     Ok(JobProgress {
         job_id,
         state: r.get(0),
@@ -497,6 +711,8 @@ pub async fn job_progress(state: &AppState, job_id: i64) -> Result<JobProgress> 
         duplicates: r.get(4),
         skipped: r.get(5),
         failed: r.get(6),
+        held,
+        mismatches,
         current_path: None,
         error: r.get(7),
     })
@@ -527,14 +743,26 @@ async fn process_file(
     // ── dedup ────────────────────────────────────────────────────────────────
     // The cheapest possible early exit: re-scanning an already-imported folder
     // costs only the hash pass.
-    if let Some(row) = sqlx::query("SELECT id, path, materialized FROM frames WHERE content_hash = ?")
-        .bind(&hash)
-        .fetch_optional(&state.db.read)
-        .await?
+    if let Some(row) =
+        sqlx::query("SELECT id, path, materialized, deleted_at FROM frames WHERE content_hash = ?")
+            .bind(&hash)
+            .fetch_optional(&state.db.read)
+            .await?
     {
         let frame_id: i64 = row.get(0);
         let path: String = row.get(1);
         let materialized: i64 = row.get(2);
+        let trashed: Option<String> = row.get(3);
+
+        // Re-importing a file you deleted is how most people would try to undo
+        // deleting it, so let it mean that. The frame comes back rather than
+        // being reported as a duplicate of something the library will not admit
+        // it still has.
+        if trashed.is_some() {
+            crate::trash::restore(state, &[frame_id]).await?;
+            tracing::info!(frame_id, "re-import restored a frame from the trash");
+            return Ok(ItemOutcome::Imported { frame_id });
+        }
 
         // Known hash but the file is gone from the tree: a restored-from-backup
         // situation. Re-materialize rather than reporting a useless duplicate.
@@ -630,6 +858,19 @@ async fn process_file(
         }
     };
 
+    // ── does this belong in the session it was aimed at? ─────────────────────
+    // Checked after resolution because that is when the night and the train are
+    // known, and before anything is written because the whole point is to ask
+    // first. Nothing has happened to the file at this stage, so a held item
+    // costs only the re-read if it is later confirmed.
+    if let Some(session_id) = overrides.session_id {
+        if !overrides.confirm_mismatch {
+            if let Some(reason) = session_mismatch(state, session_id, &resolved).await? {
+                return Ok(ItemOutcome::Held { reason });
+            }
+        }
+    }
+
     let file_size = std::fs::metadata(source).map(|m| m.len() as i64).unwrap_or(0);
     let parts = PathParts {
         frame_type,
@@ -707,6 +948,74 @@ async fn process_file(
     Ok(ItemOutcome::Imported { frame_id })
 }
 
+/// Why this frame does not look like it belongs in this session, if it does not.
+///
+/// An empty session never disagrees with anything: the first frames added are
+/// what define it. After that, a frame is questioned if its own night differs
+/// from the session's, or if it was shot through a train the session has not
+/// seen. Neither is forbidden — you may well want a two-night session, or lights
+/// and flats from two rigs together — which is exactly why this asks rather than
+/// refuses.
+async fn session_mismatch(
+    state: &AppState,
+    session_id: i64,
+    resolved: &Resolved,
+) -> Result<Option<String>> {
+    let db = &state.db;
+
+    // What the session considers its night: what you typed, or failing that what
+    // the frames already in it say.
+    let night: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(s.night_of,
+                  (SELECT MIN(date(f.date_obs_utc)) FROM frames f
+                   WHERE f.session_id = s.id AND f.deleted_at IS NULL))
+         FROM sessions s WHERE s.id = ?",
+    )
+    .bind(session_id)
+    .fetch_optional(&db.read)
+    .await?
+    .flatten();
+
+    if let Some(night) = night {
+        if night != resolved.derived_night {
+            return Ok(Some(format!(
+                "this frame is from the night of {}, the session is {night}",
+                resolved.derived_night
+            )));
+        }
+    }
+
+    // Darks and bias carry no train at all, so they can never disagree about one.
+    if let Some(train_id) = resolved.train_id {
+        let known: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT optical_train_id FROM frames
+             WHERE session_id = ? AND deleted_at IS NULL AND optical_train_id IS NOT NULL",
+        )
+        .bind(session_id)
+        .fetch_all(&db.read)
+        .await?;
+
+        if !known.is_empty() && !known.contains(&train_id) {
+            let existing: Vec<String> = sqlx::query_scalar(
+                "SELECT name FROM optical_trains WHERE id IN
+                   (SELECT DISTINCT optical_train_id FROM frames
+                    WHERE session_id = ? AND deleted_at IS NULL AND optical_train_id IS NOT NULL)
+                 ORDER BY name",
+            )
+            .bind(session_id)
+            .fetch_all(&db.read)
+            .await?;
+            return Ok(Some(format!(
+                "this frame was shot through {}, the session uses {}",
+                resolved.train_name.as_deref().unwrap_or("another train"),
+                existing.join(", ")
+            )));
+        }
+    }
+
+    Ok(None)
+}
+
 /// Read just the header blocks. Memory-mapping a prefix means a 500-file scan
 /// touches a few hundred kilobytes rather than tens of gigabytes.
 fn read_header(path: &Path, path_hint: &str) -> Result<(FrameMeta, Vec<fits::Card>)> {
@@ -728,6 +1037,10 @@ struct Resolved {
     camera: resolve::CameraInfo,
     session_id: i64,
     night_of: String,
+    /// The night this frame's own `DATE-OBS` puts it in, before any override.
+    /// Only used to notice that a frame disagrees with the session it is being
+    /// added to.
+    derived_night: String,
     train_id: Option<i64>,
     train_name: Option<String>,
     filter_id: Option<i64>,
@@ -764,14 +1077,34 @@ async fn resolve_context(
     let observed: DateTime<Utc> = date_obs
         .parse()
         .with_context(|| format!("parsing observation time {date_obs}"))?;
-    // An explicit date is the user asserting which night these frames belong to,
-    // which is exactly what a session is. It overrides the noon-boundary rule
-    // rather than feeding into it.
-    let night_of = overrides
-        .night_of
-        .clone()
-        .unwrap_or_else(|| resolve::night_of(observed, &tz));
-    let session_id = resolve::get_or_create_session(db, &night_of, site_id, date_obs).await?;
+    // The night this frame would be filed under on its own evidence. Kept even
+    // when a session is named explicitly, because it is what the mismatch check
+    // compares against.
+    let derived_night = resolve::night_of(observed, &tz);
+    // An explicit date is the user asserting which night these frames belong to.
+    // It overrides the noon-boundary rule rather than feeding into it.
+    let night_of = overrides.night_of.clone().unwrap_or(derived_night.clone());
+
+    // A named session wins outright: no date is consulted, guessed or compared.
+    // The path still needs a date segment, so it borrows the session's night
+    // when the session has one and the frame's own otherwise — which is also
+    // what makes an undated session's first import file itself sensibly.
+    let (session_id, night_of) = match overrides.session_id {
+        Some(id) => {
+            let session_night: Option<String> =
+                sqlx::query_scalar("SELECT night_of FROM sessions WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(&db.read)
+                    .await?
+                    .flatten();
+            resolve::touch_session(db, id, date_obs).await?;
+            (id, session_night.unwrap_or(night_of))
+        }
+        None => (
+            resolve::get_or_create_session(db, &night_of, site_id, date_obs).await?,
+            night_of,
+        ),
+    };
 
     // Plate scale: prefer what a plate solve measured over what the header
     // claims the focal length is, because FOCALLEN is typically the nominal
@@ -862,6 +1195,7 @@ async fn resolve_context(
         camera,
         session_id,
         night_of,
+        derived_night,
         train_id,
         train_name,
         filter_id,
@@ -1369,7 +1703,9 @@ pub async fn reconcile(state: &AppState) -> Result<()> {
     }
 
     // Clear the staging directory: anything left there belongs to an import
-    // that will never finish.
+    // that will never finish. `held/` is a directory, so `remove_file` skips it
+    // and the files waiting on a confirmation survive the restart — which is the
+    // point of them.
     if let Ok(entries) = std::fs::read_dir(state.config.staging_dir()) {
         for e in entries.flatten() {
             let _ = std::fs::remove_file(e.path());
@@ -1377,6 +1713,8 @@ pub async fn reconcile(state: &AppState) -> Result<()> {
     }
 
     // A job marked running when the process died is not running any more.
+    // `needs_confirmation` is deliberately not in this list: it is a question
+    // waiting for an answer, not an import in flight.
     sqlx::query(
         "UPDATE ingest_jobs SET state = 'failed', error = 'interrupted by server restart',
             finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
@@ -1385,10 +1723,42 @@ pub async fn reconcile(state: &AppState) -> Result<()> {
     .execute(&state.db.write)
     .await?;
 
+    // Held staging survives restarts, but not forever: a confirmation nobody
+    // ever answered would otherwise pin its files on disk indefinitely. An
+    // interrupted job can no longer be confirmed, so its held items and their
+    // bytes go together.
+    sqlx::query(
+        "UPDATE ingest_items SET state = 'skipped',
+             error = 'not added: the import was interrupted before you confirmed'
+         WHERE state = 'held' AND job_id IN
+             (SELECT id FROM ingest_jobs WHERE state NOT IN ('needs_confirmation'))",
+    )
+    .execute(&state.db.write)
+    .await?;
+
+    let live: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT job_id FROM ingest_items WHERE state = 'held'",
+    )
+    .fetch_all(&state.db.read)
+    .await?;
+    if let Ok(entries) = std::fs::read_dir(state.config.staging_dir().join("held")) {
+        for e in entries.flatten() {
+            let keep = e
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<i64>().ok())
+                .is_some_and(|id| live.contains(&id));
+            if !keep {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+
     // Re-queue deferred work that never ran.
     let todo = sqlx::query(
         "SELECT id FROM frames
-         WHERE materialized = 1 AND (thumb_state = 'pending' OR stats_state = 'pending')
+         WHERE materialized = 1 AND deleted_at IS NULL
+           AND (thumb_state = 'pending' OR stats_state = 'pending')
          LIMIT 5000",
     )
     .fetch_all(&state.db.read)
@@ -1483,7 +1853,10 @@ mod tests {
             // start_scan spawns the job; wait for it to reach a terminal state.
             for _ in 0..600 {
                 let p = job_progress(&self.state, job_id).await?;
-                if matches!(p.state.as_str(), "done" | "failed" | "cancelled") {
+                if matches!(
+                    p.state.as_str(),
+                    "done" | "failed" | "cancelled" | "needs_confirmation"
+                ) {
                     return Ok(job_id);
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -2843,6 +3216,7 @@ mod tests {
                 night_of: Some("2026-07-25".into()),
                 mosaic: true,
                 panel: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2880,5 +3254,400 @@ mod tests {
         assert_eq!(p.duplicates, 0);
         assert!(h.state.config.library_root.join(&path).exists());
         assert_eq!(h.count("SELECT COUNT(*) FROM frames").await, 1);
+    }
+
+    // ── Sessions you create yourself ─────────────────────────────────────────
+
+    impl Harness {
+        /// Create the kind of session the Sessions tab creates: empty.
+        async fn new_session(&self) -> i64 {
+            sqlx::query_scalar("INSERT INTO sessions (is_confirmed) VALUES (1) RETURNING id")
+                .fetch_one(&self.state.db.write)
+                .await
+                .unwrap()
+        }
+
+        async fn scan_into(&self, session_id: i64) -> Result<i64> {
+            self.scan_overridden(ImportOverrides {
+                session_id: Some(session_id),
+                ..Default::default()
+            })
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_session_takes_its_date_from_the_frames_put_in_it() {
+        // The whole point of creating a session before you have anything to say
+        // about it: the files tell it when it was.
+        let h = Harness::new().await;
+        let session = h.new_session().await;
+
+        let night: Option<String> =
+            sqlx::query_scalar("SELECT night_of FROM sessions WHERE id = ?")
+                .bind(session)
+                .fetch_one(&h.state.db.read)
+                .await
+                .unwrap();
+        assert!(night.is_none(), "a new session should not claim a date");
+
+        h.write_frame(
+            "a.fits",
+            &as_cards(&light("2026-07-25T22:14:03.250", "Ha", "300.0")),
+        );
+        h.scan_into(session).await.unwrap();
+
+        let night: String = sqlx::query_scalar("SELECT night_of FROM sessions WHERE id = ?")
+            .bind(session)
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+        assert_eq!(night, "2026-07-25");
+
+        let frame_session: i64 = sqlx::query_scalar("SELECT session_id FROM frames")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+        assert_eq!(frame_session, session);
+    }
+
+    #[tokio::test]
+    async fn calibration_frames_join_the_session_they_were_added_to_not_the_one_their_date_implies()
+    {
+        // Dawn flats shot after midnight, and darks shot the following evening,
+        // both belong to the run — which is exactly what the date cannot tell us.
+        let h = Harness::new().await;
+        let session = h.new_session().await;
+
+        let mut flat = light("2026-07-26T04:30:00.000", "Ha", "3.0");
+        for (k, v) in flat.iter_mut() {
+            if *k == "IMAGETYP" {
+                *v = "'Flat Field'".to_string();
+            }
+        }
+        h.write_frame("flat.fits", &as_cards(&flat));
+
+        let mut dark = light("2026-07-27T21:00:00.000", "Ha", "300.0");
+        for (k, v) in dark.iter_mut() {
+            if *k == "IMAGETYP" {
+                *v = "'Dark Frame'".to_string();
+            }
+        }
+        h.write_frame("dark.fits", &as_cards(&dark));
+
+        h.scan_overridden(ImportOverrides {
+            session_id: Some(session),
+            // Two different nights in one session is precisely the assertion
+            // being made here, so it is confirmed up front.
+            confirm_mismatch: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let elsewhere = h
+            .count(&format!(
+                "SELECT COUNT(*) FROM frames WHERE session_id IS NOT {session}"
+            ))
+            .await;
+        assert_eq!(elsewhere, 0, "every frame should be in the named session");
+        assert_eq!(
+            h.count("SELECT COUNT(*) FROM sessions").await,
+            1,
+            "no session should have been invented from the dates"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_frame_from_another_night_is_held_until_confirmed() {
+        let h = Harness::new().await;
+        let session = h.new_session().await;
+
+        h.write_frame(
+            "first.fits",
+            &as_cards(&light("2026-07-25T22:00:00.000", "Ha", "300.0")),
+        );
+        h.scan_into(session).await.unwrap();
+        assert_eq!(h.count("SELECT COUNT(*) FROM frames").await, 1);
+
+        // A second night, dropped into the same session.
+        std::fs::remove_file(h.source.join("first.fits")).unwrap();
+        h.write_frame(
+            "second.fits",
+            &as_cards(&light("2026-07-30T22:00:00.000", "Ha", "300.0")),
+        );
+        let job = h.scan_into(session).await.unwrap();
+
+        let p = h.progress(job).await;
+        assert_eq!(p.state, "needs_confirmation", "{p:?}");
+        assert_eq!(p.held, 1);
+        assert_eq!(p.imported, 0);
+        assert!(
+            p.mismatches[0].reason.contains("2026-07-30"),
+            "the reason should name the offending night: {:?}",
+            p.mismatches
+        );
+        assert_eq!(
+            h.count("SELECT COUNT(*) FROM frames").await,
+            1,
+            "nothing may be written while the question is open"
+        );
+
+        // Say yes, and it lands without the file being offered again.
+        let imported = confirm_held(&h.state, job).await.unwrap();
+        assert_eq!(imported, 1);
+        assert_eq!(h.count("SELECT COUNT(*) FROM frames").await, 2);
+        assert_eq!(h.progress(job).await.state, "done");
+    }
+
+    #[tokio::test]
+    async fn discarding_held_frames_leaves_the_library_untouched() {
+        let h = Harness::new().await;
+        let session = h.new_session().await;
+
+        h.write_frame(
+            "first.fits",
+            &as_cards(&light("2026-07-25T22:00:00.000", "Ha", "300.0")),
+        );
+        h.scan_into(session).await.unwrap();
+
+        std::fs::remove_file(h.source.join("first.fits")).unwrap();
+        let original = h.write_frame(
+            "second.fits",
+            &as_cards(&light("2026-07-30T22:00:00.000", "Ha", "300.0")),
+        );
+        let job = h.scan_into(session).await.unwrap();
+
+        assert_eq!(discard_held(&h.state, job).await.unwrap(), 1);
+        assert_eq!(h.count("SELECT COUNT(*) FROM frames").await, 1);
+        assert_eq!(h.progress(job).await.state, "done");
+        assert!(
+            original.exists(),
+            "declining to add a frame must never delete the user's file"
+        );
+    }
+
+    #[tokio::test]
+    async fn frames_of_the_same_night_are_never_questioned() {
+        // The check exists to catch a mistake, not to make every import a dialog.
+        let h = Harness::new().await;
+        let session = h.new_session().await;
+
+        h.write_frame(
+            "a.fits",
+            &as_cards(&light("2026-07-25T22:00:00.000", "Ha", "300.0")),
+        );
+        h.scan_into(session).await.unwrap();
+
+        std::fs::remove_file(h.source.join("a.fits")).unwrap();
+        h.write_frame(
+            "b.fits",
+            &as_cards(&light("2026-07-26T01:30:00.000", "Ha", "300.0")),
+        );
+        let job = h.scan_into(session).await.unwrap();
+
+        let p = h.progress(job).await;
+        // 01:30 is before the noon boundary, so it is still the 25th's night.
+        assert_eq!((p.held, p.imported), (0, 1), "{p:?}");
+    }
+
+    // ── The trash ────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_trashed_frame_leaves_the_library_but_keeps_its_file() {
+        let h = Harness::new().await;
+        h.write_frame(
+            "a.fits",
+            &as_cards(&light("2026-07-25T22:00:00.000", "Ha", "300.0")),
+        );
+        h.scan().await.unwrap();
+
+        let (id, path): (i64, String) = sqlx::query_as("SELECT id, path FROM frames")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+
+        crate::trash::trash(&h.state, &[id]).await.unwrap();
+
+        assert_eq!(
+            h.count("SELECT COUNT(*) FROM v_frames_full").await,
+            0,
+            "a trashed frame must be invisible to the library"
+        );
+        assert!(
+            h.state.config.library_root.join(&path).exists(),
+            "the file is what makes this reversible; it stays until purged"
+        );
+
+        crate::trash::restore(&h.state, &[id]).await.unwrap();
+        assert_eq!(h.count("SELECT COUNT(*) FROM v_frames_full").await, 1);
+    }
+
+    #[tokio::test]
+    async fn trashing_a_calibration_frame_shrinks_its_group() {
+        // The matcher's "thin set" penalty reads frame_count, so a group whose
+        // frames are in the trash must stop claiming them.
+        let h = Harness::new().await;
+        for i in 0..3 {
+            let mut cards = light(&format!("2026-07-25T23:0{i}:00.000"), "Ha", "300.0");
+            for (k, v) in cards.iter_mut() {
+                if *k == "IMAGETYP" {
+                    *v = "'Dark Frame'".to_string();
+                }
+            }
+            h.write_frame(&format!("d{i}.fits"), &as_cards(&cards));
+        }
+        h.scan().await.unwrap();
+
+        assert_eq!(
+            h.count("SELECT frame_count FROM calibration_groups").await,
+            3
+        );
+
+        let id: i64 = sqlx::query_scalar("SELECT id FROM frames LIMIT 1")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+        crate::trash::trash(&h.state, &[id]).await.unwrap();
+        assert_eq!(
+            h.count("SELECT frame_count FROM calibration_groups").await,
+            2
+        );
+
+        crate::trash::restore(&h.state, &[id]).await.unwrap();
+        assert_eq!(
+            h.count("SELECT frame_count FROM calibration_groups").await,
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn purging_removes_the_file_the_thumbnail_and_the_row() {
+        let h = Harness::new().await;
+        h.write_frame(
+            "a.fits",
+            &as_cards(&light("2026-07-25T22:00:00.000", "Ha", "300.0")),
+        );
+        h.scan().await.unwrap();
+
+        let (id, path, hash): (i64, String, String) =
+            sqlx::query_as("SELECT id, path, content_hash FROM frames")
+                .fetch_one(&h.state.db.read)
+                .await
+                .unwrap();
+
+        // Stand in for the deferred worker, which does not run in tests.
+        let thumb = h.state.config.library_root.join(library::thumb_path(&hash));
+        std::fs::create_dir_all(thumb.parent().unwrap()).unwrap();
+        std::fs::write(&thumb, b"jpeg").unwrap();
+
+        // Purging only ever touches the trash.
+        assert_eq!(crate::trash::purge(&h.state, &[id]).await.unwrap(), 0);
+
+        crate::trash::trash(&h.state, &[id]).await.unwrap();
+        assert_eq!(crate::trash::purge(&h.state, &[id]).await.unwrap(), 1);
+
+        assert_eq!(h.count("SELECT COUNT(*) FROM frames").await, 0);
+        assert_eq!(h.count("SELECT COUNT(*) FROM frame_headers").await, 0);
+        assert!(!h.state.config.library_root.join(&path).exists());
+        assert!(!thumb.exists());
+    }
+
+    #[tokio::test]
+    async fn only_frames_past_the_retention_window_are_purged() {
+        let h = Harness::new().await;
+        for i in 0..2 {
+            h.write_frame(
+                &format!("a{i}.fits"),
+                &as_cards(&light(&format!("2026-07-2{i}T22:00:00.000"), "Ha", "300.0")),
+            );
+        }
+        h.scan().await.unwrap();
+
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM frames ORDER BY id")
+            .fetch_all(&h.state.db.read)
+            .await
+            .unwrap();
+        crate::trash::trash(&h.state, &ids).await.unwrap();
+
+        // Age one of them past the 30-day default.
+        sqlx::query(
+            "UPDATE frames SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ','now','-40 days')
+             WHERE id = ?",
+        )
+        .bind(ids[0])
+        .execute(&h.state.db.write)
+        .await
+        .unwrap();
+
+        assert_eq!(crate::trash::purge_expired(&h.state).await.unwrap(), 1);
+        let left: i64 = sqlx::query_scalar("SELECT id FROM frames")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+        assert_eq!(left, ids[1], "the recently deleted frame must survive");
+    }
+
+    #[tokio::test]
+    async fn re_importing_a_trashed_file_brings_it_back() {
+        // The first thing anyone would try in order to undo a deletion.
+        let h = Harness::new().await;
+        h.write_frame(
+            "a.fits",
+            &as_cards(&light("2026-07-25T22:00:00.000", "Ha", "300.0")),
+        );
+        h.scan().await.unwrap();
+
+        let id: i64 = sqlx::query_scalar("SELECT id FROM frames")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+        crate::trash::trash(&h.state, &[id]).await.unwrap();
+
+        let job = h.scan().await.unwrap();
+        let p = h.progress(job).await;
+        assert_eq!((p.imported, p.duplicates), (1, 0), "{p:?}");
+        assert_eq!(h.count("SELECT COUNT(*) FROM v_frames_full").await, 1);
+        assert_eq!(
+            h.count("SELECT COUNT(*) FROM frames").await,
+            1,
+            "restoring must reuse the row, not add a second one"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_cannot_be_deleted_while_it_holds_frames() {
+        let h = Harness::new().await;
+        let session = h.new_session().await;
+        h.write_frame(
+            "a.fits",
+            &as_cards(&light("2026-07-25T22:00:00.000", "Ha", "300.0")),
+        );
+        h.scan_into(session).await.unwrap();
+
+        let held: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM frames WHERE session_id = ? AND deleted_at IS NULL",
+        )
+        .bind(session)
+        .fetch_one(&h.state.db.read)
+        .await
+        .unwrap();
+        assert_eq!(held, 1, "the API refuses to delete while this is non-zero");
+
+        // Trashing the frames is enough to make the session deletable: the
+        // refusal counts what is live, not what has ever been there.
+        let id: i64 = sqlx::query_scalar("SELECT id FROM frames")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+        crate::trash::trash(&h.state, &[id]).await.unwrap();
+        let held: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM frames WHERE session_id = ? AND deleted_at IS NULL",
+        )
+        .bind(session)
+        .fetch_one(&h.state.db.read)
+        .await
+        .unwrap();
+        assert_eq!(held, 0);
     }
 }

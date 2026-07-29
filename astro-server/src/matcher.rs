@@ -95,7 +95,7 @@ impl LightSelector {
 
         let rows = sqlx::query(
             "SELECT id FROM frames
-             WHERE frame_type = 'light'
+             WHERE frame_type = 'light' AND deleted_at IS NULL
                AND (?1 IS NULL OR target_id = ?1)
                AND (?2 IS NULL OR filter_id = ?2)
                AND (?3 IS NULL OR optical_train_id = ?3)
@@ -249,7 +249,7 @@ async fn class_for_light(db: &Db, light_frame_id: i64) -> Result<CalibClass> {
                 f.date_obs_utc, f.rotation_deg,
                 c.is_cooled, c.has_amp_glow, c.dark_max_age_days
          FROM frames f JOIN cameras c ON c.id = f.camera_id
-         WHERE f.id = ?",
+         WHERE f.id = ? AND f.deleted_at IS NULL",
     )
     .bind(light_frame_id)
     .fetch_one(&db.read)
@@ -372,7 +372,7 @@ async fn load_classes(db: &Db, target_id: Option<i64>) -> Result<Vec<ClassRow>> 
         JOIN cameras c ON c.id = f.camera_id
         LEFT JOIN targets t  ON t.id  = f.target_id
         LEFT JOIN filters fi ON fi.id = f.filter_id
-        WHERE f.frame_type = 'light' AND f.is_rejected = 0
+        WHERE f.frame_type = 'light' AND f.is_rejected = 0 AND f.deleted_at IS NULL
           AND (?1 IS NULL OR f.target_id = ?1)
         GROUP BY f.calib_sig, f.exposure_s, temp_bucket,
                  f.optical_train_id, f.filter_id, f.session_id, f.panel_id";
@@ -495,7 +495,8 @@ async fn load_candidates(
                 g.optical_train_id, g.filter_id, g.session_id, g.panel_id,
                 COALESCE(g.first_obs_utc, g.created_at) AS obs,
                 g.frame_count, g.rotation_deg, g.mean_level_adu,
-                (SELECT AVG(ccd_temp_c) FROM frames f WHERE f.calibration_group_id = g.id) AS ccd_temp,
+                (SELECT AVG(ccd_temp_c) FROM frames f
+                  WHERE f.calibration_group_id = g.id AND f.deleted_at IS NULL) AS ccd_temp,
                 c.full_well_adu
          FROM calibration_groups g
          JOIN cameras c ON c.id = g.camera_id

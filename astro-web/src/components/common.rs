@@ -45,28 +45,30 @@ where
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Library,
+    /// Where frames come in. Named for what you are doing rather than for the
+    /// mechanism: you are not "importing files", you are recording a night.
+    Sessions,
     Targets,
     Calibration,
     Gear,
-    Import,
 }
 
 impl Tab {
     pub const ALL: [Tab; 5] = [
         Tab::Library,
+        Tab::Sessions,
         Tab::Targets,
         Tab::Calibration,
         Tab::Gear,
-        Tab::Import,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Library => "Library",
+            Tab::Sessions => "Sessions",
             Tab::Targets => "Targets",
             Tab::Calibration => "Calibration",
             Tab::Gear => "Gear",
-            Tab::Import => "Import",
         }
     }
 }
