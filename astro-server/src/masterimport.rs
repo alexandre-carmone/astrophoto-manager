@@ -66,8 +66,10 @@ use crate::{library, resolve};
 /// would be silent — a refusal.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct MasterImport {
-    /// The session this master belongs to. `None` files it as a library-wide
-    /// master, which is what a reusable cooled-camera dark library wants.
+    /// The session this master belongs to. Required since `0011`: calibration is
+    /// session-owned, and a master with no session is matched to nothing at all,
+    /// so accepting one would file a file that silently never calibrates
+    /// anything — the exact failure this module works hardest to prevent.
     pub session_id: Option<i64>,
     /// Overrides `IMAGETYP`. Required when the header says nothing usable.
     pub master_type: Option<CalibRole>,
@@ -103,9 +105,18 @@ pub struct MasterImport {
 }
 
 impl MasterImport {
-    /// Reject the one combination the schema forbids, before the CHECK
-    /// constraint rejects it in language nobody can act on.
+    /// Reject what cannot work, before a CHECK constraint or a silent no-match
+    /// does it in language nobody can act on.
     pub fn validate(&self) -> Result<()> {
+        if self.session_id.is_none() {
+            bail!(
+                "a master has to belong to a session. Calibration is session-owned: the \
+                 matcher only offers a master to the lights of its own session, so one \
+                 filed without a session would never be chosen. Import it into the session \
+                 you shot it for — to use it for another night as well, copy it into that \
+                 session afterwards."
+            );
+        }
         if self.is_scalable && !self.is_bias_subtracted {
             bail!(
                 "a master can only be scaled to another exposure once its bias pedestal has \
@@ -406,6 +417,7 @@ pub async fn import(
         _ => camera.name.clone(),
     };
     let relative = library::master_path(
+        req.session_id,
         role,
         &scope,
         &detail_slug(meta, filter_id, set_temp_c),
@@ -592,6 +604,242 @@ fn role_of(ft: FrameType) -> Option<CalibRole> {
 
 /// The filename's descriptive middle, mirroring the one `stackjob` builds so
 /// imported and built masters sit side by side under the same naming.
+// ── Copying a master into another session ────────────────────────────────────
+
+/// What the copy form sends.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MasterCopy {
+    /// The session that will own the copy.
+    pub session_id: i64,
+    /// Overrides the source's name. The notes default to the source's too.
+    pub name: Option<String>,
+    pub notes: Option<String>,
+}
+
+/// The result of a copy.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "outcome", rename_all = "lowercase")]
+pub enum CopyOutcome {
+    Copied { master_id: i64, path: String },
+    /// This master had already been copied into that session. The bytes are a
+    /// pure function of the source and the target session, so re-copying is a
+    /// no-op rather than a second quarter-gigabyte file.
+    Duplicate { master_id: i64 },
+}
+
+/// Copy a master into another session, so that session can calibrate with it.
+///
+/// # Why a copy and not a second pointer
+///
+/// Calibration is session-owned: the matcher refuses a candidate from another
+/// session outright, and reuse is meant to be an act rather than a coincidence of
+/// matching signatures. That leaves the question of what "use last month's master
+/// dark tonight" produces, and the answer is a real file inside tonight's session:
+///
+///   * `content_hash` stays the identity. Two rows sharing one file would make the
+///     hash mean "these bytes exist somewhere" instead of "this master", and every
+///     delete would need a refcount to know whether the file may go.
+///   * Deleting or archiving a session can never reach into another one. What a
+///     session owns is what is under its directory, with no exceptions and no
+///     shared state.
+///
+/// The copy is not a byte-for-byte duplicate, and cannot be: the hash is UNIQUE.
+/// [`fits::restamp_header`] adds three provenance cards — `SESSION`, `MSTRCOPY`
+/// and `COPYHASH` — leaving the data unit untouched, so the pixels are identical,
+/// every card the original carried survives, and the bytes differ exactly where
+/// they should. Because the added cards are derived only from the source and the
+/// target session, copying twice produces the same bytes and lands on the
+/// `content_hash` conflict instead of a second file.
+pub async fn copy_into_session(
+    state: &AppState,
+    master_id: i64,
+    req: &MasterCopy,
+) -> Result<CopyOutcome> {
+    let row = sqlx::query(
+        "SELECT m.id, m.master_type, m.name, m.path, m.content_hash, m.session_id,
+                m.exposure_s, m.set_temp_c, m.bin_x, m.bin_y, m.filter_id,
+                m.optical_train_id, m.is_retired, c.name AS camera_name
+           FROM calibration_masters m
+           JOIN cameras c ON c.id = m.camera_id
+          WHERE m.id = ?",
+    )
+    .bind(master_id)
+    .fetch_optional(&state.db.read)
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("master {master_id} does not exist"))?;
+
+    let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM sessions WHERE id = ?")
+        .bind(req.session_id)
+        .fetch_optional(&state.db.read)
+        .await?;
+    if exists.is_none() {
+        bail!("session {} does not exist", req.session_id);
+    }
+    if row.get::<Option<i64>, _>("session_id") == Some(req.session_id) {
+        bail!(
+            "master {master_id} already belongs to session {} — it needs no copy to be used there",
+            req.session_id
+        );
+    }
+    if row.get::<i64, _>("is_retired") == 1 {
+        bail!(
+            "master {master_id} is retired, so copying it would put a superseded master into \
+             another session. Copy the master that replaced it."
+        );
+    }
+
+    let role: CalibRole = row.get::<String, _>("master_type").parse()?;
+    let source_hash: String = row.get("content_hash");
+    let source_path: String = row.get("path");
+
+    // Read, stamp and hash off the runtime, and under a CPU permit: this is a
+    // few hundred megabytes of file IO plus a hash.
+    let stamped = {
+        let _permit = state.ingest.cpu_permit().await;
+        let root = state.config.library_root.clone();
+        let relative = source_path.clone();
+        let hash_prefix = source_hash[..16.min(source_hash.len())].to_string();
+        let target_session = req.session_id;
+        tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String)> {
+            let bytes = std::fs::read(root.join(&relative))
+                .with_context(|| format!("reading the master at {relative}"))?;
+            let header = fits::parse_header(&bytes)
+                .with_context(|| format!("parsing the header of {relative}"))?;
+            let out = fits::restamp_header(
+                &bytes,
+                header.data_offset,
+                &[
+                    fits::OutCard::int("SESSION", target_session)
+                        .with_comment("astro-manager session that owns this copy"),
+                    fits::OutCard::int("MSTRCOPY", master_id)
+                        .with_comment("copied from this master"),
+                    fits::OutCard::str("COPYHASH", hash_prefix)
+                        .with_comment("content hash of the master it came from"),
+                ],
+            )?;
+            let hash = blake3::hash(&out).to_hex().to_string();
+            Ok((out, hash))
+        })
+        .await??
+    };
+    let (bytes, hash) = stamped;
+
+    // Copying the same master into the same session twice is idempotent, exactly
+    // as re-stacking a group is.
+    if let Some(existing) =
+        sqlx::query_scalar::<_, i64>("SELECT id FROM calibration_masters WHERE content_hash = ?")
+            .bind(&hash)
+            .fetch_optional(&state.db.read)
+            .await?
+    {
+        return Ok(CopyOutcome::Duplicate {
+            master_id: existing,
+        });
+    }
+
+    let scope = match (role, row.get::<Option<i64>, _>("optical_train_id")) {
+        (CalibRole::Flat | CalibRole::DarkFlat, Some(id)) => format!("train-{id}"),
+        _ => row.get::<String, _>("camera_name"),
+    };
+    let detail = {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(e) = row.get::<Option<f64>, _>("exposure_s").filter(|e| *e > 0.0) {
+            parts.push(if e >= 1.0 {
+                format!("{e:.0}s")
+            } else {
+                format!("{:.0}ms", e * 1000.0)
+            });
+        }
+        if let Some(t) = row.get::<Option<f64>, _>("set_temp_c") {
+            parts.push(format!("{t:.0}C"));
+        }
+        if let Some(f) = row.get::<Option<i64>, _>("filter_id") {
+            parts.push(format!("f{f}"));
+        }
+        parts.push(format!(
+            "b{}x{}",
+            row.get::<i64, _>("bin_x"),
+            row.get::<i64, _>("bin_y")
+        ));
+        parts.join("_")
+    };
+
+    // File first, then the row — the same order [`crate::stackjob`] argues for,
+    // and for the same reason: only this call has these bytes, so there is no
+    // hash to claim against a concurrent writer.
+    let relative = library::master_path(Some(req.session_id), role, &scope, &detail, &hash);
+    library::write_atomic(&state.config.library_root, &relative, &bytes)?;
+    let relative = relative.to_string_lossy().to_string();
+
+    // The preview is keyed by content hash, and the copy has a new one. Its pixels
+    // are the source's, so the source's thumbnail is already correct — copy it
+    // rather than decoding a quarter of a gigabyte to redraw the same image.
+    let thumb_state = {
+        let root = &state.config.library_root;
+        let from = root.join(library::thumb_path(&source_hash));
+        match std::fs::read(&from) {
+            Ok(jpeg) => {
+                library::write_atomic(root, &library::thumb_path(&hash), &jpeg)?;
+                "ok"
+            }
+            Err(_) => "skipped",
+        }
+    };
+
+    // INSERT … SELECT rather than forty binds: everything descriptive is the
+    // source's by definition, and listing it twice is how a column added later
+    // gets silently dropped from copies.
+    //
+    // `source_group_id` is deliberately NULL — the group it was built from belongs
+    // to another session — and `stack_job_id` is not carried either, since no job
+    // here built anything. `copied_from_master_id` is the provenance that replaces
+    // both.
+    let inserted = sqlx::query(
+        "INSERT INTO calibration_masters
+            (master_type, name, path, content_hash, file_size, camera_id,
+             optical_train_id, filter_id, session_id, panel_id, source_group_id,
+             calib_sig, bin_x, bin_y, gain, offset_adu, readout_mode,
+             width_px, height_px, exposure_s, set_temp_c, rotation_deg,
+             mean_level_adu, is_bias_subtracted, is_scalable, source_frame_count,
+             built_by, obs_start_utc, obs_end_utc, valid_from, valid_until, notes,
+             bitpix, bayer_pattern, row_order, rejected_sample_count,
+             stack_params_json, stacker_version, thumb_state, copied_from_master_id)
+         SELECT master_type, COALESCE(?, name), ?, ?, ?, camera_id,
+                optical_train_id, filter_id, ?, panel_id, NULL,
+                calib_sig, bin_x, bin_y, gain, offset_adu, readout_mode,
+                width_px, height_px, exposure_s, set_temp_c, rotation_deg,
+                mean_level_adu, is_bias_subtracted, is_scalable, source_frame_count,
+                built_by, obs_start_utc, obs_end_utc, valid_from, valid_until,
+                COALESCE(?, notes),
+                bitpix, bayer_pattern, row_order, rejected_sample_count,
+                stack_params_json, stacker_version, ?, id
+           FROM calibration_masters WHERE id = ?
+         RETURNING id",
+    )
+    .bind(req.name.as_deref().filter(|s| !s.trim().is_empty()))
+    .bind(&relative)
+    .bind(&hash)
+    .bind(bytes.len() as i64)
+    .bind(req.session_id)
+    .bind(req.notes.as_deref().filter(|s| !s.trim().is_empty()))
+    .bind(thumb_state)
+    .bind(master_id)
+    .fetch_one(&state.db.write)
+    .await?;
+
+    let new_id: i64 = inserted.get(0);
+    tracing::info!(
+        source = master_id,
+        master_id = new_id,
+        session_id = req.session_id,
+        "copied a master into another session"
+    );
+    Ok(CopyOutcome::Copied {
+        master_id: new_id,
+        path: relative,
+    })
+}
+
 fn detail_slug(meta: &FrameMeta, filter_id: Option<i64>, set_temp_c: Option<f64>) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(e) = meta.exposure_s {
@@ -639,6 +887,24 @@ mod tests {
         ]
     }
 
+    /// A light that shares the fixture master's calibration signature exactly —
+    /// same camera, binning, gain, offset and dimensions — so the only thing
+    /// standing between it and the master is which session each belongs to.
+    fn light_cards(date: &str, exposure: &str) -> Vec<(&'static str, String)> {
+        let mut cards = master_cards("Light Frame", exposure, "Ha");
+        for (key, value) in cards.iter_mut() {
+            if *key == "DATE-OBS" {
+                *value = format!("'{date}'");
+            }
+        }
+        cards.retain(|(k, _)| *k != "STACKCNT");
+        // A cooled camera's darks are matched on the setpoint, so the light has to
+        // carry one; the master's was derived from its CCD-TEMP at import.
+        cards.push(("SET-TEMP", "-10.0".to_string()));
+        cards.push(("OBJECT", "'M 31'".to_string()));
+        cards
+    }
+
     async fn a_session(h: &Harness) -> i64 {
         sqlx::query_scalar("INSERT INTO sessions (name) VALUES ('test') RETURNING id")
             .fetch_one(&h.state.db.write)
@@ -654,6 +920,211 @@ mod tests {
             built_by: Some("siril".into()),
             ..Default::default()
         }
+    }
+
+    /// The whole reuse story in one test: a master owned by one session becomes
+    /// usable by another only as a copy, and the copy is a real, independent file
+    /// with the same pixels, its own hash and its provenance recorded both in the
+    /// row and in the FITS header.
+    #[tokio::test]
+    async fn copying_a_master_gives_the_other_session_its_own_file() {
+        let h = Harness::new().await;
+        let owner = a_session(&h).await;
+        let borrower = a_session(&h).await;
+        let path = h.write_frame_with(
+            "master_dark.fits",
+            &as_cards(&master_cards("Master Dark", "300.0", "None")),
+            |_| 600,
+        );
+        let Outcome::Imported { master_id, .. } =
+            import(&h.state, &path, "master_dark.fits", &dark_request(owner))
+                .await
+                .unwrap()
+        else {
+            panic!("the fixture master failed to import");
+        };
+
+        let copied = copy_into_session(
+            &h.state,
+            master_id,
+            &MasterCopy {
+                session_id: borrower,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let CopyOutcome::Copied {
+            master_id: copy_id,
+            path: copy_path,
+        } = copied
+        else {
+            panic!("expected a copy, got {copied:?}");
+        };
+
+        // Owned by the borrower, filed under it, and pointing back at the source.
+        let row = sqlx::query(
+            "SELECT session_id, copied_from_master_id, content_hash, source_group_id,
+                    is_bias_subtracted, is_scalable, built_by, calib_sig, source_frame_count
+               FROM calibration_masters WHERE id = ?",
+        )
+        .bind(copy_id)
+        .fetch_one(&h.state.db.read)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<Option<i64>, _>(0), Some(borrower));
+        assert_eq!(row.get::<Option<i64>, _>(1), Some(master_id));
+        assert_eq!(row.get::<Option<i64>, _>(3), None, "the group is not ours");
+        // Everything that decides how it may be used comes across unchanged.
+        assert_eq!(row.get::<i64, _>(4), 1);
+        assert_eq!(row.get::<i64, _>(5), 1);
+        assert_eq!(row.get::<String, _>(6), "siril");
+        assert_eq!(row.get::<Option<i64>, _>(8), Some(40));
+        let source_sig: String =
+            sqlx::query_scalar("SELECT calib_sig FROM calibration_masters WHERE id = ?")
+                .bind(master_id)
+                .fetch_one(&h.state.db.read)
+                .await
+                .unwrap();
+        assert_eq!(
+            row.get::<String, _>(7),
+            source_sig,
+            "a copy that lost its signature would match nothing"
+        );
+        assert!(
+            copy_path.starts_with(&format!("data/sessions/{borrower}/masters/dark/")),
+            "filed at {copy_path}"
+        );
+
+        // Same pixels, different bytes, and the header says where it came from.
+        let (source_path, source_hash): (String, String) =
+            sqlx::query_as("SELECT path, content_hash FROM calibration_masters WHERE id = ?")
+                .bind(master_id)
+                .fetch_one(&h.state.db.read)
+                .await
+                .unwrap();
+        assert_ne!(row.get::<String, _>(2), source_hash);
+        let root = &h.state.config.library_root;
+        let (original, _) = crate::frameset::load_frame(root, &source_path).unwrap();
+        let (copy, header) = crate::frameset::load_frame(root, &copy_path).unwrap();
+        assert_eq!(original.data, copy.data, "the pixels were re-encoded");
+        assert_eq!(header.get_i64("SESSION"), Some(borrower));
+        assert_eq!(header.get_i64("MSTRCOPY"), Some(master_id));
+        assert_eq!(header.get_i64("STACKCNT"), Some(40), "a source card was lost");
+
+        // Copying again is a no-op rather than a second quarter-gigabyte file.
+        let again = copy_into_session(
+            &h.state,
+            master_id,
+            &MasterCopy {
+                session_id: borrower,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(again, CopyOutcome::Duplicate { master_id: id } if id == copy_id),
+            "{again:?}"
+        );
+
+        // And the two obvious mistakes are refused in language that says what to do.
+        let into_itself = copy_into_session(
+            &h.state,
+            master_id,
+            &MasterCopy {
+                session_id: owner,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(into_itself.contains("already belongs"), "{into_itself}");
+    }
+
+    /// End to end, the thing the copy exists for: a night whose own dark set was
+    /// never shot borrows another night's master, and its lights calibrate — but
+    /// only after the copy, never before it.
+    #[tokio::test]
+    async fn a_copy_is_what_makes_another_session_calibrate() {
+        let h = Harness::new().await;
+        let owner = a_session(&h).await;
+        let master = h.write_frame_with(
+            "master_dark.fits",
+            &as_cards(&master_cards("Master Dark", "300.0", "None")),
+            |_| 600,
+        );
+        let Outcome::Imported { master_id, .. } =
+            import(&h.state, &master, "master_dark.fits", &dark_request(owner))
+                .await
+                .unwrap()
+        else {
+            panic!("the fixture master failed to import");
+        };
+
+        // A light in its own session, matching the master's signature exactly.
+        h.write_frame_with(
+            "light.fits",
+            &as_cards(&light_cards("2026-08-20T22:00:00.000", "300.0")),
+            |_| 1600,
+        );
+        h.scan().await.unwrap();
+        let borrower: i64 = sqlx::query_scalar(
+            "SELECT session_id FROM frames WHERE frame_type = 'light' LIMIT 1",
+        )
+        .fetch_one(&h.state.db.read)
+        .await
+        .unwrap();
+        assert_ne!(borrower, owner);
+
+        let dark_assignments = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM calibration_assignments WHERE role = 'dark'",
+            )
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap()
+        };
+
+        crate::matcher::run(&h.state.db, None).await.unwrap();
+        assert_eq!(
+            dark_assignments().await,
+            0,
+            "another session's master must not be chosen"
+        );
+
+        copy_into_session(
+            &h.state,
+            master_id,
+            &MasterCopy {
+                session_id: borrower,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        crate::matcher::run(&h.state.db, None).await.unwrap();
+
+        let chosen: Option<i64> = sqlx::query_scalar(
+            "SELECT master_id FROM calibration_assignments WHERE role = 'dark'",
+        )
+        .fetch_optional(&h.state.db.read)
+        .await
+        .unwrap()
+        .flatten();
+        let chosen = chosen.expect("the copy should now calibrate this session's light");
+        assert_ne!(chosen, master_id, "it must be the copy, not the original");
+        assert_eq!(
+            sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT copied_from_master_id FROM calibration_masters WHERE id = ?"
+            )
+            .bind(chosen)
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap(),
+            Some(master_id)
+        );
     }
 
     #[tokio::test]
@@ -692,8 +1163,8 @@ mod tests {
 
         let relative: String = row.get(0);
         assert!(
-            relative.starts_with("data/masters/dark/"),
-            "filed at {relative}"
+            relative.starts_with(&format!("data/sessions/{session}/masters/dark/")),
+            "an imported master is filed inside the session that owns it, not at {relative}"
         );
         assert_eq!(row.get::<String, _>(1), "dark");
         assert_eq!(row.get::<Option<i64>, _>(2), Some(session));
@@ -837,7 +1308,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn re_importing_the_same_bytes_claims_it_for_the_session_once() {
+    async fn re_importing_the_same_bytes_is_recognised_rather_than_filed_twice() {
         let h = Harness::new().await;
         let path = h.write_frame_with(
             "master_dark.fits",
@@ -845,31 +1316,21 @@ mod tests {
             |_| 600,
         );
 
-        // First as a library-wide master, with no session at all.
-        let first = import(
-            &h.state,
-            &path,
-            "master_dark.fits",
-            &MasterImport {
-                is_bias_subtracted: true,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+        let session = a_session(&h).await;
+        let first = import(&h.state, &path, "master_dark.fits", &dark_request(session))
+            .await
+            .unwrap();
         let Outcome::Imported { master_id, .. } = first else {
             panic!("expected an import, got {first:?}");
         };
 
-        let session = a_session(&h).await;
+        // Pointing at the same file again — the usual way this happens is a folder
+        // imported twice — costs one hash and changes nothing.
         let again = import(&h.state, &path, "master_dark.fits", &dark_request(session))
             .await
             .unwrap();
         assert!(
-            matches!(
-                again,
-                Outcome::Duplicate { master_id: id, attached_to_session: true, .. } if id == master_id
-            ),
+            matches!(again, Outcome::Duplicate { master_id: id, .. } if id == master_id),
             "{again:?}"
         );
         assert_eq!(
@@ -1090,6 +1551,7 @@ mod tests {
     #[test]
     fn scaling_requires_bias_subtraction() {
         let req = MasterImport {
+            session_id: Some(1),
             is_scalable: true,
             ..Default::default()
         };
@@ -1097,11 +1559,20 @@ mod tests {
         assert!(err.contains("pedestal"), "{err}");
 
         let ok = MasterImport {
+            session_id: Some(1),
             is_scalable: true,
             is_bias_subtracted: true,
             ..Default::default()
         };
         assert!(ok.validate().is_ok());
+    }
+
+    /// A master with no session is matched to nothing, so it is refused at the
+    /// door rather than filed as a file that silently never calibrates anything.
+    #[test]
+    fn an_import_without_a_session_is_refused() {
+        let err = MasterImport::default().validate().unwrap_err().to_string();
+        assert!(err.contains("belong to a session"), "{err}");
     }
 
     #[test]

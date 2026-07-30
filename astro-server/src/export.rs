@@ -4,10 +4,13 @@
 //! [`crate::library`]), so exporting one is mostly a question of naming the files
 //! it owns and streaming them out. Two things make it more than a `zip -r`:
 //!
-//! - **Masters live outside the session tree.** `data/masters/` is shared, so a
-//!   recursive zip of `data/sessions/<id>/` would produce an archive whose flats
-//!   are missing exactly when they matter. The database knows which masters the
-//!   session owns; this module asks it.
+//! - **The masters come from the database, not from a walk.** They live inside the
+//!   session tree now — they are session-owned since `0011`, and before that they
+//!   were shared out in `data/masters/`, which is why a recursive zip used to
+//!   produce an archive whose flats were missing exactly when they mattered. The
+//!   list is still taken from the rows, so a retired or externally-imported master
+//!   is included with its provenance rather than by whatever happens to be on
+//!   disk.
 //! - **The database holds what the tree cannot say.** Site, Bortle, seeing, which
 //!   train shot what, why a frame was rejected — none of it is in the FITS files.
 //!   `manifest.json` carries the rows themselves, so the archive stays readable
@@ -245,6 +248,10 @@ pub async fn plan(state: &AppState, session_id: i64, opts: Options) -> ApiResult
     // folder in the archive. The tree is how a night is legible without a
     // database, so it is worth preserving exactly.
     let session_prefix = format!("data/sessions/{session_id}/");
+    // Masters live inside the session too since `0011`, in its own `masters/`
+    // subtree, so the prefix to strip is that subtree — otherwise the tail would
+    // be `masters/dark/…` under a `masters/` folder.
+    let master_prefix = format!("{session_prefix}masters/");
     let calibrated_prefix = format!("data/calibrated/sessions/{session_id}/");
 
     let mut frames = Vec::new();
@@ -289,7 +296,7 @@ pub async fn plan(state: &AppState, session_id: i64, opts: Options) -> ApiResult
         match resolve(
             state,
             &library_path,
-            &place(&stem, "masters", &library_path, "data/masters/"),
+            &place(&stem, "masters", &library_path, &master_prefix),
             &mut taken,
         )
         .await

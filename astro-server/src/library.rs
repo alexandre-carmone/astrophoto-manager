@@ -15,8 +15,8 @@
 //!     │   ├── flats/<train>/<filter>/…
 //!     │   ├── darkflats/<train>/<filter>/…
 //!     │   ├── darks/<camera>/<sig>/<exp>s[_<temp>C]/…
-//!     │   └── bias/<camera>/<sig>/…
-//!     ├── masters/{dark,bias,flat,darkflat}/<camera-or-train>/…
+//!     │   ├── bias/<camera>/<sig>/…
+//!     │   └── masters/{dark,bias,flat,darkflat}/<camera-or-train>/…
 //!     └── calibrated/sessions/<id>/lights/<target>/p<NN>/<train>/<filter>/…
 //! ```
 //!
@@ -34,8 +34,13 @@
 //! that relocates a frame is being reassigned to a different session, which is
 //! genuinely a different place for it to live.
 //!
-//! Masters are the exception, and stay in `masters/`: one master dark is built
-//! from, and used by, many sessions, so it belongs to none of them.
+//! Masters are no longer the exception they were. They used to live in a shared
+//! `data/masters/` tree because one master dark was built from, and used by, many
+//! sessions — but calibration is session-owned since migration `0011`, so a
+//! master belongs to exactly the session it was built in and is filed inside it.
+//! Another session that wants it gets a *copy*, which is its own file under its
+//! own session. That is what makes a session directory the complete unit this
+//! layout claims it is.
 //!
 //! `calibrated/` mirrors the session tree one level down rather than
 //! interleaving derived files with originals. Two reasons: the original FITS is
@@ -154,8 +159,21 @@ pub fn session_dir(p: &PathParts) -> String {
     }
 }
 
-/// Where a master calibration file is filed.
+/// Where a master calibration file is filed: inside the session that owns it.
+///
+/// Masters used to be the one exception to "everything lives under its session",
+/// because one master dark was built from and used by many nights and so belonged
+/// to none of them. Since `0011` that is no longer true — a master serves the
+/// session it was built in, and another session gets its own *copy* — so the
+/// exception is gone and a session directory is now genuinely everything that
+/// session owns, masters included. Exporting, archiving or handing over a night
+/// needs no special case for them.
+///
+/// `session_id` is `None` only for a pre-migration master whose session could not
+/// be recovered. Those go to an `unassigned/` bucket rather than panicking or
+/// colliding, the same choice [`session_dir`] makes for frames.
 pub fn master_path(
+    session_id: Option<i64>,
     master_type: astro_core::model::CalibRole,
     camera_or_train: &str,
     detail: &str,
@@ -163,6 +181,11 @@ pub fn master_path(
 ) -> PathBuf {
     let hash8 = &content_hash[..8.min(content_hash.len())];
     PathBuf::from("data")
+        .join("sessions")
+        .join(match session_id {
+            Some(id) => id.to_string(),
+            None => "unassigned".to_string(),
+        })
         .join("masters")
         .join(master_type.as_str())
         .join(slug(camera_or_train))
@@ -584,9 +607,10 @@ mod tests {
     }
 
     #[test]
-    fn master_paths_group_by_type_and_camera() {
+    fn masters_live_inside_the_session_that_owns_them() {
         let hash = "abcdef0123456789".repeat(4);
         let p = master_path(
+            Some(12),
             astro_core::model::CalibRole::Dark,
             "ZWO ASI2600MM Pro",
             "300s -10C",
@@ -594,7 +618,21 @@ mod tests {
         );
         assert_eq!(
             p.to_str().unwrap(),
-            "data/masters/dark/zwo-asi2600mm-pro/master_dark_300s-10c_abcdef01.fits"
+            "data/sessions/12/masters/dark/zwo-asi2600mm-pro/master_dark_300s-10c_abcdef01.fits"
+        );
+
+        // Only a pre-migration master reaches this branch; it must still produce a
+        // path rather than panic.
+        let orphan = master_path(
+            None,
+            astro_core::model::CalibRole::Bias,
+            "ZWO ASI2600MM Pro",
+            "b1x1",
+            &hash,
+        );
+        assert!(
+            orphan.starts_with("data/sessions/unassigned/masters"),
+            "{orphan:?}"
         );
     }
 

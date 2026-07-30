@@ -122,9 +122,11 @@ pub struct CalibClass {
     /// Julian-day-style decimal days, so age arithmetic is a subtraction.
     pub obs_day: f64,
     pub rotation_deg: Option<f64>,
-    /// The discriminator for dark reuse. A cooled camera holds a setpoint, so
-    /// its darks are reusable across nights; an uncooled one tracks ambient and
-    /// its darks are only valid for the session they were shot in.
+    /// Which temperature a dark is matched on. A cooled camera holds a commanded
+    /// setpoint, so its darks are compared on `SET-TEMP` and carry an age limit;
+    /// an uncooled one tracks ambient, so the measured `CCD-TEMP` is all there is
+    /// to compare. It no longer decides *reuse* — [`check_session`] refuses
+    /// another session's darks either way.
     pub camera_is_cooled: bool,
     pub camera_has_amp_glow: bool,
     /// Per-camera override of the global dark age limit.
@@ -254,8 +256,11 @@ pub struct MatchConfig {
     /// Acceptable flat exposure level, as a fraction of full well.
     pub flat_level_min_frac: f64,
     pub flat_level_max_frac: f64,
-    /// Allow a cooled camera's darks from another session. Off by default.
-    pub allow_cross_session_uncooled_darks: bool,
+    /// Turn the session gate into a penalty, letting one session's calibration
+    /// serve another's lights. Off by default, and deliberately not exposed in
+    /// the UI: the sanctioned way to use another night's master is to copy it
+    /// into the session that needs it. See [`check_session`].
+    pub allow_cross_session_reuse: bool,
 }
 
 impl Default for MatchConfig {
@@ -272,7 +277,7 @@ impl Default for MatchConfig {
             flat_rotation_tolerance_deg: 2.0,
             flat_level_min_frac: 0.25,
             flat_level_max_frac: 0.70,
-            allow_cross_session_uncooled_darks: false,
+            allow_cross_session_reuse: false,
         }
     }
 }
@@ -311,8 +316,11 @@ const RAW_GROUP_PENALTY: f64 = 8.0;
 /// definition and nearly temperature-independent, so the only hard requirement
 /// is an identical calibration signature. There is deliberately **no age limit**:
 /// a sensor's bias structure is stable for months to years.
-pub fn score_bias(class: &CalibClass, cand: &Candidate, _cfg: &MatchConfig) -> Eligibility {
+pub fn score_bias(class: &CalibClass, cand: &Candidate, cfg: &MatchConfig) -> Eligibility {
     let mut rules = Vec::new();
+    if let Err(e) = check_session(class, cand, cfg, &mut rules) {
+        return e;
+    }
     if let Err(e) = check_signature(class, cand, &mut rules) {
         return e;
     }
@@ -344,6 +352,9 @@ pub fn score_bias(class: &CalibClass, cand: &Candidate, _cfg: &MatchConfig) -> E
 /// Reusing a summer dark on a winter light would over-subtract badly.
 pub fn score_dark(class: &CalibClass, cand: &Candidate, cfg: &MatchConfig) -> Eligibility {
     let mut rules = Vec::new();
+    if let Err(e) = check_session(class, cand, cfg, &mut rules) {
+        return e;
+    }
     if let Err(e) = check_signature(class, cand, &mut rules) {
         return e;
     }
@@ -432,22 +443,11 @@ pub fn score_dark(class: &CalibClass, cand: &Candidate, cfg: &MatchConfig) -> El
             rules.push(Rule::with_delta("age", age, rate * age));
         }
     } else {
-        // Uncooled: session-local. The data model already enforces this by
-        // stamping session_id onto uncooled dark groups, but the rule is
-        // restated here so the matcher is correct on its own and can explain
-        // itself.
-        if !cfg.allow_cross_session_uncooled_darks {
-            match (class.session_id, cand.session_id) {
-                (Some(a), Some(b)) if a == b => {}
-                _ => {
-                    return Eligibility::reject(
-                        "session",
-                        "this camera is not cooled, so its darks are only valid within the session they were shot in",
-                    );
-                }
-            }
-        }
-
+        // Uncooled darks used to need a session check of their own here. They no
+        // longer do: [`check_session`] has already refused anything from another
+        // night, for every role. What is left is the temperature comparison,
+        // which for an uncooled camera is the measured sensor temperature rather
+        // than a setpoint it does not have.
         if let (Some(a), Some(b)) = (class.ccd_temp_c, cand.ccd_temp_c) {
             let d = (a - b).abs();
             if d > cfg.uncooled_temp_tolerance_c {
@@ -485,6 +485,9 @@ pub fn score_flat(
     events: &[TrainEvent],
 ) -> Eligibility {
     let mut rules = Vec::new();
+    if let Err(e) = check_session(class, cand, cfg, &mut rules) {
+        return e;
+    }
     if let Err(e) = check_signature(class, cand, &mut rules) {
         return e;
     }
@@ -597,16 +600,9 @@ pub fn score_flat(
         }
     }
 
-    // Same-session flats cost nothing; direction does not matter, since flats
+    // A flat from another session is refused by [`check_session`] rather than
+    // penalised here, and within the session direction does not matter: flats
     // shot at dawn after a night's lights are exactly as good as dusk flats.
-    match (class.session_id, cand.session_id) {
-        (Some(a), Some(b)) if a == b => {}
-        _ => rules.push(Rule::with_delta(
-            "different_session",
-            age,
-            10.0 + 1.5 * age,
-        )),
-    }
 
     // ── Exposure level sanity ────────────────────────────────────────────────
     if let (Some(level), Some(full_well)) = (cand.mean_level_adu, cand.full_well_adu) {
@@ -719,6 +715,56 @@ fn age_of(class: &CalibClass, s: &ScoredCandidate) -> f64 {
 /// A cropped light can legitimately use a full-frame calibration frame, but only
 /// if we know *where* the crop sits — otherwise we would be subtracting the
 /// wrong pixels, which is worse than subtracting nothing.
+/// Session locality: a calibration frame serves the session it was shot in, and
+/// no other.
+///
+/// This is a hard gate for every role, checked before any physics. The library is
+/// session-owned — each night's bias, darks and flats belong to that night, and
+/// the way to use one night's master for another night is to **copy** it into
+/// that session, which gives the second session its own master with its own
+/// provenance. So a candidate from elsewhere is not scored, it is refused; there
+/// is no penalty large enough to express "this is somebody else's frame".
+///
+/// A candidate with no session at all is refused for the same reason: after the
+/// `0011` migration nothing in the pipeline produces one, so it is either a
+/// pre-migration leftover or a master whose session was deleted, and in both
+/// cases guessing that it belongs here is worse than saying it does not.
+///
+/// [`MatchConfig::allow_cross_session_reuse`] turns the gate into a penalty
+/// instead, for a library that would rather keep the old sharing behaviour. It is
+/// off by default and nothing in the UI sets it.
+fn check_session(
+    class: &CalibClass,
+    cand: &Candidate,
+    cfg: &MatchConfig,
+    rules: &mut Vec<Rule>,
+) -> Result<(), Eligibility> {
+    if let (Some(a), Some(b)) = (class.session_id, cand.session_id) {
+        if a == b {
+            return Ok(());
+        }
+    }
+    if !cfg.allow_cross_session_reuse {
+        return Err(Eligibility::reject(
+            "session",
+            match cand.session_id {
+                Some(_) => "this belongs to another session — copy it into this session to use it",
+                None => "this belongs to no session, so nothing can be calibrated with it",
+            },
+        ));
+    }
+    // Sharing was explicitly re-enabled: cost it by how far apart the nights are,
+    // which is the only thing that makes one night's calibration less like
+    // another's.
+    let age = (class.obs_day - cand.obs_day).abs();
+    rules.push(Rule::with_delta(
+        "different_session",
+        age,
+        10.0 + 1.5 * age,
+    ));
+    Ok(())
+}
+
 fn check_signature(
     class: &CalibClass,
     cand: &Candidate,
@@ -989,15 +1035,50 @@ mod tests {
 
     // ── Dark: the cooled/uncooled rule ───────────────────────────────────────
 
+    /// A cooled camera's darks used to be reusable across nights — that was the
+    /// dark library. The library is session-owned now, so the same setpoint on a
+    /// different night is refused, and the rejection has to say what to do about
+    /// it rather than just "no".
     #[test]
-    fn a_cooled_camera_reuses_darks_across_sessions() {
-        // The whole point of a dark library: same setpoint, different night.
+    fn a_cooled_dark_from_another_session_is_refused_and_says_how_to_use_it() {
         let class = cooled_class();
         let mut c = candidate();
         c.session_id = Some(999);
         c.obs_day = 1000.0 - 60.0;
         let e = score_dark(&class, &c, &MatchConfig::default());
-        assert!(e.is_eligible(), "{}", why(&e));
+        assert!(!e.is_eligible(), "{}", why(&e));
+        assert!(why(&e).contains("copy it into this session"), "{}", why(&e));
+    }
+
+    /// The gate is not about cooling, exposure or age: it applies to every role,
+    /// so a bias and a flat from another session are refused on the same grounds
+    /// as a dark.
+    #[test]
+    fn every_role_refuses_a_candidate_from_another_session() {
+        let class = cooled_class();
+        let mut c = candidate();
+        c.session_id = Some(999);
+        let cfg = MatchConfig::default();
+        for e in [
+            score_bias(&class, &c, &cfg),
+            score_dark(&class, &c, &cfg),
+            score_flat(&class, &c, &cfg, &[]),
+        ] {
+            assert!(!e.is_eligible(), "{}", why(&e));
+            assert!(why(&e).contains("another session"), "{}", why(&e));
+        }
+    }
+
+    /// A candidate with no session at all is the pre-migration leftover, or a
+    /// master whose session was deleted. Refused rather than treated as global.
+    #[test]
+    fn a_candidate_belonging_to_no_session_is_refused() {
+        let class = cooled_class();
+        let mut c = candidate();
+        c.session_id = None;
+        let e = score_dark(&class, &c, &MatchConfig::default());
+        assert!(!e.is_eligible());
+        assert!(why(&e).contains("no session"), "{}", why(&e));
     }
 
     #[test]
@@ -1040,7 +1121,8 @@ mod tests {
     #[test]
     fn an_uncooled_dark_from_another_session_is_rejected() {
         // This is the rule that stops a July dark being subtracted from a
-        // January light on a camera with no cooler.
+        // January light on a camera with no cooler. It is now the same rule that
+        // applies to a cooled camera, so the reason no longer mentions cooling.
         let mut class = cooled_class();
         class.camera_is_cooled = false;
         let mut c = candidate();
@@ -1048,7 +1130,7 @@ mod tests {
 
         let e = score_dark(&class, &c, &MatchConfig::default());
         assert!(!e.is_eligible());
-        assert!(why(&e).contains("not cooled"), "{}", why(&e));
+        assert!(why(&e).contains("another session"), "{}", why(&e));
     }
 
     #[test]
@@ -1081,7 +1163,7 @@ mod tests {
         let mut c = candidate();
         c.session_id = Some(999);
         let cfg = MatchConfig {
-            allow_cross_session_uncooled_darks: true,
+            allow_cross_session_reuse: true,
             ..Default::default()
         };
         assert!(score_dark(&class, &c, &cfg).is_eligible());
@@ -1174,7 +1256,6 @@ mod tests {
         let class = cooled_class();
         let mut c = candidate();
         c.obs_day = 995.0;
-        c.session_id = Some(11);
         let events = vec![TrainEvent {
             optical_train_id: 1,
             occurred_day: 997.0,
@@ -1190,7 +1271,6 @@ mod tests {
         let class = cooled_class();
         let mut c = candidate();
         c.obs_day = 995.0;
-        c.session_id = Some(11);
         let events = vec![
             TrainEvent {
                 optical_train_id: 1,
@@ -1246,8 +1326,9 @@ mod tests {
     fn an_old_flat_is_rejected_unless_a_validity_window_says_otherwise() {
         let class = cooled_class();
         let mut c = candidate();
+        // Age within the session, not a flat from another one: cross-session is a
+        // refusal now, and would mask the age rule this test is about.
         c.obs_day = 1000.0 - 30.0;
-        c.session_id = Some(11);
         assert!(!score_flat(&class, &c, &MatchConfig::default(), &[]).is_eligible());
 
         c.valid_from_day = Some(900.0);

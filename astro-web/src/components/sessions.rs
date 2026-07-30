@@ -30,6 +30,7 @@ use leptos::prelude::*;
 use serde_json::{Value, json};
 
 use crate::api;
+use crate::components::calibration::{CalibrateForm, StackForm};
 use crate::components::common::{Field, Load, ProgressPanel, bump_revision, fetch_into, follow_job};
 use crate::components::fields::SessionFields;
 
@@ -382,6 +383,7 @@ fn SessionDetail(id: i64, selected: RwSignal<Option<i64>>) -> impl IntoView {
                         <SessionHeader id=id session=s.clone() />
                         <AddFrames session_id=id session=s.clone() />
                         <SessionMasters session_id=id session=s />
+                        <BuildMastersPanel session_id=id />
                         <SessionFields session_id=id />
                         <SessionFrames session_id=id />
                         <ExportPanel session_id=id />
@@ -1226,6 +1228,18 @@ fn SessionMasters(session_id: i64, session: Value) -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let results = RwSignal::new(Vec::<Value>::new());
     let show_form = RwSignal::new(false);
+    // Fetched once for the whole panel rather than per card: the session list is
+    // the destination picker for every master here, and every master in the
+    // library is a candidate to copy in.
+    let sessions = RwSignal::new(Load::<Vec<Value>>::Idle);
+    let library_masters = RwSignal::new(Load::<Vec<Value>>::Idle);
+    let show_copy_in = RwSignal::new(false);
+    let revision = use_context::<RwSignal<u32>>().unwrap_or_else(|| RwSignal::new(0));
+    Effect::new(move |_| {
+        revision.get();
+        fetch_into(sessions, "/api/sessions".to_string());
+        fetch_into(library_masters, "/api/calibration/masters".to_string());
+    });
 
     let masters: Vec<Value> = session
         .get("masters")
@@ -1309,14 +1323,23 @@ fn SessionMasters(session_id: i64, session: Value) -> impl IntoView {
         });
     };
 
-    let detach = move |id: i64| {
+    // Copying, in both directions. A master belongs to one session and cannot be
+    // moved out of it — the file lives inside the session's directory and the
+    // matcher only ever offers it to that session's lights — so "use this
+    // elsewhere" means giving the other session its own copy, and "use somebody
+    // else's here" is the same operation seen from the other end.
+    let copy_to = move |master_id: i64, target: i64| {
         error.set(None);
+        busy.set(true);
         leptos::task::spawn_local(async move {
-            // A negative id detaches. The master and its file stay: it becomes a
-            // library-wide master again, which is what a reusable dark library
-            // wants, and is not the same as deleting it.
-            let body = json!({ "session_id": -1 });
-            match api::patch_json::<Value>(&format!("/api/calibration/masters/{id}"), &body).await {
+            let body = json!({ "session_id": target });
+            let done = api::post_json::<Value>(
+                &format!("/api/calibration/masters/{master_id}/copy"),
+                &body,
+            )
+            .await;
+            busy.set(false);
+            match done {
                 Ok(_) => bump_revision(),
                 Err(e) => error.set(Some(e)),
             }
@@ -1332,10 +1355,21 @@ fn SessionMasters(session_id: i64, session: Value) -> impl IntoView {
                      older season. They calibrate this session's lights exactly like a master \
                      built here would."
                 </p>
+                <button class="btn shrink-0" on:click=move |_| show_copy_in.update(|v| *v = !*v)>
+                    {move || if show_copy_in.get() { "Cancel" } else { "Copy one in" }}
+                </button>
                 <button class="btn shrink-0" on:click=move |_| show_form.update(|v| *v = !*v)>
                     {move || if show_form.get() { "Cancel" } else { "Add a master" }}
                 </button>
             </div>
+
+            {move || show_copy_in.get().then(|| view! {
+                <CopyInPanel
+                    this_session=session_id
+                    masters=library_masters
+                    on_copy=move |master_id| copy_to(master_id, session_id)
+                />
+            })}
 
             {move || error.get().map(|e| view! {
                 <div class="text-sm text-state-err">{e}</div>
@@ -1536,8 +1570,9 @@ fn SessionMasters(session_id: i64, session: Value) -> impl IntoView {
             {if !has_any {
                 view! {
                     <div class="text-sm text-text-faint">
-                        "None yet. This session's lights will be calibrated with whatever the \
-                         matcher finds elsewhere in the library."
+                        "None yet. Calibration is session-owned, so this session's lights are \
+                         calibrated with its own sets and masters only — build them below, or \
+                         copy another session's master in."
                     </div>
                 }.into_any()
             } else {
@@ -1557,6 +1592,7 @@ fn SessionMasters(session_id: i64, session: Value) -> impl IntoView {
                             let train = api::opt_s(m, "train_name");
                             let bias_subtracted = api::b(m, "is_bias_subtracted");
                             let scalable = api::b(m, "is_scalable");
+                            let copied_from = api::i(m, "copied_from_master_id");
 
                             view! {
                                 <div class=format!("panel p-sp-3 {}",
@@ -1598,6 +1634,13 @@ fn SessionMasters(session_id: i64, session: Value) -> impl IntoView {
                                         {retired.then(|| view! {
                                             <span class="badge text-state-warn">"retired"</span>
                                         })}
+                                        // Provenance worth seeing at a glance: the
+                                        // pixels were built for another night.
+                                        {copied_from.map(|src| view! {
+                                            <span class="badge" title="copied from another session's master">
+                                                "copy of #"{src}
+                                            </span>
+                                        })}
                                     </div>
 
                                     <div class="mt-sp-2 text-xs text-text-muted">
@@ -1612,12 +1655,12 @@ fn SessionMasters(session_id: i64, session: Value) -> impl IntoView {
                                     <div class="mt-sp-3 flex items-center gap-sp-2">
                                         <a class="btn" href=format!("/api/calibration/masters/{id}/file")
                                            download=true>"Download"</a>
-                                        <button
-                                            class="btn ml-auto"
-                                            title="keep the master in the library, but stop it \
-                                                   belonging to this session"
-                                            on:click=move |_| detach(id)
-                                        >"Remove from session"</button>
+                                        <CopyToSession
+                                            master_id=id
+                                            this_session=session_id
+                                            sessions=sessions
+                                            on_copy=copy_to
+                                        />
                                     </div>
                                 </div>
                             }
@@ -1637,6 +1680,193 @@ fn SessionMasters(session_id: i64, session: Value) -> impl IntoView {
 /// The size is fetched before the button is offered rather than after it is
 /// pressed. A session is routinely tens of gigabytes, and "142 files · 8.4 GiB"
 /// is the difference between a decision and a surprise.
+/// One line naming a session, for a picker: its name, or its night, or its id.
+fn session_label(s: &Value) -> String {
+    let id = api::i(s, "id").unwrap_or(0);
+    match (api::opt_s(s, "name"), api::opt_s(s, "night_of")) {
+        (Some(name), Some(night)) => format!("{name} · {night}"),
+        (Some(name), None) => name,
+        (None, Some(night)) => night,
+        (None, None) => format!("session #{id}"),
+    }
+}
+
+/// Copy this master into another session.
+///
+/// A select rather than a "move" button, because there is nothing to move: the
+/// master stays here and the chosen session gets its own file. One change of the
+/// select does it, and the select resets — a copy is additive and undone by
+/// deleting it, so a confirmation step would cost more than the mistake.
+#[component]
+fn CopyToSession<F>(
+    master_id: i64,
+    this_session: i64,
+    sessions: RwSignal<Load<Vec<Value>>>,
+    on_copy: F,
+) -> impl IntoView
+where
+    F: Fn(i64, i64) + Copy + Send + Sync + 'static,
+{
+    let choice = RwSignal::new(String::new());
+    view! {
+        <select
+            class="input ml-auto max-w-[190px]"
+            title="give another session its own copy of this master"
+            prop:value=move || choice.get()
+            on:change=move |ev| {
+                let value = event_target_value(&ev);
+                if let Ok(target) = value.parse::<i64>() {
+                    on_copy(master_id, target);
+                }
+                // Back to the prompt: the select is an action, not a setting.
+                choice.set(String::new());
+            }
+        >
+            <option value="">"Copy to session…"</option>
+            {move || sessions.get().ready().map(|list| {
+                list.iter()
+                    .filter(|s| api::i(s, "id") != Some(this_session))
+                    .map(|s| view! {
+                        <option value=api::i(s, "id").unwrap_or(0).to_string()>
+                            {session_label(s)}
+                        </option>
+                    })
+                    .collect_view()
+            })}
+        </select>
+    }
+}
+
+/// Pick a master from another session and copy it here.
+///
+/// The other end of [`CopyToSession`], and the one people reach for: you are
+/// looking at tonight's session, you never shot bias, and last month's master bias
+/// is right there. What arrives is a copy — a file of this session's own, with the
+/// source master recorded in its header — because a master serves one session and
+/// the matcher refuses everybody else's.
+#[component]
+fn CopyInPanel<F>(
+    this_session: i64,
+    masters: RwSignal<Load<Vec<Value>>>,
+    on_copy: F,
+) -> impl IntoView
+where
+    F: Fn(i64) + Copy + Send + Sync + 'static,
+{
+    view! {
+        <div class="border border-border-base rounded-lg p-sp-4 space-y-sp-2">
+            <p class="text-xs text-text-faint">
+                "Masters owned by other sessions. Copying one gives this session its own \
+                 file with the same pixels — the original stays where it is, and the copy \
+                 records which master it came from."
+            </p>
+            {move || match masters.get() {
+                Load::Ready(list) => {
+                    let others: Vec<Value> = list
+                        .into_iter()
+                        .filter(|m| {
+                            api::i(m, "session_id") != Some(this_session)
+                                && !api::b(m, "is_retired")
+                        })
+                        .collect();
+                    if others.is_empty() {
+                        return view! {
+                            <div class="text-sm text-text-faint">
+                                "No other session has a master to copy."
+                            </div>
+                        }.into_any();
+                    }
+                    view! {
+                        <div class="space-y-sp-1 max-h-[280px] overflow-y-auto">
+                            {others.iter().map(|m| {
+                                let id = api::i(m, "id").unwrap_or(0);
+                                let kind = api::s(m, "master_type");
+                                let owner = api::opt_s(m, "session_name")
+                                    .or_else(|| api::opt_s(m, "session_night"))
+                                    .or_else(|| api::i(m, "session_id").map(|i| format!("session #{i}")))
+                                    .unwrap_or_else(|| "no session".to_string());
+                                let summary = master_summary(m);
+                                let name = api::opt_s(m, "name");
+                                view! {
+                                    <div class="flex items-center gap-sp-2 text-sm">
+                                        <span class="badge text-accent shrink-0">{kind.clone()}</span>
+                                        <span class="text-text-dim truncate">
+                                            {name.unwrap_or_else(|| format!("Master {kind}"))}
+                                        </span>
+                                        <span class="text-xs text-text-faint truncate flex-1">
+                                            {summary}" · "{owner}
+                                        </span>
+                                        <button class="btn shrink-0"
+                                                on:click=move |_| on_copy(id)>"Copy here"</button>
+                                    </div>
+                                }
+                            }).collect_view()}
+                        </div>
+                    }.into_any()
+                }
+                Load::Failed(e) => view! {
+                    <div class="text-sm text-state-err">{e}</div>
+                }.into_any(),
+                _ => view! {
+                    <div class="text-sm text-text-faint">"Loading…"</div>
+                }.into_any(),
+            }}
+        </div>
+    }
+}
+
+/// The two steps that turn a night's files into calibrated lights, without
+/// leaving the session: build its masters, then apply them.
+///
+/// Both forms are the Calibration tab's, reused rather than reimplemented — the
+/// parameters are what decide what a master *is* and what calibration does to a
+/// light, and a second copy of them would drift. All this panel changes is the
+/// scope: this session's calibration sets, and this session's lights.
+///
+/// They sit side by side in the order they are done, because the second only
+/// works after the first. Stacking re-runs the matcher when it finishes, so by
+/// the time a build reports "done" the lights already know which masters they
+/// have, and the calibrate form's plan — *"42 of 60 lights ready"* — updates on
+/// its own.
+///
+/// Collapsed until asked for: they are tall forms, and most visits to a session
+/// are not building anything.
+#[component]
+fn BuildMastersPanel(session_id: i64) -> impl IntoView {
+    let open = RwSignal::new(false);
+    // The tab's per-group "Stack" preselection has no meaning here; the scope is
+    // always the session. The signal exists only to satisfy the shared form.
+    let no_group = RwSignal::new(None::<i64>);
+
+    view! {
+        <section class="space-y-sp-3">
+            {move || (!open.get()).then(|| view! {
+                <div class="panel p-sp-4 flex items-baseline gap-sp-3">
+                    <h2 class="section-title">"Build & calibrate"</h2>
+                    <p class="text-xs text-text-faint flex-1">
+                        "Stack this session's bias, darks and flats into masters, then apply \
+                         them to its lights — with the usual combine, rejection, scaling and \
+                         cosmetic settings."
+                    </p>
+                    <button class="btn btn--primary shrink-0" on:click=move |_| open.set(true)>
+                        "Build & calibrate"
+                    </button>
+                </div>
+            })}
+            {move || open.get().then(|| view! {
+                <>
+                    <div class="grid gap-sp-4"
+                         style="grid-template-columns: repeat(auto-fit, minmax(420px, 1fr))">
+                        <StackForm preselected_group=no_group session_id=session_id />
+                        <CalibrateForm session_id=session_id />
+                    </div>
+                    <button class="btn" on:click=move |_| open.set(false)>"Hide"</button>
+                </>
+            })}
+        </section>
+    }
+}
+
 #[component]
 fn ExportPanel(session_id: i64) -> impl IntoView {
     let masters = RwSignal::new(true);

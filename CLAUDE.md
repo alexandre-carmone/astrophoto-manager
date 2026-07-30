@@ -56,8 +56,8 @@ far the largest module) → `resolve.rs` (lookup-or-create camera/train/session/
 target/panel) → `library.rs` (where the file goes) → `matcher.rs` (feeds
 `astro_core::calibration` candidates and persists verdicts) → `stackjob.rs`
 (groups → masters), `calibratejob.rs` (masters → calibrated lights),
-`masterimport.rs` (externally-built masters, the other door into
-`calibration_masters`). Sideways: `solver.rs` (ASTAP), `catalog.rs` +
+`masterimport.rs` (externally-built masters and session-to-session copies, the
+other door into `calibration_masters`). Sideways: `solver.rs` (ASTAP), `catalog.rs` +
 `identify.rs` (field suggestions), `export.rs` (streamed session zip),
 `trash.rs`, `frameset.rs` (mmap-backed `FrameSource` for the stacker).
 
@@ -78,6 +78,15 @@ are accurate and are the fastest way in — read the header before the code.
 - **One writer.** `Db` holds two pools: `read` (8 connections) and `write`
   (exactly 1). Never hold a write transaction across pixel work or file IO — the
   single writer connection blocks the whole process.
+- **Calibration is session-owned (migration `0011`).** Every `calibration_groups`
+  row and every `calibration_masters` row carries a `session_id`, and three places
+  have to keep agreeing about it: `ingest::upsert_calibration_group` stamps it,
+  `astro_core::calibration::check_session` refuses a candidate from another session
+  for every role, and `library::master_path` files the file inside that session's
+  directory. Reuse across sessions is `masterimport::copy_into_session` — a real
+  file with `SESSION`/`MSTRCOPY`/`COPYHASH` stamped into its header via
+  `fits::restamp_header` — never a shared row, and `matcher::assign_manual` refuses
+  a cross-session pin so the rule cannot be clicked away.
 - **`content_hash` is the identity.** `library::frame_path` and
   `library::thumb_path` both derive from it, so no code may modify a FITS file in
   place (this is why the solver writes a sidecar and calibration writes to a

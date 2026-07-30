@@ -80,6 +80,7 @@ pub fn router() -> Router<AppState> {
             axum::routing::patch(patch_master).delete(delete_master),
         )
         .route("/api/calibration/masters/:id/file", get(master_file))
+        .route("/api/calibration/masters/:id/copy", post(copy_master))
         .route("/api/calibrate", post(start_calibrate))
         .route("/api/calibrate/preview", post(preview_calibrate))
         .route("/api/calibrated", get(list_calibrated))
@@ -782,7 +783,7 @@ async fn get_session(State(state): State<AppState>, Path(id): Path<i64>) -> ApiR
         "SELECT m.id, m.master_type, m.name, m.built_by, m.exposure_s, m.set_temp_c,
                 m.bin_x, m.bin_y, m.source_frame_count, m.is_bias_subtracted,
                 m.is_scalable, m.is_retired, m.content_hash, m.created_at,
-                m.obs_start_utc, m.width_px, m.height_px,
+                m.obs_start_utc, m.width_px, m.height_px, m.copied_from_master_id,
                 c.name AS camera_name, f.name AS filter_name, t.name AS train_name,
                 (SELECT COUNT(*) FROM calibrated_frame_masters cm
                   WHERE cm.master_id = m.id) AS used_by_count
@@ -1408,7 +1409,8 @@ async fn list_calibration_groups(
 ) -> ApiResult<Json<Vec<Value>>> {
     let rows = sqlx::query(
         "SELECT g.*, c.name AS camera_name, c.is_cooled,
-                fi.name AS filter_name, ot.name AS train_name, s.night_of,
+                fi.name AS filter_name, ot.name AS train_name,
+                s.night_of, s.name AS session_name,
                 (SELECT COUNT(*) FROM calibration_assignments a WHERE a.group_id = g.id) AS used_by
          FROM calibration_groups g
          JOIN cameras c ON c.id = g.camera_id
@@ -1875,6 +1877,10 @@ async fn preview_stack(
 async fn list_masters(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
     let rows = sqlx::query(
         "SELECT m.*, c.name AS camera_name, f.name AS filter_name, t.name AS train_name,
+                -- Who owns it, in words. Masters are session-owned since `0011`, so
+                -- this is the first thing a list of them has to say: the same
+                -- master dark is useful to another night only as a copy.
+                se.name AS session_name, se.night_of AS session_night,
                 (SELECT COUNT(*) FROM master_source_frames s WHERE s.master_id = m.id)
                   AS live_source_frames,
                 (SELECT COUNT(*) FROM calibrated_frame_masters cm
@@ -1883,6 +1889,7 @@ async fn list_masters(State(state): State<AppState>) -> ApiResult<Json<Vec<Value
          JOIN      cameras        c ON c.id = m.camera_id
          LEFT JOIN filters        f ON f.id = m.filter_id
          LEFT JOIN optical_trains t ON t.id = m.optical_train_id
+         LEFT JOIN sessions       se ON se.id = m.session_id
          ORDER BY m.is_retired, m.master_type, m.created_at DESC",
     )
     .fetch_all(&state.db.read)
@@ -1895,12 +1902,12 @@ struct MasterPatch {
     name: Option<String>,
     notes: Option<String>,
     is_retired: Option<bool>,
-    /// Move the master into a session, or a negative id to detach it from every
-    /// session and make it a library-wide master again.
-    ///
-    /// A sentinel rather than a nullable field because `null` and "absent" are
-    /// the same value in a JSON patch, and the two mean opposite things here:
-    /// leave it alone, versus clear it.
+    /// Kept only to answer it properly. Calibration is session-owned since
+    /// `0011`: a master's session decides which lights it may serve *and* where
+    /// its file lives, so moving one is neither a metadata edit nor something
+    /// this endpoint should do quietly. `POST :id/copy` is the operation that
+    /// exists instead, and detaching — the old negative-id sentinel — would
+    /// produce a master the matcher refuses for every light.
     session_id: Option<i64>,
 }
 
@@ -1909,32 +1916,26 @@ async fn patch_master(
     Path(id): Path<i64>,
     Json(patch): Json<MasterPatch>,
 ) -> ApiResult<Json<Value>> {
-    if let Some(session_id) = patch.session_id.filter(|v| *v >= 0) {
-        let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM sessions WHERE id = ?")
-            .bind(session_id)
-            .fetch_optional(&state.db.read)
-            .await?;
-        if exists.is_none() {
-            return Err(ApiError::not_found("session"));
-        }
+    if patch.session_id.is_some() {
+        return Err(ApiError::Conflict(
+            "a master cannot be moved between sessions: its session decides which lights it \
+             may calibrate and which directory its file lives in. Copy it into the session \
+             that needs it instead — POST /api/calibration/masters/:id/copy — which leaves \
+             this one where it is and gives the other session its own file."
+                .into(),
+        ));
     }
 
     let row = sqlx::query(
         "UPDATE calibration_masters
             SET name       = COALESCE(?1, name),
                 notes      = COALESCE(?2, notes),
-                is_retired = COALESCE(?3, is_retired),
-                session_id = CASE
-                                WHEN ?4 IS NULL THEN session_id
-                                WHEN ?4 < 0     THEN NULL
-                                ELSE ?4
-                             END
-          WHERE id = ?5 RETURNING *",
+                is_retired = COALESCE(?3, is_retired)
+          WHERE id = ?4 RETURNING *",
     )
     .bind(patch.name)
     .bind(patch.notes)
     .bind(patch.is_retired.map(|v| v as i64))
-    .bind(patch.session_id)
     .bind(id)
     .fetch_optional(&state.db.write)
     .await?
@@ -2148,6 +2149,26 @@ async fn import_master_path(
     Ok(Json(
         json!({ "results": [master_result(&filename, outcome)] }),
     ))
+}
+
+/// Copy a master into another session, which is how one night's calibration is
+/// reused by another now that masters are session-owned.
+///
+/// Returns the new master, or the existing one when this copy had already been
+/// made — copying is idempotent, because the copy's bytes are a pure function of
+/// the source and the target session.
+async fn copy_master(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<masterimport::MasterCopy>,
+) -> ApiResult<Json<Value>> {
+    match masterimport::copy_into_session(&state, id, &req).await {
+        Ok(outcome) => Ok(Json(serde_json::to_value(outcome).map_err(anyhow::Error::from)?)),
+        // Everything this can refuse is a statement about the request — the
+        // master is retired, it is already in that session, the session is gone —
+        // so it belongs in front of the user rather than in a 500.
+        Err(e) => Err(ApiError::Conflict(e.to_string())),
+    }
 }
 
 async fn master_file(

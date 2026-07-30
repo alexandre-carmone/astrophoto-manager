@@ -979,6 +979,89 @@ fn format_float_value(v: f64) -> Result<String, FitsError> {
     })
 }
 
+/// Rewrite a FITS file's header with extra cards added, leaving the pixels
+/// untouched.
+///
+/// # Why bytes rather than a re-encode
+///
+/// The obvious way to produce a stamped copy of a master is to read its pixels,
+/// add the cards and call [`write_image`]. That is wrong in two ways that matter.
+/// It re-encodes the data unit — for a `BITPIX = 16` master with a `BZERO` that
+/// means a float round-trip and a re-quantization of somebody's calibration
+/// frame — and it can only re-emit the cards the caller thought to carry, so
+/// everything the original recorded about how it was built (`NCOMBINE`,
+/// `HISTORY`, the stacking parameters) quietly disappears.
+///
+/// So this works on the file as bytes. Every source card is copied verbatim from
+/// the original 80-column record, the data unit is appended unchanged, and the
+/// only thing that differs is the cards named in `extra` — which replace a source
+/// card of the same keyword if there is one, and are otherwise appended before
+/// `END`. Reserved structural keywords in `extra` are ignored, since changing
+/// `BITPIX` here would describe pixels that were not rewritten.
+///
+/// The result is deterministic: same input bytes and same `extra` give the same
+/// output bytes, which is what lets a copy be content-addressed like anything
+/// else this crate writes.
+pub fn restamp_header(
+    bytes: &[u8],
+    data_offset: usize,
+    extra: &[OutCard],
+) -> Result<Vec<u8>, FitsError> {
+    if data_offset > bytes.len() || data_offset % BLOCK_SIZE != 0 {
+        return Err(FitsError::TooShort(bytes.len()));
+    }
+
+    let replaced: Vec<String> = extra
+        .iter()
+        .map(|c| c.keyword.to_ascii_uppercase())
+        .filter(|k| !RESERVED_KEYWORDS.contains(&k.as_str()))
+        .collect();
+
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() + BLOCK_SIZE);
+    // A CONTINUE card carries the tail of the value above it, so dropping a
+    // replaced card has to drop its continuations too — otherwise the fragments
+    // reattach to whatever card ends up above them.
+    let mut dropping_continuations = false;
+    for card in bytes[..data_offset].chunks_exact(CARD_SIZE) {
+        let raw = String::from_utf8_lossy(card);
+        let keyword = raw[..8.min(raw.len())].trim().to_ascii_uppercase();
+        // END and the blank filler after it are re-emitted below, once the added
+        // cards are in.
+        if keyword == "END" {
+            break;
+        }
+        if keyword.is_empty() && raw.trim().is_empty() {
+            continue;
+        }
+        if keyword == "CONTINUE" && dropping_continuations {
+            continue;
+        }
+        dropping_continuations = replaced.iter().any(|k| *k == keyword);
+        if dropping_continuations {
+            continue;
+        }
+        out.extend_from_slice(card);
+    }
+
+    for card in extra {
+        let keyword = card.keyword.to_ascii_uppercase();
+        if RESERVED_KEYWORDS.contains(&keyword.as_str()) {
+            continue;
+        }
+        out.extend_from_slice(&format_card(card)?);
+    }
+
+    let mut end = [b' '; CARD_SIZE];
+    end[..3].copy_from_slice(b"END");
+    out.extend_from_slice(&end);
+    while out.len() % BLOCK_SIZE != 0 {
+        out.push(b' ');
+    }
+
+    out.extend_from_slice(&bytes[data_offset..]);
+    Ok(out)
+}
+
 /// Build the padded header blocks for a 2-D image HDU.
 ///
 /// `extra` is appended after the mandatory cards in the order given. Cards whose
@@ -1467,6 +1550,64 @@ mod tests {
         let (header, _) = round_trip(1, 1, &[0.0], SampleFormat::F32, &extra);
         assert_eq!(header.get_f64("TINY"), Some(1e-30));
         assert_eq!(header.get_f64("HUGE"), Some(1.5e300));
+    }
+
+    /// Stamping a header must keep the pixels bit-identical and keep every card
+    /// the source had — that is the whole difference between a copy and a
+    /// re-encode. And it must change the bytes, or a copy could never be filed
+    /// alongside its original under a UNIQUE content hash.
+    #[test]
+    fn restamping_a_header_adds_cards_without_touching_the_pixels() {
+        let mut cards = minimal_cards();
+        cards.push(("INSTRUME", "'ZWO ASI2600MM Pro'"));
+        cards.push(("NCOMBINE", "30"));
+        cards.push(("HISTORY", ""));
+        let pixels = [1.0f32, -2.5, 3.75, 4.0];
+        let (original, _) = write_image(
+            2,
+            2,
+            &pixels,
+            SampleFormat::F32,
+            &carry_cards(&parse_header(&build_header_blocks(&cards)).unwrap(), CARRY_ALWAYS)
+                .into_iter()
+                .chain([OutCard::int("NCOMBINE", 30)])
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let header = parse_header(&original).unwrap();
+
+        let stamped = restamp_header(
+            &original,
+            header.data_offset,
+            &[
+                OutCard::int("SESSION", 12),
+                OutCard::int("MSTRCOPY", 41),
+                // Replaces the source's own card rather than duplicating it.
+                OutCard::int("NCOMBINE", 99),
+                // Reserved: describes pixels that were not rewritten.
+                OutCard::int("BITPIX", 8),
+            ],
+        )
+        .unwrap();
+
+        let reparsed = parse_header(&stamped).unwrap();
+        assert_eq!(reparsed.get_i64("SESSION"), Some(12));
+        assert_eq!(reparsed.get_i64("MSTRCOPY"), Some(41));
+        assert_eq!(reparsed.get_i64("NCOMBINE"), Some(99));
+        assert_eq!(reparsed.get("INSTRUME"), Some("ZWO ASI2600MM Pro"));
+        assert_eq!(reparsed.get_i64("BITPIX"), Some(-32), "BITPIX was rewritten");
+        assert_eq!(
+            reparsed.cards.iter().filter(|c| c.keyword == "NCOMBINE").count(),
+            1,
+            "the replaced card was duplicated instead of replaced"
+        );
+
+        let image = read_image(&stamped, &reparsed).unwrap();
+        assert_eq!(image.data, pixels, "the pixels were re-encoded");
+        assert_ne!(
+            &original[..], &stamped[..],
+            "a stamped copy must differ in bytes, or it cannot be content-addressed apart"
+        );
     }
 
     #[test]

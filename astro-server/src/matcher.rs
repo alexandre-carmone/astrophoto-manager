@@ -129,6 +129,37 @@ pub async fn assign_manual(
         anyhow::bail!("specify exactly one of master_id or group_id");
     }
 
+    // Session locality is not overridable by hand. Every other rejection is — the
+    // age limit, the flat level, a rotation the user knows was harmless — because
+    // those are heuristics about *quality* and the user may know better. Ownership
+    // is not a heuristic: a pin across sessions would put another night's frames
+    // into this night's calibration through the one door the copy was built to
+    // replace, and it would do it invisibly, because a pinned assignment is
+    // exactly what the matcher stops re-examining.
+    let foreign: Option<i64> = sqlx::query_scalar(
+        "SELECT f.id
+           FROM frames f
+          WHERE f.id IN (SELECT value FROM json_each(?))
+            AND f.session_id IS NOT (
+                CASE WHEN ?2 IS NOT NULL
+                     THEN (SELECT session_id FROM calibration_masters  WHERE id = ?2)
+                     ELSE (SELECT session_id FROM calibration_groups   WHERE id = ?3)
+                END)
+          LIMIT 1",
+    )
+    .bind(serde_json::to_string(light_frame_ids)?)
+    .bind(master_id)
+    .bind(group_id)
+    .fetch_optional(&db.read)
+    .await?;
+    if foreign.is_some() {
+        anyhow::bail!(
+            "that belongs to another session. Copy the master into this session and pin the \
+             copy — calibration is session-owned, so a pin cannot borrow another night's \
+             frames"
+        );
+    }
+
     let mut tx = db.write.begin().await?;
     let mut written = 0;
     for &frame_id in light_frame_ids {

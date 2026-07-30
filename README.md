@@ -87,12 +87,28 @@ dark and flat, with the reasoning attached. When nothing matches, the nearest
 miss and its rejecting rule are reported: *"dark is 300s but the light is 180s,
 and it is not bias-subtracted so it cannot be scaled."*
 
-The central rule is the cooled/uncooled distinction. A cooled camera holds a
-commanded setpoint, so its darks form a **reusable library** matched on set
-temperature. An uncooled camera tracks ambient, so its darks are **session-local**
-— and the data model enforces that structurally rather than in application code:
-uncooled dark groups carry a session id as part of their identity, cooled ones do
-not.
+The central rule is that **calibration is session-owned**. A session's bias,
+darks, flats and the masters built from them belong to that session and calibrate
+that session's lights — nothing else. The matcher refuses a candidate from another
+session for every role, before it looks at temperature, exposure or age, and the
+data model enforces the same thing structurally: every calibration group carries
+its session as part of its identity, so there is no set for two nights to share.
+
+Two things follow. What a night produced is answerable — "which frames calibrated
+this light" can only reach inside one session, which is what makes a session an
+archivable unit rather than a view onto shared state. And reuse becomes an act
+rather than a coincidence: to calibrate tonight's lights with last month's master
+dark you **copy** that master into tonight's session, and what you get is a file
+of your own with the source master recorded in its header. Nothing is reused
+because two signatures happened to line up.
+
+The cooled/uncooled distinction still decides how a dark is *compared* — a cooled
+camera holds a commanded setpoint, so its darks are matched on `SET-TEMP` under an
+age limit, while an uncooled one tracks ambient and only its measured `CCD-TEMP`
+means anything. It no longer decides reuse. Before, a cooled camera's darks
+accumulated into one shared, sessionless group — the dark library — and a bias
+group was shared always; migration `0011` split those per session and the matcher
+stopped honouring them.
 
 On disk, everything you shot is filed under the session it was shot in — one
 night, one directory, calibration included — so a session is a self-contained
@@ -103,7 +119,8 @@ data/sessions/12/
 ├── lights/m-31/p00/esprit100-asi2600mm/ha/…
 ├── flats/esprit100-asi2600mm/ha/…
 ├── darks/zwo-asi2600mm-pro/b1x1_g100_o30/300s_m10C/…
-└── bias/zwo-asi2600mm-pro/b1x1_g100_o30/…
+├── bias/zwo-asi2600mm-pro/b1x1_g100_o30/…
+└── masters/dark/zwo-asi2600mm-pro/…
 ```
 
 The directory is the session **id** and nothing else. A night typed a day off or
@@ -112,19 +129,19 @@ the only edit that ever moves a frame is reassigning it to a different session.
 What the session *is* — its night, its site, its name — lives in the database
 and in the UI.
 
-Reusability is a property of the *group*, not of the tree: a cooled dark stays
-in the session directory it was shot in while its group spans every night that
-contributed to it. Masters are the exception and live in `data/masters/`, since
-one master belongs to no single session.
+Masters live inside the session too, in its own `masters/` subtree. They used to
+be the one exception — a shared `data/masters/` tree, because one master dark was
+built from and used by many nights — and since ownership makes that untrue, the
+exception is gone. A session directory is now genuinely everything that session
+owns.
 
 **Exporting a session** — the Export panel hands the whole night over as one
 streamed zip: the frames in the session's own folder tree, the masters the
-session owns, and a `manifest.json` carrying the database rows behind them. Two
-reasons it is not `zip -r data/sessions/12`. Masters live in `data/masters/`
-because they are shared, so a copy of the tree alone leaves them behind exactly
-when they matter. And the site, the Bortle, the seeing, which train shot what and
-why a frame was rejected are in the database, not in any FITS header — the
-manifest is what keeps them once the archive leaves this program.
+session owns, and a `manifest.json` carrying the database rows behind them. The
+reason it is not `zip -r data/sessions/12` is the manifest: the site, the Bortle,
+the seeing, which train shot what and why a frame was rejected are in the
+database, not in any FITS header, and the manifest is what keeps them once the
+archive leaves this program.
 
 Nothing is buffered and no temporary archive is written, because a session is
 routinely tens of gigabytes; the zip is produced into the response as it is sent.
@@ -132,6 +149,48 @@ The size is shown before the button, not after it. Entries are stored
 uncompressed by default: FITS from a cooled sensor is close to incompressible, so
 compressing costs a long wait for a few percent. Calibrated lights are opt-in —
 derived from what is already in the archive, and roughly a doubling of it.
+
+**Building this session's masters** — a session has a Build masters panel with
+the same form the Calibration tab uses: combine, rejection, normalization,
+pedestal, bit depth, minimum frame count, bias subtraction. What it changes is the
+scope: it offers exactly the calibration sets this session owns — bias, darks,
+dark-flats, flats, and never the lights, which are integrated elsewhere and not
+with these settings — so the night you just imported becomes masters without going
+hunting for its group numbers. The masters it builds are the session's own, filed
+under it and matched to its lights.
+
+Next to it, in the order the two are done, is **Calibrate lights** for the same
+session: `(light − bias − k·dark) / flat`, with the dark scaling, flat
+normalization, cosmetic correction and output depth the Calibration tab offers,
+applied to this session's lights only. Stacking re-runs the matcher when it
+finishes, so by the time a build reports "done" the plan under the calibrate
+button already reads *"42 of 60 lights ready"* — and the ones that are not say
+why. Originals are never modified; each calibrated frame is a new file under
+`data/calibrated/sessions/<id>/`.
+
+**Copying a master into another session** — the sanctioned way to use one night's
+calibration on another. The Masters panel copies in both directions: *Copy to
+session…* on a master you own, and *Copy one in* to take a master from any other
+session. What arrives is a real file inside the receiving session with the same
+pixels, and the copy is what its lights are matched against.
+
+It is a copy rather than a second pointer at one file for two reasons.
+`content_hash` stays the identity of a master, rather than degrading into "these
+bytes exist somewhere" with a refcount deciding when a file may be deleted; and
+deleting or archiving a session can never reach into another one. The bytes cannot
+be identical — the hash is UNIQUE — so the copy's header carries three added
+cards, `SESSION`, `MSTRCOPY` and `COPYHASH`, naming the session that owns it and
+the master it came from. The data unit is copied untouched, so the pixels are
+bit-identical and every card the original carried survives; only the header grows.
+Since those cards depend on nothing but the source and the target session, copying
+twice is a no-op rather than a second quarter-gigabyte file.
+
+Pinning a candidate by hand does *not* bypass this. Every other rejection is
+overridable — the flat age limit, the exposure level, a rotation you know was
+harmless — because those are heuristics about quality and you may know better.
+Ownership is not a heuristic, and a pin is exactly what the matcher stops
+re-examining, so a cross-session pin is refused with the copy named as the way
+forward.
 
 **Importing a master you already have** — a session's Masters panel takes a
 master dark, bias, flat or dark-flat that was built somewhere else — Siril, WBPP,
@@ -144,7 +203,10 @@ Three things are asked rather than guessed, because no header answers them
 reliably: which **type** it is (`Master Dark`, `MASTERFLAT` and the plain names
 are all read, so this is usually blank), whether its **bias has already been
 subtracted** — which is the only thing that decides whether it may be scaled to
-another exposure — and which **session** it belongs to, which is the point.
+another exposure — and which **session** it belongs to, which is the point. The
+session is required, not optional: a master owned by nobody is refused by the
+matcher for every light, so accepting one would file a file that silently never
+calibrates anything.
 
 A master whose signature matches no light is the failure mode worth naming: the
 matcher's lookup simply returns nothing, and the result is a file that visibly
@@ -253,6 +315,18 @@ best single place to understand the data model.
   that would require re-hashing the whole library to find.
 - **Scoring is a sum of penalties, lower is better**, so a new rule can be added
   without rebalancing the existing ones. Zero is a perfect match.
+- **Calibration is session-owned, and reuse is a copy.** A set or a master serves
+  the session it was shot in and no other; the matcher refuses everything else
+  before it looks at any physics. What makes this workable rather than restrictive
+  is the copy: one action gives another session its own file, with the source
+  master named in its header. The alternative — sharing by signature — made "which
+  frames calibrated this light" a question that could reach anywhere in the
+  library, and made a session something you could not archive or delete on its own.
+- **A copy is new bytes, not a second row on one file.** `content_hash` is the
+  identity of a master, and two sessions pointing at one file would turn it into
+  "these bytes exist somewhere" plus a refcount deciding when deletion is safe.
+  The copy's header gains three provenance cards and its data unit is copied
+  verbatim, so the pixels are bit-identical and the hash is legitimately different.
 - **Masters and calibrated frames are content-addressed and deterministic.**
   Nothing written into a derived FITS header reads the clock, so re-running an
   identical stack produces identical bytes — which turns the `content_hash`

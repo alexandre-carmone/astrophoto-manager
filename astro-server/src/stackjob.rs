@@ -4,10 +4,15 @@
 //! # Where this sits
 //!
 //! Ingest buckets calibration frames into `calibration_groups` — one row per
-//! "these frames are interchangeable" set, with the reuse semantics already
-//! encoded (a bias group is library-wide, a flat group belongs to one night).
-//! The matcher already prefers a master over a raw group by a wide margin. What
-//! never existed was anything that turned a group into a master. This is it.
+//! "these frames are interchangeable" set, each owned by the session it was shot
+//! in (since `0011`; before that a bias or cooled-dark set was shared across
+//! nights). The matcher already prefers a master over a raw group by a wide
+//! margin. What never existed was anything that turned a group into a master.
+//! This is it.
+//!
+//! A master inherits its group's session, is filed inside that session's
+//! directory, and serves that session's lights only. Another night that wants it
+//! takes a copy — see [`crate::masterimport::copy_into_session`].
 //!
 //! # Not automatic, by design
 //!
@@ -111,6 +116,20 @@ impl Default for StackRequest {
 pub enum StackScope {
     /// Exactly these groups. The common case: the "Stack" button on one group.
     Groups { group_ids: Vec<i64> },
+    /// Every calibration set this session owns — the "build this night's masters"
+    /// button in the session view.
+    ///
+    /// Since `0011` this is simply `session_id` equality: every group belongs to
+    /// exactly one session, including bias and cooled darks, which used to be
+    /// shared and had to be reached through their frames. It stays a variant of
+    /// its own rather than folding into `All { session_id }` because the session
+    /// view means *all of this night's sets*, and should not silently acquire the
+    /// other filters that scope carries.
+    Session {
+        session_id: i64,
+        #[serde(default)]
+        group_types: Vec<String>,
+    },
     /// Every eligible group, optionally narrowed.
     All {
         #[serde(default)]
@@ -229,6 +248,16 @@ pub async fn preview(db: &Db, req: &StackRequest) -> Result<Vec<GroupPlan>> {
                 plan.eligible = false;
             }
         }
+        // A pre-`0011` shared set. Its master would belong to no session, so the
+        // matcher would refuse it for every light: building it is wasted work.
+        if plan.session_id.is_none() {
+            plan.warnings.push(
+                "this set belongs to no session, so a master built from it would be \
+                 matched to nothing. Re-import the frames into a session first."
+                    .into(),
+            );
+            plan.eligible = false;
+        }
         if req.subtract_bias && plan.group_type == "bias" {
             plan.warnings
                 .push("a bias cannot have its own bias subtracted; it is stacked as-is".into());
@@ -281,6 +310,19 @@ async fn load_plans(db: &Db, req: &StackRequest) -> Result<Vec<GroupPlan>> {
             sql.push_str(&vec!["?"; group_ids.len()].join(","));
             sql.push(')');
             binds.extend(group_ids);
+        }
+        StackScope::Session {
+            session_id,
+            group_types,
+        } => {
+            if !group_types.is_empty() {
+                sql.push_str(" AND g.group_type IN (");
+                sql.push_str(&vec!["?"; group_types.len()].join(","));
+                sql.push(')');
+                type_filter = group_types.clone();
+            }
+            sql.push_str(" AND g.session_id = ?");
+            binds.push(*session_id);
         }
         StackScope::All {
             group_types,
@@ -644,6 +686,7 @@ pub async fn stack_group(
 
     // ── The file, then the row ──────────────────────────────────────────────
     let relative = library::master_path(
+        plan.session_id,
         role,
         &master_scope_name(plan),
         &master_detail(plan),
@@ -800,12 +843,19 @@ async fn resolve_bias(
             .await?
         }
         None => {
+            // Restricted to the group's own session, for the same reason the
+            // matcher refuses another session's bias: a master dark that silently
+            // had last month's bias subtracted from it is a master nobody can
+            // account for. Copy that bias into this session first and it becomes
+            // eligible here too.
             sqlx::query(
                 "SELECT path FROM calibration_masters
              WHERE master_type = 'bias' AND is_retired = 0 AND calib_sig = ?
+               AND session_id IS ?
              ORDER BY COALESCE(obs_start_utc, created_at) DESC, id DESC LIMIT 1",
             )
             .bind(&plan.calib_sig)
+            .bind(plan.session_id)
             .fetch_optional(&state.db.read)
             .await?
         }
@@ -1470,6 +1520,71 @@ mod tests {
         );
     }
 
+    /// The session view's scope offers every set the session owns — which, since
+    /// `0011`, is all four types including bias, the one that used to be shared
+    /// library-wide and therefore invisible to a session-scoped request.
+    #[tokio::test]
+    async fn a_session_scope_offers_every_set_the_session_owns() {
+        let h = build_library().await;
+        let session_id: i64 = sqlx::query_scalar("SELECT id FROM sessions")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+        let types = ["bias", "dark", "flat"];
+
+        let plans = preview(
+            &h.state.db,
+            &StackRequest {
+                scope: StackScope::Session {
+                    session_id,
+                    group_types: types.iter().map(|s| s.to_string()).collect(),
+                },
+                ..StackRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut found: Vec<&str> = plans.iter().map(|p| p.group_type.as_str()).collect();
+        found.sort_unstable();
+        assert_eq!(found, types, "{plans:#?}");
+        assert!(plans.iter().all(|p| p.eligible), "{plans:#?}");
+        assert!(
+            plans.iter().all(|p| p.session_id == Some(session_id)),
+            "every set a session offers must be a set it owns: {plans:#?}"
+        );
+    }
+
+    /// The masters a session builds are its own: filed inside its directory, and
+    /// refused for every other session's lights until copied.
+    #[tokio::test]
+    async fn a_built_master_belongs_to_the_session_it_was_built_in() {
+        let h = build_library().await;
+        let session_id: i64 = sqlx::query_scalar("SELECT id FROM sessions")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+
+        let job = start(h.state.clone(), stack_all(&["bias"], false))
+            .await
+            .unwrap();
+        let p = h.await_job(job).await.unwrap();
+        assert_eq!((p.imported, p.failed), (1, 0), "{p:?}");
+
+        let (owner, path): (Option<i64>, String) = sqlx::query_as(
+            "SELECT session_id, path FROM calibration_masters WHERE master_type = 'bias'",
+        )
+        .fetch_one(&h.state.db.read)
+        .await
+        .unwrap();
+        assert_eq!(owner, Some(session_id));
+        assert!(
+            path.starts_with(&format!("data/sessions/{session_id}/masters/bias/")),
+            "filed at {path}"
+        );
+        assert!(h.state.config.library_root.join(&path).exists());
+    }
+
     #[tokio::test]
     async fn subtracting_a_bias_that_has_not_been_built_skips_rather_than_guesses() {
         let h = build_library().await;
@@ -1479,6 +1594,71 @@ mod tests {
         let p = h.await_job(job).await.unwrap();
         assert_eq!((p.imported, p.skipped, p.failed), (0, 1, 0), "{p:?}");
         assert_eq!(h.count("SELECT COUNT(*) FROM calibration_masters").await, 0);
+    }
+
+    /// The session view's second step: build this night's masters, then calibrate
+    /// this night's lights and nobody else's.
+    #[tokio::test]
+    async fn a_session_scoped_calibrate_covers_that_session_and_only_it() {
+        let h = build_library().await;
+        let session_id: i64 = sqlx::query_scalar("SELECT id FROM sessions")
+            .fetch_one(&h.state.db.read)
+            .await
+            .unwrap();
+
+        // Everything the session owns, in one request — what the panel sends.
+        let job = start(
+            h.state.clone(),
+            StackRequest {
+                scope: StackScope::Session {
+                    session_id,
+                    group_types: vec!["bias".into(), "dark".into(), "flat".into()],
+                },
+                params: StackParams {
+                    rejection: Rejection::None,
+                    ..StackParams::default()
+                },
+                ..StackRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+        let p = h.await_job(job).await.unwrap();
+        assert_eq!((p.imported, p.failed), (3, 0), "{p:?}");
+
+        // Stacking re-runs the matcher itself, so the lights already know their
+        // masters by the time the calibrate form's plan is fetched.
+        let request = |session_id: i64| CalibrateRequest {
+            scope: CalibrateScope::Session { session_id },
+            roles: vec!["bias".into(), "dark".into(), "flat".into()],
+            params: astro_core::calibrate::CalibrationParams {
+                flat_normalization: astro_core::calibrate::FlatNormalization::Mean,
+                ..Default::default()
+            },
+            ..CalibrateRequest::default()
+        };
+        let plan = calibratejob::preview(&h.state.db, &request(session_id))
+            .await
+            .unwrap();
+        assert_eq!((plan.total_lights, plan.ready), (1, 1), "{plan:?}");
+
+        let job = calibratejob::start(h.state.clone(), request(session_id))
+            .await
+            .unwrap();
+        let p = h.await_job(job).await.unwrap();
+        assert_eq!((p.state.as_str(), p.imported, p.failed), ("done", 1, 0), "{p:?}");
+
+        // Another session's lights are not swept up by it.
+        let other: i64 = sqlx::query_scalar(
+            "INSERT INTO sessions (name, is_confirmed) VALUES ('elsewhere', 1) RETURNING id",
+        )
+        .fetch_one(&h.state.db.write)
+        .await
+        .unwrap();
+        let plan = calibratejob::preview(&h.state.db, &request(other))
+            .await
+            .unwrap();
+        assert_eq!(plan.total_lights, 0, "{plan:?}");
     }
 
     #[tokio::test]

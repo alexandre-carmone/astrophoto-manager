@@ -1740,11 +1740,19 @@ async fn insert_frame(
 
 /// Find or create the calibration group this frame belongs to.
 ///
-/// This is where the cooled/uncooled dark rule is encoded structurally rather
-/// than as application logic: an **uncooled** dark group carries a `session_id`,
-/// so each night forms its own group and cross-session reuse is impossible by
-/// construction. A **cooled** dark group has `session_id` NULL, so frames from
-/// many nights accumulate into the one reusable dark library entry.
+/// **Every group is session-scoped**, whatever its type. This used to be where
+/// the cooled/uncooled dark rule was encoded structurally — an uncooled dark
+/// group carried a `session_id` while a cooled one and every bias group were
+/// created with NULL, so frames from many nights accumulated into one reusable
+/// library entry. Migration `0011` ended that: calibration belongs to the session
+/// it was shot in, and a night that wants last month's master dark copies it in
+/// rather than sharing the set. So the group key carries the session for all four
+/// types, and cross-session reuse is impossible by construction for all of them —
+/// which is the same argument that only applied to uncooled darks before.
+///
+/// A `NULL` here would silently recreate the old shared behaviour, so the column
+/// stays nullable only for the pre-migration rows and for `ON DELETE SET NULL`;
+/// nothing in this pipeline writes one.
 async fn upsert_calibration_group(
     tx: &mut sqlx::SqliteConnection,
     meta: &FrameMeta,
@@ -1752,15 +1760,11 @@ async fn upsert_calibration_group(
     r: &Resolved,
     date_obs: &str,
 ) -> Result<i64> {
-    let session_scoped = match frame_type {
-        // Flats and dark-flats describe one night's optical state.
-        FrameType::Flat | FrameType::DarkFlat => true,
-        FrameType::Dark => !r.camera.is_cooled,
-        // Bias is exposure- and temperature-independent, so it is always reusable.
-        FrameType::Bias => false,
-        FrameType::Light => unreachable!("lights do not form calibration groups"),
-    };
-    let session_id = session_scoped.then_some(r.session_id);
+    debug_assert!(
+        frame_type != FrameType::Light,
+        "lights do not form calibration groups"
+    );
+    let session_id = Some(r.session_id);
 
     let sig = astro_core::calibration::CalibSignature {
         camera_id: r.camera.id,
@@ -2576,8 +2580,12 @@ pub(crate) mod tests {
         ]
     }
 
+    /// Cooled darks used to accumulate into one shared, sessionless group — the
+    /// dark library. Since `0011` every group carries its session, so two nights
+    /// are two groups whatever the camera's cooling, and reuse happens by copying
+    /// a master rather than by sharing a set.
     #[tokio::test]
-    async fn cooled_darks_from_two_nights_form_one_reusable_group() {
+    async fn cooled_darks_from_two_nights_form_one_group_per_session() {
         let h = Harness::new().await;
         for (i, date) in ["2026-07-25T23:00:00.000", "2026-08-14T23:00:00.000"]
             .iter()
@@ -2588,25 +2596,31 @@ pub(crate) mod tests {
         }
         h.scan().await.unwrap();
 
-        // The camera is cooled (SET-TEMP present), so the group carries no
-        // session and accumulates across nights — this *is* the dark library.
+        // The camera being cooled no longer makes the group shared: each night's
+        // darks form their own set, owned by that night.
         let groups = h
             .count("SELECT COUNT(*) FROM calibration_groups WHERE group_type = 'dark'")
             .await;
-        assert_eq!(groups, 1, "cooled darks must share one group");
-
-        let row = sqlx::query(
-            "SELECT session_id, frame_count FROM calibration_groups WHERE group_type = 'dark'",
+        assert_eq!(groups, 2, "each session owns its own dark set");
+        assert_eq!(
+            h.count(
+                "SELECT COUNT(*) FROM calibration_groups
+                  WHERE group_type = 'dark' AND session_id IS NULL"
+            )
+            .await,
+            0,
+            "no calibration group may be sessionless: the matcher refuses those"
+        );
+        let counts: Vec<i64> = sqlx::query_scalar(
+            "SELECT frame_count FROM calibration_groups WHERE group_type = 'dark' ORDER BY id",
         )
-        .fetch_one(&h.state.db.read)
+        .fetch_all(&h.state.db.read)
         .await
         .unwrap();
-        assert_eq!(row.get::<Option<i64>, _>(0), None);
-        assert_eq!(row.get::<i64, _>(1), 2);
+        assert_eq!(counts, vec![1, 1]);
 
-        // Reusability is a property of the group, not of the tree: on disk each
-        // dark stays with the session it was shot in, and the two nights are
-        // two directories even though one group spans both.
+        // On disk each dark stays with the session it was shot in, as it always
+        // has — the tree already worked this way before the groups did.
         let paths: Vec<String> = sqlx::query_scalar("SELECT path FROM frames ORDER BY id")
             .fetch_all(&h.state.db.read)
             .await
@@ -2811,10 +2825,11 @@ pub(crate) mod tests {
         );
     }
 
+    /// Cooling no longer buys cross-session reuse: this is the same refusal as the
+    /// uncooled case above, and the explanation has to name the way out, since
+    /// "the setpoint matches, why not?" is the obvious question here.
     #[tokio::test]
-    async fn a_cooled_dark_from_another_night_is_accepted_end_to_end() {
-        // The mirror image of the previous test, and the reason the dark library
-        // exists at all.
+    async fn a_cooled_dark_from_another_night_is_also_refused_and_says_why() {
         let h = Harness::new().await;
         let c = light("2026-08-14T22:00:00.000", "Ha", "300.0");
         h.write_frame("l.fits", &as_cards(&c));
@@ -2822,12 +2837,19 @@ pub(crate) mod tests {
         h.write_frame("d.fits", &as_cards(&d));
         h.scan().await.unwrap();
 
-        crate::matcher::run(&h.state.db, None).await.unwrap();
+        let report = crate::matcher::run(&h.state.db, None).await.unwrap();
         assert_eq!(
             h.count("SELECT COUNT(*) FROM calibration_assignments WHERE role='dark'")
                 .await,
-            1
+            0
         );
+        let miss = report
+            .unmatched
+            .iter()
+            .find(|u| u.role == "dark")
+            .expect("the dark role must be reported as unmatched");
+        let why = miss.nearest_miss.clone().unwrap_or_default();
+        assert!(why.contains("copy it into this session"), "unhelpful: {why}");
     }
 
     #[tokio::test]
@@ -3610,13 +3632,26 @@ pub(crate) mod tests {
     async fn a_flat_rejected_for_age_can_be_pinned_by_hand() {
         // The case that motivates the feature: the optics have not moved, but the
         // flats are older than the automatic age limit.
+        //
+        // Both frames go into *one* session deliberately. Age is the rejection
+        // under test, and a flat left in its own session would be refused for
+        // belonging to another one long before the age rule was reached — that
+        // refusal is not overridable by hand, and [`matcher::assign_manual`] would
+        // not let this test pin it.
         let h = Harness::new().await;
+        let session = h.new_session().await;
         let c = light("2026-08-20T22:00:00.000", "Ha", "300.0");
         h.write_frame("l.fits", &as_cards(&c));
         let mut f = light("2026-07-25T05:00:00.000", "Ha", "2.0"); // ~26 days earlier
         f[0] = ("IMAGETYP", "'Flat Frame'".to_string());
         h.write_frame("f.fits", &as_cards(&f));
-        h.scan().await.unwrap();
+        h.scan_overridden(ImportOverrides {
+            session_id: Some(session),
+            confirm_mismatch: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
 
         let report = crate::matcher::run(&h.state.db, None).await.unwrap();
         assert!(

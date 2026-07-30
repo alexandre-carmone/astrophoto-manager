@@ -1,5 +1,11 @@
-//! The calibration tab: the dark and bias libraries, the flat sets, and a
-//! coverage view showing which lights are missing what.
+//! The calibration tab: every session's calibration sets, the masters built from
+//! them, and a coverage view showing which lights are missing what.
+//!
+//! It is a library-wide view of session-owned material. Since `0011` a set and a
+//! master belong to the session they were shot in and calibrate that session's
+//! lights only, so what this tab offers is the overview and the forms — which
+//! master exists where, which light has a gap — while ownership stays visible on
+//! every row.
 //!
 //! The coverage table is the one that earns its keep. A calibration match that
 //! fails silently is invisible until you sit down to stack; this makes it
@@ -26,8 +32,8 @@ enum View {
 impl View {
     const ALL: [(View, &'static str); 6] = [
         (View::Coverage, "Coverage"),
-        (View::Darks, "Dark library"),
-        (View::Bias, "Bias library"),
+        (View::Darks, "Darks"),
+        (View::Bias, "Bias"),
         (View::Flats, "Flats"),
         (View::Masters, "Masters"),
         (View::Build, "Build"),
@@ -114,7 +120,7 @@ pub fn CalibrationTab() -> impl IntoView {
                         preselected_group=preselected_group /> }.into_any(),
                     View::Build => view! { <BuildView preselected_group=preselected_group />
                     }.into_any(),
-                    _ => view! { <GroupTable groups=groups mode=view_mode.get()
+                    _ => view! { <GroupTable groups=groups
                         view_mode=view_mode preselected_group=preselected_group /> }.into_any(),
                 }}
             </div>
@@ -462,11 +468,10 @@ fn CoverageCell(
     }
 }
 
-/// The raw calibration sets, grouped the way they will be reused.
+/// The raw calibration sets, each with the session that owns it.
 #[component]
 fn GroupTable(
     groups: RwSignal<Load<Vec<Value>>>,
-    mode: View,
     view_mode: RwSignal<View>,
     preselected_group: RwSignal<Option<i64>>,
 ) -> impl IntoView {
@@ -483,8 +488,9 @@ fn GroupTable(
                         let count = api::i(g, "frame_count").unwrap_or(0);
                         let exposure = api::f(g, "exposure_s");
                         let temp = api::f(g, "set_temp_c");
-                        let session = api::opt_s(g, "night_of");
-                        let is_cooled = api::b(g, "is_cooled");
+                        let owner = api::opt_s(g, "session_name")
+                            .or_else(|| api::opt_s(g, "night_of").map(|n| format!("night of {n}")))
+                            .or_else(|| api::i(g, "session_id").map(|i| format!("session #{i}")));
                         let used_by = api::i(g, "used_by").unwrap_or(0);
                         let filter = api::opt_s(g, "filter_name");
                         let train = api::opt_s(g, "train_name");
@@ -506,27 +512,27 @@ fn GroupTable(
                                         <span class="badge font-mono">{format!("{t:.0} °C")}</span>
                                     })}
                                     {filter.map(|f| view! { <span class="badge">{f}</span> })}
-                                    // For darks, whether the set is reusable is the
-                                    // single most important fact about it.
-                                    {(mode == View::Darks).then(|| if is_cooled {
-                                        view! {
-                                            <span class="badge text-state-ok">"reusable"</span>
-                                        }.into_any()
-                                    } else {
-                                        view! {
-                                            <span class="badge text-state-warn" title="uncooled camera: only valid for its own session">
-                                                "session only"
-                                            </span>
-                                        }.into_any()
-                                    })}
+                                    // Every set is its session's, cooled or not. The
+                                    // "reusable" badge that used to live here was the
+                                    // cooled dark library, which `0011` ended.
                                 </div>
 
                                 {train.map(|t| view! {
                                     <div class="mt-sp-2 text-xs text-text-muted truncate">{t}</div>
                                 })}
-                                {session.map(|s| view! {
-                                    <div class="mt-sp-1 text-xs text-text-faint">"Night of "{s}</div>
-                                })}
+                                <div class="mt-sp-1 text-xs truncate">
+                                    {match owner {
+                                        Some(o) => view! {
+                                            <span class="text-text-faint">{o}</span>
+                                        }.into_any(),
+                                        None => view! {
+                                            <span class="text-state-warn"
+                                                  title="a set with no session is never matched; re-import its frames into one">
+                                                "no session"
+                                            </span>
+                                        }.into_any(),
+                                    }}
+                                </div>
                                 <div class="mt-sp-1 text-xs font-mono text-text-faint truncate">{sig}</div>
                                 <div class="mt-sp-2 flex items-center gap-sp-2">
                                     <span class="text-xs text-text-muted">
@@ -624,6 +630,12 @@ fn MastersView(
                         let filter = api::opt_s(m, "filter_name");
                         let bayer = api::opt_s(m, "bayer_pattern");
                         let built_by = api::s(m, "built_by");
+                        // Ownership decides which lights this can ever calibrate, so
+                        // it belongs next to the camera rather than buried in detail.
+                        let owner = api::opt_s(m, "session_name")
+                            .or_else(|| api::opt_s(m, "session_night"))
+                            .or_else(|| api::i(m, "session_id").map(|i| format!("session #{i}")));
+                        let copied_from = api::i(m, "copied_from_master_id");
 
                         view! {
                             <div class=format!("panel p-sp-3 {}",
@@ -638,6 +650,21 @@ fn MastersView(
                                 <div class="mt-sp-1 text-xs text-text-muted truncate">
                                     {api::s(m, "camera_name")}
                                 </div>
+                                <div class="text-xs truncate">
+                                    {match owner {
+                                        Some(o) => view! {
+                                            <span class="text-text-faint">"owned by "{o}</span>
+                                        }.into_any(),
+                                        // Only a pre-migration master gets here, and it
+                                        // will never be chosen for anything.
+                                        None => view! {
+                                            <span class="text-state-warn"
+                                                  title="calibration is session-owned: a master with no session is never matched">
+                                                "no session — copy it into one to use it"
+                                            </span>
+                                        }.into_any(),
+                                    }}
+                                </div>
 
                                 <div class="mt-sp-2 flex flex-wrap gap-sp-1">
                                     <span class="badge">{sources}" frames"</span>
@@ -650,6 +677,11 @@ fn MastersView(
                                     {filter.map(|f| view! { <span class="badge">{f}</span> })}
                                     {bayer.map(|b| view! {
                                         <span class="badge font-mono" title="colour filter array preserved">{b}</span>
+                                    })}
+                                    {copied_from.map(|src| view! {
+                                        <span class="badge" title="copied from another session's master">
+                                            "copy of #"{src}
+                                        </span>
                                     })}
                                     // Whether the bias is gone is what decides
                                     // whether this may be scaled at all, so both
@@ -786,8 +818,50 @@ const NORMALIZATIONS: [(&str, &str, &str); 4] = [
     ),
 ];
 
+/// The calibration set types a master can be built from. Lights are absent on
+/// purpose: a light stack is registration and integration, not this form.
+const GROUP_TYPES: [&str; 4] = ["bias", "dark", "darkflat", "flat"];
+
+/// The set-type checkboxes, shared by the tab's scope picker and the session's.
 #[component]
-fn StackForm(preselected_group: RwSignal<Option<i64>>) -> impl IntoView {
+fn GroupTypePicker(types: RwSignal<Vec<String>>) -> impl IntoView {
+    view! {
+        <div class="flex flex-wrap gap-sp-2">
+            {GROUP_TYPES.iter().map(|t| {
+                let t = t.to_string();
+                let t2 = t.clone();
+                let label = t.clone();
+                view! {
+                    <label class="flex items-center gap-sp-1 text-sm">
+                        <input type="checkbox"
+                            prop:checked=move || types.get().contains(&t2)
+                            on:change=move |ev| {
+                                let on = event_target_checked(&ev);
+                                let t = t.clone();
+                                types.update(|v| {
+                                    v.retain(|x| *x != t);
+                                    if on { v.push(t); }
+                                });
+                            } />
+                        {label}
+                    </label>
+                }
+            }).collect_view()}
+        </div>
+    }
+}
+
+/// The stacking form: every parameter a master is built with, plus a live preview
+/// of what the current settings would do.
+///
+/// `session_id` switches the scope from "pick sets by hand" to "the sets this
+/// session's frames landed in", which is the only difference between the
+/// calibration tab's copy and the session view's.
+#[component]
+pub fn StackForm(
+    preselected_group: RwSignal<Option<i64>>,
+    #[prop(optional)] session_id: Option<i64>,
+) -> impl IntoView {
     let scope_all = RwSignal::new(false);
     let types = RwSignal::new(vec!["dark".to_string(), "flat".to_string(), "bias".to_string()]);
     let combine = RwSignal::new("mean".to_string());
@@ -831,9 +905,14 @@ fn StackForm(preselected_group: RwSignal<Option<i64>>) -> impl IntoView {
                 "iterations": iterations.get()
             }),
         };
-        let scope = match (scope_all.get(), preselected_group.get()) {
-            (false, Some(id)) => json!({ "kind": "groups", "group_ids": [id] }),
-            _ => json!({ "kind": "all", "group_types": types.get() }),
+        let scope = match session_id {
+            Some(sid) => json!({
+                "kind": "session", "session_id": sid, "group_types": types.get()
+            }),
+            None => match (scope_all.get(), preselected_group.get()) {
+                (false, Some(id)) => json!({ "kind": "groups", "group_ids": [id] }),
+                _ => json!({ "kind": "all", "group_types": types.get() }),
+            },
         };
         json!({
             "scope": scope,
@@ -897,53 +976,46 @@ fn StackForm(preselected_group: RwSignal<Option<i64>>) -> impl IntoView {
         <div class="panel p-sp-4">
             <h2 class="section-title">"Build masters"</h2>
             <p class="mt-sp-1 text-xs text-text-faint">
-                "Combines a calibration set into one master frame. Nothing here runs \
-                 automatically — the settings below change the result, and only you can \
-                 say what the data needs."
+                {if session_id.is_some() {
+                    "Combines this session's calibration sets into master frames — bias, \
+                     dark and flat, never the lights. Nothing here runs automatically: the \
+                     settings below change the result, and only you can say what the data \
+                     needs."
+                } else {
+                    "Combines a calibration set into one master frame. Nothing here runs \
+                     automatically — the settings below change the result, and only you can \
+                     say what the data needs."
+                }}
             </p>
 
             <div class="mt-sp-4 space-y-sp-3">
                 <div>
-                    <label class="text-xs text-text-muted">"Scope"</label>
-                    <div class="mt-sp-1 flex flex-wrap items-center gap-sp-2">
-                        {move || preselected_group.get().map(|id| view! {
+                    <label class="text-xs text-text-muted">
+                        {if session_id.is_some() { "Sets to build" } else { "Scope" }}
+                    </label>
+                    {(session_id.is_none()).then(move || view! {
+                        <div class="mt-sp-1 flex flex-wrap items-center gap-sp-2">
+                            {move || preselected_group.get().map(|id| view! {
+                                <button
+                                    class=move || format!("badge cursor-pointer {}",
+                                        if scope_all.get() { "" } else { "text-accent border-border-accent" })
+                                    on:click=move |_| scope_all.set(false)
+                                >"Group #"{id}</button>
+                            })}
                             <button
                                 class=move || format!("badge cursor-pointer {}",
-                                    if scope_all.get() { "" } else { "text-accent border-border-accent" })
-                                on:click=move |_| scope_all.set(false)
-                            >"Group #"{id}</button>
-                        })}
-                        <button
-                            class=move || format!("badge cursor-pointer {}",
-                                if scope_all.get() || preselected_group.get().is_none() {
-                                    "text-accent border-border-accent" } else { "" })
-                            on:click=move |_| scope_all.set(true)
-                        >"All sets"</button>
-                    </div>
-                    {move || (scope_all.get() || preselected_group.get().is_none()).then(|| view! {
-                        <div class="mt-sp-2 flex flex-wrap gap-sp-2">
-                            {["bias", "dark", "darkflat", "flat"].iter().map(|t| {
-                                let t = t.to_string();
-                                let t2 = t.clone();
-                                let label = t.clone();
-                                view! {
-                                    <label class="flex items-center gap-sp-1 text-sm">
-                                        <input type="checkbox"
-                                            prop:checked=move || types.get().contains(&t2)
-                                            on:change=move |ev| {
-                                                let on = event_target_checked(&ev);
-                                                let t = t.clone();
-                                                types.update(|v| {
-                                                    v.retain(|x| *x != t);
-                                                    if on { v.push(t); }
-                                                });
-                                            } />
-                                        {label}
-                                    </label>
-                                }
-                            }).collect_view()}
+                                    if scope_all.get() || preselected_group.get().is_none() {
+                                        "text-accent border-border-accent" } else { "" })
+                                on:click=move |_| scope_all.set(true)
+                            >"All sets"</button>
                         </div>
                     })}
+                    {move || (session_id.is_some()
+                        || scope_all.get()
+                        || preselected_group.get().is_none())
+                        .then(|| view! {
+                            <div class="mt-sp-2"><GroupTypePicker types=types /></div>
+                        })}
                 </div>
 
                 <Choice label="Combine" value=combine options=vec![
@@ -1104,10 +1176,13 @@ fn StackPlanSummary(plan: Value) -> impl IntoView {
     }
 }
 
+/// The calibration form: applies the assigned masters to lights.
+///
+/// `session_id` narrows it to one session's lights, which is what the session
+/// view's second step is; without it the scope is the whole library, as the
+/// Calibration tab has always used it.
 #[component]
-fn CalibrateForm() -> impl IntoView {
-    let scope_kind = RwSignal::new("all".to_string());
-    let session_id = RwSignal::new(0i64);
+pub fn CalibrateForm(#[prop(optional)] session_id: Option<i64>) -> impl IntoView {
     let roles = RwSignal::new(vec!["dark".to_string(), "flat".to_string()]);
     let dark_scaling = RwSignal::new("none".to_string());
     let max_ratio = RwSignal::new(4.0f64);
@@ -1131,9 +1206,9 @@ fn CalibrateForm() -> impl IntoView {
     follow_job(active_job, progress);
 
     let request = move || {
-        let scope = match scope_kind.get().as_str() {
-            "session" => json!({ "kind": "session", "session_id": session_id.get() }),
-            _ => json!({ "kind": "all" }),
+        let scope = match session_id {
+            Some(id) => json!({ "kind": "session", "session_id": id }),
+            None => json!({ "kind": "all" }),
         };
         let dark = match dark_scaling.get().as_str() {
             "exposure" => json!({ "kind": "exposure" }),
@@ -1196,7 +1271,11 @@ fn CalibrateForm() -> impl IntoView {
         <div class="panel p-sp-4">
             <h2 class="section-title">"Calibrate lights"</h2>
             <p class="mt-sp-1 text-xs text-text-faint">
-                "Applies the masters the matcher assigned: "
+                {if session_id.is_some() {
+                    "Applies this session's masters to this session's lights: "
+                } else {
+                    "Applies the masters the matcher assigned: "
+                }}
                 <span class="font-mono">"(light − bias − k·dark) / flat"</span>
                 ". Originals are never modified — each calibrated frame is a new file."
             </p>
