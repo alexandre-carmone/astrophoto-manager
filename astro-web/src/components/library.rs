@@ -539,11 +539,9 @@ fn DetailPanel(
 
     let set_rating = move |stars: i64| {
         leptos::task::spawn_local(async move {
-            let _ = api::patch_json::<Value>(
-                &format!("/api/frames/{id}"),
-                &json!({ "rating": stars }),
-            )
-            .await;
+            let _ =
+                api::patch_json::<Value>(&format!("/api/frames/{id}"), &json!({ "rating": stars }))
+                    .await;
             bump_revision();
         });
     };

@@ -74,8 +74,7 @@ async fn main() -> Result<()> {
         config.thumbs_dir(),
         config.quarantine_dir(),
         config.solve_dir(),
-        config.masters_dir(),
-        config.calibrated_dir(),
+        config.sessions_dir(),
     ] {
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     }

@@ -1646,7 +1646,11 @@ mod tests {
             .await
             .unwrap();
         let p = h.await_job(job).await.unwrap();
-        assert_eq!((p.state.as_str(), p.imported, p.failed), ("done", 1, 0), "{p:?}");
+        assert_eq!(
+            (p.state.as_str(), p.imported, p.failed),
+            ("done", 1, 0),
+            "{p:?}"
+        );
 
         // Another session's lights are not swept up by it.
         let other: i64 = sqlx::query_scalar(
@@ -1757,11 +1761,13 @@ mod tests {
         assert!(matches!(p.state.as_str(), "cancelled" | "done"), "{p:?}");
         if p.state == "cancelled" {
             assert_eq!(h.count("SELECT COUNT(*) FROM calibration_masters").await, 0);
-            let masters = h.state.config.masters_dir();
-            let files: Vec<_> = walkdir::WalkDir::new(&masters)
+            // Masters live in the sessions tree now, so "no partial file" means
+            // no `masters/` file anywhere under it.
+            let files: Vec<_> = walkdir::WalkDir::new(h.state.config.sessions_dir())
                 .into_iter()
                 .flatten()
                 .filter(|e| e.file_type().is_file())
+                .filter(|e| e.path().components().any(|c| c.as_os_str() == "masters"))
                 .collect();
             assert!(
                 files.is_empty(),

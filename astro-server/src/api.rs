@@ -2163,7 +2163,9 @@ async fn copy_master(
     Json(req): Json<masterimport::MasterCopy>,
 ) -> ApiResult<Json<Value>> {
     match masterimport::copy_into_session(&state, id, &req).await {
-        Ok(outcome) => Ok(Json(serde_json::to_value(outcome).map_err(anyhow::Error::from)?)),
+        Ok(outcome) => Ok(Json(
+            serde_json::to_value(outcome).map_err(anyhow::Error::from)?,
+        )),
         // Everything this can refuse is a statement about the request — the
         // master is retired, it is already in that session, the session is gone —
         // so it belongs in front of the user rather than in a 500.

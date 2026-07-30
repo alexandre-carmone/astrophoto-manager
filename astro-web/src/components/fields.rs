@@ -30,7 +30,10 @@ fn field_title(group: &Value) -> String {
 /// Where the field is, for the rows the catalogue could not name — it is the
 /// only handle the user has on them.
 fn field_position(group: &Value) -> String {
-    match (api::f(group, "ra_j2000_deg"), api::f(group, "dec_j2000_deg")) {
+    match (
+        api::f(group, "ra_j2000_deg"),
+        api::f(group, "dec_j2000_deg"),
+    ) {
         (Some(ra), Some(dec)) => api::format_ra_dec(ra, dec),
         _ => "no pointing recorded".to_string(),
     }
@@ -370,7 +373,8 @@ pub fn SuggestionCard(frame: Value) -> impl IntoView {
     let renaming = RwSignal::new(false);
     let busy = RwSignal::new(false);
 
-    let open = api::s(&frame, "suggestion_state") == "open" && api::i(&frame, "target_id").is_none();
+    let open =
+        api::s(&frame, "suggestion_state") == "open" && api::i(&frame, "target_id").is_none();
     if !open {
         return ().into_any();
     }
@@ -401,7 +405,8 @@ pub fn SuggestionCard(frame: Value) -> impl IntoView {
     let dismiss = move |_| {
         busy.set(true);
         leptos::task::spawn_local(async move {
-            let _ = api::post_json::<Value>("/api/suggestions/reject", &json!({ "ids": [id] })).await;
+            let _ =
+                api::post_json::<Value>("/api/suggestions/reject", &json!({ "ids": [id] })).await;
             busy.set(false);
             bump_revision();
         });

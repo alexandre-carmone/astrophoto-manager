@@ -261,8 +261,14 @@ mod tests {
 
     #[test]
     fn the_coordinate_source_says_who_produced_it() {
-        assert_eq!(coord_source_label("wcs", Some("astap")), "plate solve (ASTAP)");
-        assert_eq!(coord_source_label("wcs", Some("header")), "plate solve (header)");
+        assert_eq!(
+            coord_source_label("wcs", Some("astap")),
+            "plate solve (ASTAP)"
+        );
+        assert_eq!(
+            coord_source_label("wcs", Some("header")),
+            "plate solve (header)"
+        );
         assert_eq!(coord_source_label("radec", None), "mount RA/DEC");
         assert_eq!(coord_source_label("none", None), "unknown");
     }

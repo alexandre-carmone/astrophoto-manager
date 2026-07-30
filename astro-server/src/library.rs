@@ -10,14 +10,14 @@
 //! ├── quarantine/<job>/…              materialized but later failed
 //! ├── thumbs/<ab>/<hash>.jpg          fanned out by the first two hex chars
 //! └── data/
-//!     ├── sessions/<id>/
-//!     │   ├── lights/<target>/p<NN>/<train>/<filter>/…
-//!     │   ├── flats/<train>/<filter>/…
-//!     │   ├── darkflats/<train>/<filter>/…
-//!     │   ├── darks/<camera>/<sig>/<exp>s[_<temp>C]/…
-//!     │   ├── bias/<camera>/<sig>/…
-//!     │   └── masters/{dark,bias,flat,darkflat}/<camera-or-train>/…
-//!     └── calibrated/sessions/<id>/lights/<target>/p<NN>/<train>/<filter>/…
+//!     └── sessions/<id>/
+//!         ├── lights/<target>/p<NN>/<train>/<filter>/…
+//!         ├── flats/<train>/<filter>/…
+//!         ├── darkflats/<train>/<filter>/…
+//!         ├── darks/<camera>/<sig>/<exp>s[_<temp>C]/…
+//!         ├── bias/<camera>/<sig>/…
+//!         ├── masters/{dark,bias,flat,darkflat}/<camera-or-train>/…
+//!         └── calibrated/lights/<target>/p<NN>/<train>/<filter>/…
 //! ```
 //!
 //! Every acquired frame lives under the session it was shot in — one night, one
@@ -42,11 +42,19 @@
 //! own session. That is what makes a session directory the complete unit this
 //! layout claims it is.
 //!
-//! `calibrated/` mirrors the session tree one level down rather than
-//! interleaving derived files with originals. Two reasons: the original FITS is
-//! never modified — `content_hash` → [`frame_path`] → [`thumb_path`] all key on
-//! its bytes — and keeping the trees parallel means a `diff -qr` between them
-//! answers "what have I calibrated so far".
+//! `calibrated/` is a subtree of the session, holding a copy of the session's own
+//! light tree. **A calibrated light never replaces the light it came from**: the
+//! original FITS is never modified — `content_hash` → [`frame_path`] →
+//! [`thumb_path`] all key on its bytes — so calibration adds a second file and
+//! leaves the first exactly as imported. Keeping the two in separate subtrees
+//! that mirror each other folder for folder means a `diff -qr lights calibrated`
+//! answers "what have I calibrated so far", and nothing derived is ever mixed in
+//! with what came off the camera.
+//!
+//! It lives inside the session, like everything else, so deleting, archiving or
+//! handing over a night takes its calibrated output with it. (It used to be a
+//! parallel `data/calibrated/sessions/<id>/` tree, back when `data/masters/` was
+//! shared and a session directory was not the whole story.)
 
 use std::fs;
 use std::io::{Read, Write};
@@ -196,10 +204,11 @@ pub fn master_path(
         ))
 }
 
-/// Where a calibrated light is filed.
+/// Where a calibrated light is filed: under its session, beside the lights it was
+/// derived from, never on top of them.
 ///
-/// Mirrors [`frame_path`]'s light branch exactly, one level down under
-/// `data/calibrated/`, so the two trees line up folder for folder. The `_cal`
+/// Mirrors [`frame_path`]'s light branch exactly, one level down under the
+/// session's `calibrated/`, so the two trees line up folder for folder. The `_cal`
 /// marker in the filename means a file that escapes into a stacking tool's
 /// import folder is still identifiable as ours and as derived.
 ///
@@ -211,9 +220,9 @@ pub fn calibrated_path(p: &PathParts, content_hash: &str) -> PathBuf {
     let hash8 = &content_hash[..8.min(content_hash.len())];
 
     PathBuf::from("data")
-        .join("calibrated")
         .join("sessions")
         .join(session_dir(p))
+        .join("calibrated")
         .join("lights")
         .join(slug(p.target.as_deref().unwrap_or("unsorted")))
         .join(format!("p{:02}", p.panel_index.unwrap_or(0)))
@@ -637,9 +646,10 @@ mod tests {
     }
 
     #[test]
-    fn calibrated_lights_mirror_the_light_tree() {
+    fn calibrated_lights_mirror_the_light_tree_inside_the_session() {
         // Folder for folder the same as `frame_path`'s light branch, one level
-        // down: the point is that the two trees can be compared directly.
+        // down under the session's own `calibrated/`: the point is that the two
+        // trees can be compared directly, and that the session holds both.
         let parts = parts(FrameType::Light);
         let out_hash = "9876543210fedcba".repeat(4);
         let calibrated = calibrated_path(&parts, &out_hash);
@@ -647,14 +657,20 @@ mod tests {
 
         assert_eq!(
             calibrated.to_str().unwrap(),
-            "data/calibrated/sessions/12/lights/m-31/p00/esprit100-asi2600mm/ha/\
+            "data/sessions/12/calibrated/lights/m-31/p00/esprit100-asi2600mm/ha/\
              20260725-221403_300s_g100_cal_98765432.fits"
         );
         // Same directory structure below the two roots.
         assert_eq!(
-            calibrated.strip_prefix("data/calibrated").unwrap().parent(),
-            original.strip_prefix("data").unwrap().parent()
+            calibrated
+                .strip_prefix("data/sessions/12/calibrated")
+                .unwrap()
+                .parent(),
+            original.strip_prefix("data/sessions/12").unwrap().parent()
         );
+        // And the original is untouched by any of this: a calibrated light is an
+        // additional file, never a replacement.
+        assert_ne!(calibrated, original);
         // The output is named by its *own* hash, not the source frame's, which is
         // what lets a recalibration coexist with what it supersedes.
         assert!(!calibrated.to_str().unwrap().contains("abcdef01"));

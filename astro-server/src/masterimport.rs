@@ -620,11 +620,16 @@ pub struct MasterCopy {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "outcome", rename_all = "lowercase")]
 pub enum CopyOutcome {
-    Copied { master_id: i64, path: String },
+    Copied {
+        master_id: i64,
+        path: String,
+    },
     /// This master had already been copied into that session. The bytes are a
     /// pure function of the source and the target session, so re-copying is a
     /// no-op rather than a second quarter-gigabyte file.
-    Duplicate { master_id: i64 },
+    Duplicate {
+        master_id: i64,
+    },
 }
 
 /// Copy a master into another session, so that session can calibrate with it.
@@ -1010,7 +1015,11 @@ mod tests {
         assert_eq!(original.data, copy.data, "the pixels were re-encoded");
         assert_eq!(header.get_i64("SESSION"), Some(borrower));
         assert_eq!(header.get_i64("MSTRCOPY"), Some(master_id));
-        assert_eq!(header.get_i64("STACKCNT"), Some(40), "a source card was lost");
+        assert_eq!(
+            header.get_i64("STACKCNT"),
+            Some(40),
+            "a source card was lost"
+        );
 
         // Copying again is a no-op rather than a second quarter-gigabyte file.
         let again = copy_into_session(
@@ -1070,12 +1079,11 @@ mod tests {
             |_| 1600,
         );
         h.scan().await.unwrap();
-        let borrower: i64 = sqlx::query_scalar(
-            "SELECT session_id FROM frames WHERE frame_type = 'light' LIMIT 1",
-        )
-        .fetch_one(&h.state.db.read)
-        .await
-        .unwrap();
+        let borrower: i64 =
+            sqlx::query_scalar("SELECT session_id FROM frames WHERE frame_type = 'light' LIMIT 1")
+                .fetch_one(&h.state.db.read)
+                .await
+                .unwrap();
         assert_ne!(borrower, owner);
 
         let dark_assignments = || async {
@@ -1106,13 +1114,12 @@ mod tests {
         .unwrap();
         crate::matcher::run(&h.state.db, None).await.unwrap();
 
-        let chosen: Option<i64> = sqlx::query_scalar(
-            "SELECT master_id FROM calibration_assignments WHERE role = 'dark'",
-        )
-        .fetch_optional(&h.state.db.read)
-        .await
-        .unwrap()
-        .flatten();
+        let chosen: Option<i64> =
+            sqlx::query_scalar("SELECT master_id FROM calibration_assignments WHERE role = 'dark'")
+                .fetch_optional(&h.state.db.read)
+                .await
+                .unwrap()
+                .flatten();
         let chosen = chosen.expect("the copy should now calibrate this session's light");
         assert_ne!(chosen, master_id, "it must be the copy, not the original");
         assert_eq!(

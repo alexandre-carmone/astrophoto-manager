@@ -310,7 +310,12 @@ fn CandidatePicker(
             if let Some(m) = body.as_object_mut() {
                 m.insert("role".into(), json!(role));
                 m.insert(
-                    if kind == "master" { "master_id" } else { "group_id" }.into(),
+                    if kind == "master" {
+                        "master_id"
+                    } else {
+                        "group_id"
+                    }
+                    .into(),
                     json!(id),
                 );
             }
@@ -768,7 +773,11 @@ fn BuildView(preselected_group: RwSignal<Option<i64>>) -> impl IntoView {
 
 /// Rejection algorithms, in the order they make sense to reach for.
 const REJECTIONS: [(&str, &str, &str); 5] = [
-    ("none", "None", "Combine everything. Fine when you trust the set."),
+    (
+        "none",
+        "None",
+        "Combine everything. Fine when you trust the set.",
+    ),
     (
         "min_max",
         "Min/max",
@@ -863,7 +872,11 @@ pub fn StackForm(
     #[prop(optional)] session_id: Option<i64>,
 ) -> impl IntoView {
     let scope_all = RwSignal::new(false);
-    let types = RwSignal::new(vec!["dark".to_string(), "flat".to_string(), "bias".to_string()]);
+    let types = RwSignal::new(vec![
+        "dark".to_string(),
+        "flat".to_string(),
+        "bias".to_string(),
+    ]);
     let combine = RwSignal::new("mean".to_string());
     let rejection = RwSignal::new("winsorized_sigma".to_string());
     let sigma_low = RwSignal::new(3.0f64);

@@ -120,7 +120,8 @@ data/sessions/12/
 ├── flats/esprit100-asi2600mm/ha/…
 ├── darks/zwo-asi2600mm-pro/b1x1_g100_o30/300s_m10C/…
 ├── bias/zwo-asi2600mm-pro/b1x1_g100_o30/…
-└── masters/dark/zwo-asi2600mm-pro/…
+├── masters/dark/zwo-asi2600mm-pro/…
+└── calibrated/lights/m-31/p00/esprit100-asi2600mm/ha/…
 ```
 
 The directory is the session **id** and nothing else. A night typed a day off or
@@ -150,6 +151,13 @@ uncompressed by default: FITS from a cooled sensor is close to incompressible, s
 compressing costs a long wait for a few percent. Calibrated lights are opt-in —
 derived from what is already in the archive, and roughly a doubling of it.
 
+Every category is a checkbox, including the frames themselves, so the other
+common ask — the calibrated lights alone, ready to hand to a stacker — is the
+"Calibrated lights only" button rather than a fifty-gigabyte download of what
+they were made from. The frame rows stay in `manifest.json` even then, with a
+null `export_path`: a calibrated file's exposure, target and pointing live on the
+row it came from, so dropping them would make the archive unreadable.
+
 **Building this session's masters** — a session has a Build masters panel with
 the same form the Calibration tab uses: combine, rejection, normalization,
 pedestal, bit depth, minimum frame count, bias subtraction. What it changes is the
@@ -165,8 +173,18 @@ normalization, cosmetic correction and output depth the Calibration tab offers,
 applied to this session's lights only. Stacking re-runs the matcher when it
 finishes, so by the time a build reports "done" the plan under the calibrate
 button already reads *"42 of 60 lights ready"* — and the ones that are not say
-why. Originals are never modified; each calibrated frame is a new file under
-`data/calibrated/sessions/<id>/`.
+why.
+
+**A calibrated light never replaces the light it came from.** The original FITS
+is never modified — its content hash is its identity, and its library path and
+thumbnail both key on it — so calibration *adds* a file: the session grows a
+`calibrated/lights/…` subtree mirroring its own `lights/…` tree, folder for
+folder, and both stay side by side under the session. `diff -qr lights
+calibrated` answers "what have I calibrated so far", the `_cal` in each filename
+keeps a file identifiable as derived once it escapes into a stacking tool's import
+folder, and recalibrating with different settings writes a new file beside the old
+one rather than over it — the calibrated frame is named by its *own* hash, which
+is what lets a recalibration supersede rather than overwrite.
 
 **Copying a master into another session** — the sanctioned way to use one night's
 calibration on another. The Masters panel copies in both directions: *Copy to

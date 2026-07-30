@@ -164,10 +164,14 @@ pub fn follow_job(job: RwSignal<Option<i64>>, progress: RwSignal<Option<Value>>)
         let job_id = job.get()?;
         let source = web_sys::EventSource::new(&format!("/api/ingest/{job_id}/events")).ok()?;
 
-        let on_message = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
-            move |ev: web_sys::MessageEvent| {
-                let Some(text) = ev.data().as_string() else { return };
-                let Ok(value) = serde_json::from_str::<Value>(&text) else { return };
+        let on_message =
+            Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
+                let Some(text) = ev.data().as_string() else {
+                    return;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    return;
+                };
                 let state = api::s(&value, "state");
                 progress.set(Some(value));
                 if matches!(
@@ -177,8 +181,7 @@ pub fn follow_job(job: RwSignal<Option<i64>>, progress: RwSignal<Option<Value>>)
                     // The library changed; let every tab know.
                     bump_revision();
                 }
-            },
-        );
+            });
         source.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
         // Leaked deliberately: the closure must outlive this scope for as long
         // as the EventSource can fire, and the source is closed above.

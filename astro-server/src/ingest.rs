@@ -2849,7 +2849,10 @@ pub(crate) mod tests {
             .find(|u| u.role == "dark")
             .expect("the dark role must be reported as unmatched");
         let why = miss.nearest_miss.clone().unwrap_or_default();
-        assert!(why.contains("copy it into this session"), "unhelpful: {why}");
+        assert!(
+            why.contains("copy it into this session"),
+            "unhelpful: {why}"
+        );
     }
 
     #[tokio::test]

@@ -146,14 +146,13 @@ impl Config {
         self.library_root.join("data")
     }
 
-    /// Where built master frames live.
-    pub fn masters_dir(&self) -> PathBuf {
-        self.data_dir().join("masters")
-    }
-
-    /// Where calibrated lights live, in a tree parallel to `data/sessions`.
-    pub fn calibrated_dir(&self) -> PathBuf {
-        self.data_dir().join("calibrated")
+    /// Where sessions live, and with them everything the library holds: frames,
+    /// the masters built from them, and calibrated output. There is deliberately
+    /// no `masters_dir` or `calibrated_dir` beside this one any more — both were
+    /// top-level trees before calibration became session-owned, and a helper
+    /// pointing at a directory nothing writes to is how a stale layout survives.
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.data_dir().join("sessions")
     }
 
     pub fn cpu_workers(&self) -> usize {

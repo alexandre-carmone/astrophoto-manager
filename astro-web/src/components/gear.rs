@@ -311,7 +311,9 @@ fn TrainPanel(
     };
 
     let do_merge = move |_| {
-        let Some(source) = merge_target.get() else { return };
+        let Some(source) = merge_target.get() else {
+            return;
+        };
         busy.set(true);
         leptos::task::spawn_local(async move {
             let _ = api::post_json::<Value>(

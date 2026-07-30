@@ -31,7 +31,9 @@ use serde_json::{Value, json};
 
 use crate::api;
 use crate::components::calibration::{CalibrateForm, StackForm};
-use crate::components::common::{Field, Load, ProgressPanel, bump_revision, fetch_into, follow_job};
+use crate::components::common::{
+    Field, Load, ProgressPanel, bump_revision, fetch_into, follow_job,
+};
 use crate::components::fields::SessionFields;
 
 /// The optional facts a user can assert about an import, overriding the headers.
@@ -286,7 +288,10 @@ where
         ("darks", api::i(&session, "dark_count").unwrap_or(0)),
         ("flats", api::i(&session, "flat_count").unwrap_or(0)),
         ("bias", api::i(&session, "bias_count").unwrap_or(0)),
-        ("dark-flats", api::i(&session, "darkflat_count").unwrap_or(0)),
+        (
+            "dark-flats",
+            api::i(&session, "darkflat_count").unwrap_or(0),
+        ),
     ];
 
     view! {
@@ -743,8 +748,8 @@ where
         busy.set(true);
         leptos::task::spawn_local(async move {
             let verb = if confirm { "confirm" } else { "discard" };
-            let _ = api::post_json::<Value>(&format!("/api/ingest/{job_id}/{verb}"), &json!({}))
-                .await;
+            let _ =
+                api::post_json::<Value>(&format!("/api/ingest/{job_id}/{verb}"), &json!({})).await;
             busy.set(false);
             on_answer();
             bump_revision();
@@ -1146,7 +1151,10 @@ impl MasterForm {
     fn to_json(self, session_id: i64) -> Value {
         let mut map = serde_json::Map::new();
         map.insert("session_id".into(), json!(session_id));
-        map.insert("is_bias_subtracted".into(), json!(self.bias_subtracted.get()));
+        map.insert(
+            "is_bias_subtracted".into(),
+            json!(self.bias_subtracted.get()),
+        );
         map.insert("is_scalable".into(), json!(self.is_scalable()));
         let kind = self.master_type.get();
         if !kind.is_empty() {
@@ -1869,6 +1877,7 @@ fn BuildMastersPanel(session_id: i64) -> impl IntoView {
 
 #[component]
 fn ExportPanel(session_id: i64) -> impl IntoView {
+    let frames = RwSignal::new(true);
     let masters = RwSignal::new(true);
     let calibrated = RwSignal::new(false);
     let compress = RwSignal::new(false);
@@ -1876,11 +1885,21 @@ fn ExportPanel(session_id: i64) -> impl IntoView {
 
     let query = move || {
         format!(
-            "masters={}&calibrated={}&compress={}",
+            "frames={}&masters={}&calibrated={}&compress={}",
+            frames.get(),
             masters.get(),
             calibrated.get(),
             compress.get()
         )
+    };
+
+    // "The calibrated lights, ready to stack" is the second thing anyone wants
+    // out of a session, and reaching it means unticking two boxes and ticking a
+    // third — three chances to download fifty gigabytes by accident.
+    let calibrated_only = move |_| {
+        frames.set(false);
+        masters.set(false);
+        calibrated.set(true);
     };
 
     // Re-planning on every toggle keeps the size and the link telling the same
@@ -1896,12 +1915,36 @@ fn ExportPanel(session_id: i64) -> impl IntoView {
         <section class="panel p-sp-4">
             <h2 class="section-title">"Export"</h2>
             <p class="mt-sp-1 text-xs text-text-faint">
-                "One zip: the frames as acquired in the session's own folder tree, plus a \
-                 manifest.json holding the site, the conditions and every frame's metadata. \
-                 The download streams — nothing is written to the library first."
+                "One zip: whichever of the categories below you keep, in the session's own \
+                 folder tree, plus a manifest.json holding the site, the conditions and every \
+                 frame's metadata. The download streams — nothing is written to the library \
+                 first."
             </p>
 
+            <div class="mt-sp-3">
+                <button class="btn" on:click=calibrated_only>
+                    "Calibrated lights only"
+                </button>
+            </div>
+
             <div class="mt-sp-3 space-y-sp-2">
+                <label class="flex items-start gap-sp-2 cursor-pointer">
+                    <input
+                        type="checkbox"
+                        class="mt-[3px]"
+                        prop:checked=move || frames.get()
+                        on:change=move |ev| frames.set(event_target_checked(&ev))
+                    />
+                    <span class="text-sm text-text-dim">
+                        "Include the frames as acquired"
+                        <span class="block text-xs text-text-faint">
+                            "The lights, flats, darks and bias this night produced. Untick to \
+                             take away only what was built from them; the manifest still \
+                             describes every frame either way."
+                        </span>
+                    </span>
+                </label>
+
                 <label class="flex items-start gap-sp-2 cursor-pointer">
                     <input
                         type="checkbox"
