@@ -117,6 +117,22 @@ in the session directory it was shot in while its group spans every night that
 contributed to it. Masters are the exception and live in `data/masters/`, since
 one master belongs to no single session.
 
+**Exporting a session** — the Export panel hands the whole night over as one
+streamed zip: the frames in the session's own folder tree, the masters the
+session owns, and a `manifest.json` carrying the database rows behind them. Two
+reasons it is not `zip -r data/sessions/12`. Masters live in `data/masters/`
+because they are shared, so a copy of the tree alone leaves them behind exactly
+when they matter. And the site, the Bortle, the seeing, which train shot what and
+why a frame was rejected are in the database, not in any FITS header — the
+manifest is what keeps them once the archive leaves this program.
+
+Nothing is buffered and no temporary archive is written, because a session is
+routinely tens of gigabytes; the zip is produced into the response as it is sent.
+The size is shown before the button, not after it. Entries are stored
+uncompressed by default: FITS from a cooled sensor is close to incompressible, so
+compressing costs a long wait for a few percent. Calibrated lights are opt-in —
+derived from what is already in the archive, and roughly a doubling of it.
+
 **Importing a master you already have** — a session's Masters panel takes a
 master dark, bias, flat or dark-flat that was built somewhere else — Siril, WBPP,
 N.I.N.A., or a dark library from three seasons ago — and files it exactly like

@@ -21,7 +21,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::{calibratejob, identify, ingest, masterimport, matcher, stackjob, trash};
+use crate::{calibratejob, export, identify, ingest, masterimport, matcher, stackjob, trash};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -45,6 +45,9 @@ pub fn router() -> Router<AppState> {
             "/api/sessions/:id",
             get(get_session).patch(patch_session).delete(delete_session),
         )
+        // Both static tails sit past `:id`, so neither is ambiguous with it.
+        .route("/api/sessions/:id/export", get(export_session))
+        .route("/api/sessions/:id/export/plan", get(export_session_plan))
         .route("/api/sites", get(list_sites).post(create_site))
         .route("/api/equipment", get(list_equipment))
         .route("/api/cameras/:id", axum::routing::patch(patch_camera))
@@ -112,7 +115,7 @@ async fn health() -> Json<Value> {
 /// The frame table is wide and the frontend consumes it as a map, so hand-typing
 /// a struct per query would be a large amount of code whose only job is to be
 /// kept in sync with the schema.
-fn row_to_json(row: &sqlx::sqlite::SqliteRow) -> Value {
+pub(crate) fn row_to_json(row: &sqlx::sqlite::SqliteRow) -> Value {
     let mut map = serde_json::Map::new();
     for (i, col) in row.columns().iter().enumerate() {
         let name = col.name().to_string();
@@ -968,6 +971,32 @@ async fn delete_session(
         .execute(&state.db.write)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The whole session as one ZIP, streamed.
+///
+/// See [`crate::export`] for why the planning and the sending are two steps: the
+/// response starts before the first file is read, so everything that deserves a
+/// status code has to be settled before then.
+async fn export_session(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(opts): Query<export::Options>,
+) -> Result<axum::response::Response, ApiError> {
+    let plan = export::plan(&state, id, opts).await?;
+    Ok(export::respond(plan))
+}
+
+/// What that download would be, without starting it.
+///
+/// A session export is routinely tens of gigabytes; being told the size first is
+/// the difference between a decision and a surprise.
+async fn export_session_plan(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(opts): Query<export::Options>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(export::plan(&state, id, opts).await?.summary()))
 }
 
 async fn list_sites(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {

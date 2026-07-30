@@ -384,6 +384,7 @@ fn SessionDetail(id: i64, selected: RwSignal<Option<i64>>) -> impl IntoView {
                         <SessionMasters session_id=id session=s />
                         <SessionFields session_id=id />
                         <SessionFrames session_id=id />
+                        <ExportPanel session_id=id />
                     </>
                 }.into_any(),
                 Load::Failed(e) => view! {
@@ -1623,6 +1624,140 @@ fn SessionMasters(session_id: i64, session: Value) -> impl IntoView {
                         }).collect_view()}
                     </div>
                 }.into_any()
+            }}
+        </section>
+    }
+}
+
+// ── Taking the session away ──────────────────────────────────────────────────
+
+/// One ZIP holding the night: the frames, the masters it owns, and a manifest of
+/// everything the database knows that the FITS files do not.
+///
+/// The size is fetched before the button is offered rather than after it is
+/// pressed. A session is routinely tens of gigabytes, and "142 files · 8.4 GiB"
+/// is the difference between a decision and a surprise.
+#[component]
+fn ExportPanel(session_id: i64) -> impl IntoView {
+    let masters = RwSignal::new(true);
+    let calibrated = RwSignal::new(false);
+    let compress = RwSignal::new(false);
+    let plan = RwSignal::new(Load::<Value>::Idle);
+
+    let query = move || {
+        format!(
+            "masters={}&calibrated={}&compress={}",
+            masters.get(),
+            calibrated.get(),
+            compress.get()
+        )
+    };
+
+    // Re-planning on every toggle keeps the size and the link telling the same
+    // story: the link carries exactly the options the estimate was made with.
+    Effect::new(move |_| {
+        fetch_into(
+            plan,
+            format!("/api/sessions/{session_id}/export/plan?{}", query()),
+        );
+    });
+
+    view! {
+        <section class="panel p-sp-4">
+            <h2 class="section-title">"Export"</h2>
+            <p class="mt-sp-1 text-xs text-text-faint">
+                "One zip: the frames as acquired in the session's own folder tree, plus a \
+                 manifest.json holding the site, the conditions and every frame's metadata. \
+                 The download streams — nothing is written to the library first."
+            </p>
+
+            <div class="mt-sp-3 space-y-sp-2">
+                <label class="flex items-start gap-sp-2 cursor-pointer">
+                    <input
+                        type="checkbox"
+                        class="mt-[3px]"
+                        prop:checked=move || masters.get()
+                        on:change=move |ev| masters.set(event_target_checked(&ev))
+                    />
+                    <span class="text-sm text-text-dim">
+                        "Include the master calibration frames this session owns"
+                        <span class="block text-xs text-text-faint">
+                            "They live outside the session folder because they are shared, so a \
+                             plain copy of the tree would leave them behind."
+                        </span>
+                    </span>
+                </label>
+
+                <label class="flex items-start gap-sp-2 cursor-pointer">
+                    <input
+                        type="checkbox"
+                        class="mt-[3px]"
+                        prop:checked=move || calibrated.get()
+                        on:change=move |ev| calibrated.set(event_target_checked(&ev))
+                    />
+                    <span class="text-sm text-text-dim">
+                        "Include the calibrated lights"
+                        <span class="block text-xs text-text-faint">
+                            "Off by default: they are derived from what is already in the \
+                             archive, and they roughly double its size."
+                        </span>
+                    </span>
+                </label>
+
+                <label class="flex items-start gap-sp-2 cursor-pointer">
+                    <input
+                        type="checkbox"
+                        class="mt-[3px]"
+                        prop:checked=move || compress.get()
+                        on:change=move |ev| compress.set(event_target_checked(&ev))
+                    />
+                    <span class="text-sm text-text-dim">
+                        "Compress"
+                        <span class="block text-xs text-text-faint">
+                            "Off by default. FITS from a cooled sensor barely compresses, so \
+                             this usually buys a long wait and a few percent."
+                        </span>
+                    </span>
+                </label>
+            </div>
+
+            {move || match plan.get() {
+                Load::Ready(p) => {
+                    let files = api::i(&p, "file_count").unwrap_or(0);
+                    let bytes = api::f(&p, "total_bytes").unwrap_or(0.0);
+                    let missing = p.get("missing").and_then(|v| v.as_array())
+                        .map(|a| a.len()).unwrap_or(0);
+                    view! {
+                        <div class="mt-sp-4 flex items-center gap-sp-3 flex-wrap">
+                            <a
+                                class="btn btn--primary"
+                                href=move || format!("/api/sessions/{session_id}/export?{}", query())
+                                download=true
+                            >"Download .zip"</a>
+                            <span class="text-sm text-text-muted">
+                                {files}" file"{if files == 1 { "" } else { "s" }}
+                                " · "{api::format_bytes(bytes)}
+                            </span>
+                            {(missing > 0).then(|| view! {
+                                // Said here rather than only in the manifest: a
+                                // gap in the archive is worth knowing about
+                                // before it is somebody else's problem.
+                                <span class="text-sm text-state-warn">
+                                    {missing}" file"{if missing == 1 { "" } else { "s" }}
+                                    " the library records could not be read and will be left out"
+                                </span>
+                            })}
+                        </div>
+                    }.into_any()
+                }
+                // The server's refusal is the whole message — "this session holds
+                // no file that could be found on disk" needs no rewording.
+                Load::Failed(e) => view! {
+                    <div class="mt-sp-4 text-sm text-state-err">{e}</div>
+                }.into_any(),
+                _ => view! {
+                    <div class="mt-sp-4 text-sm text-text-faint">"Measuring…"</div>
+                }.into_any(),
             }}
         </section>
     }

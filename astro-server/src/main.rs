@@ -21,6 +21,7 @@ mod catalog;
 mod config;
 mod db;
 mod error;
+mod export;
 mod frameset;
 mod identify;
 mod ingest;
