@@ -9,7 +9,12 @@
 //!
 //! The single most consequential rule in this file: **`EGAIN` is never mapped to
 //! gain.** It is electrons-per-ADU (a float around 0.25), not the camera's gain
-//! setting, and conflating them silently ruins every calibration match.
+//! setting, and conflating them silently puts every light in the wrong bucket
+//! when the library looks for a master that fits.
+//!
+//! It also decides what the library keeps at all — see [`archive_decision`]:
+//! calibrated lights are archived, and everything a folder scan sweeps up along
+//! with them (raw darks, flats, masters, stacks) is turned away with a reason.
 
 use crate::fits::{Header, parse_f64, parse_i64};
 use crate::model::{BayerPattern, CoordSource, FrameType, RowOrder, TempSource};
@@ -22,16 +27,19 @@ use crate::model::{BayerPattern, CoordSource, FrameType, RowOrder, TempSource};
 #[derive(Debug, Clone, Default)]
 pub struct FrameMeta {
     pub frame_type: Option<FrameType>,
+    /// `IMAGETYP` names a master (`Master Dark`, `MASTERFLAT`): `frame_type` is
+    /// then the kind of master, not what the file is.
+    pub is_master: bool,
     /// Set when `IMAGETYP` names something we deliberately refuse to import
     /// (focus runs, alignment exposures, live-stack previews).
     pub skip_reason: Option<&'static str>,
-    /// Confidence deducted for uncertainty about the frame type specifically.
-    ///
-    /// Recorded separately from `confidence` so an import that *asserts* the
-    /// type can credit back exactly what was taken, rather than a guess at it —
-    /// the three ways of being unsure (unrecognised `IMAGETYP`, inferred from a
-    /// directory name, nothing at all) cost different amounts.
-    pub type_penalty: f64,
+    /// How many frames were integrated into this file, when a stacking tool
+    /// said so. Absent for a single sub.
+    pub stack_count: Option<i64>,
+    /// Image planes: 1 for mono or CFA data, 3 for a debayered colour image.
+    pub color_planes: u32,
+    /// What the header says about having been calibrated.
+    pub calibration: CalibrationEvidence,
 
     pub date_obs_utc: Option<String>,
     pub exposure_s: Option<f64>,
@@ -116,6 +124,7 @@ pub fn extract(header: &Header, path_hint: Option<&str>) -> FrameMeta {
         confidence: 1.0,
         bin_x: 1,
         bin_y: 1,
+        color_planes: 1,
         temp_source: TempSource::None,
         coord_source: CoordSource::None,
         ..Default::default()
@@ -124,6 +133,11 @@ pub fn extract(header: &Header, path_hint: Option<&str>) -> FrameMeta {
     m.software = text(header, &["SWCREATE", "CREATOR", "PROGRAM", "SWOWNER"]);
 
     extract_frame_type(header, path_hint, &mut m);
+    m.stack_count = ["STACKCNT", "NCOMBINE", "NIMAGES", "NFRAMES", "NSTACK"]
+        .iter()
+        .find_map(|k| header.get_i64(k))
+        .filter(|n| *n > 0);
+    m.calibration = calibration_evidence(header, path_hint);
     extract_geometry(header, &mut m);
     extract_exposure(header, &mut m);
     extract_temperature(header, &mut m);
@@ -214,18 +228,32 @@ fn classify_from_path(path: &str) -> Option<FrameType> {
     None
 }
 
+/// Recognise the `IMAGETYP` a stacking tool writes on a master and return the
+/// kind of master it is.
+///
+/// Siril writes `Master Dark`, WBPP `MasterFlat`, some scripts just `DARK`. The
+/// marker only needs stripping: `normalize_image_type` has already reduced it to
+/// a leading `MASTER` token, and the ordinary classifier does the rest. Returns
+/// `None` when there is no marker, or when what follows it names nothing.
+pub fn master_type_from_image_type(raw: &str) -> Option<FrameType> {
+    let norm = normalize_image_type(raw);
+    let rest = norm.strip_prefix("MASTER")?.trim();
+    match classify_image_type(rest) {
+        Ok(Some(ft)) if ft != FrameType::Light => Some(ft),
+        _ => None,
+    }
+}
+
 fn extract_frame_type(header: &Header, path_hint: Option<&str>, m: &mut FrameMeta) {
     // ASIAIR writes FRAME rather than IMAGETYP.
     m.imagetyp_text = text(header, &["IMAGETYP", "FRAME", "IMGTYPE", "FRAMETYP"]);
 
-    // Every `warn` below is also recorded in `type_penalty`, so an import that
-    // asserts the type can hand back precisely this much and no more.
-    let warn_type = |m: &mut FrameMeta, penalty: f64, message: String| {
-        m.type_penalty += penalty;
-        m.warn(penalty, message);
-    };
-
     if let Some(raw) = m.imagetyp_text.clone() {
+        if let Some(ft) = master_type_from_image_type(&raw) {
+            m.frame_type = Some(ft);
+            m.is_master = true;
+            return;
+        }
         let norm = normalize_image_type(&raw);
         match classify_image_type(&norm) {
             Err(reason) => {
@@ -237,7 +265,7 @@ fn extract_frame_type(header: &Header, path_hint: Option<&str>, m: &mut FrameMet
                 return;
             }
             Ok(None) => {
-                warn_type(m, 0.3, format!("unrecognised IMAGETYP {raw:?}"));
+                m.warn(0.3, format!("unrecognised IMAGETYP {raw:?}"));
             }
         }
     }
@@ -245,8 +273,7 @@ fn extract_frame_type(header: &Header, path_hint: Option<&str>, m: &mut FrameMet
     if let Some(path) = path_hint {
         if let Some(ft) = classify_from_path(path) {
             m.frame_type = Some(ft);
-            warn_type(
-                m,
+            m.warn(
                 0.3,
                 format!("frame type {ft} inferred from the directory name, not the header"),
             );
@@ -254,11 +281,175 @@ fn extract_frame_type(header: &Header, path_hint: Option<&str>, m: &mut FrameMet
         }
     }
 
-    warn_type(
-        m,
-        0.6,
-        "no IMAGETYP and no usable path hint; type is a guess".to_string(),
-    );
+    m.warn(0.6, "no IMAGETYP and no usable path hint; type is a guess");
+}
+
+// ── What gets archived ───────────────────────────────────────────────────────
+
+/// Whether a file belongs in the library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveDecision {
+    /// A light: archive it.
+    Light,
+    /// Anything else, with a sentence for the import log.
+    Skip(String),
+}
+
+/// Decide whether a file is a light to archive, or something to turn away.
+///
+/// The library keeps calibrated lights and nothing else; masters have their own
+/// door. A folder of calibrated output routinely holds more than the lights —
+/// the raw darks next to them, the masters Siril built, an integration — and
+/// each is refused with the reason, rather than filed as a light or dropped
+/// without a word.
+///
+/// A file whose header names no type at all is archived as a light. It has
+/// already lost confidence for the missing `IMAGETYP`, so it lands in the review
+/// queue; refusing it outright would make a DSLR conversion impossible to keep.
+/// The order matters: a master's `IMAGETYP` is otherwise unrecognised, and an
+/// unrecognised type falls through to "light".
+pub fn archive_decision(m: &FrameMeta) -> ArchiveDecision {
+    if let Some(reason) = m.skip_reason {
+        return ArchiveDecision::Skip(reason.to_string());
+    }
+    match (m.is_master, m.frame_type) {
+        (true, Some(FrameType::Dark | FrameType::Bias)) => {
+            let ft = m.frame_type.unwrap();
+            return ArchiveDecision::Skip(format!(
+                "master {ft}: masters are not lights — import it on the Masters page"
+            ));
+        }
+        (true, Some(ft)) => {
+            return ArchiveDecision::Skip(format!(
+                "master {ft}: flats are not kept, since they only fit the night they were shot"
+            ));
+        }
+        (false, Some(ft @ (FrameType::Dark | FrameType::Bias))) => {
+            return ArchiveDecision::Skip(format!(
+                "raw {ft} frame: calibration frames are not archived — build a master and import it on the Masters page"
+            ));
+        }
+        (false, Some(ft @ (FrameType::Flat | FrameType::DarkFlat))) => {
+            return ArchiveDecision::Skip(format!(
+                "raw {ft} frame: flats are applied when calibrating, before the lights are imported, and are not kept"
+            ));
+        }
+        _ => {}
+    }
+    if let Some(n) = m.stack_count.filter(|n| *n > 1) {
+        return ArchiveDecision::Skip(format!(
+            "an integration of {n} frames, not a single sub"
+        ));
+    }
+    if !matches!(m.color_planes, 1 | 3) {
+        return ArchiveDecision::Skip(format!(
+            "an image cube of {} planes, not a mono or colour light",
+            m.color_planes
+        ));
+    }
+    ArchiveDecision::Light
+}
+
+// ── Calibration evidence ─────────────────────────────────────────────────────
+
+/// What a header says about the frame having been calibrated.
+///
+/// There is no reliable "this was calibrated" card: MaxIm writes `CALSTAT`,
+/// PixInsight `PEDESTAL` and `HISTORY` lines, Siril its own `HISTORY` and a
+/// `pp_` filename prefix. So this collects every hint and only one conclusion
+/// is drawn from it — [`CalibrationEvidence::looks_raw`], which is a warning on
+/// import and never a refusal.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CalibrationEvidence {
+    /// Samples are floating point. Every calibrating tool writes floats by
+    /// default; capture software writes integers.
+    pub float_samples: bool,
+    /// Human-readable hints that the frame was calibrated, beyond the sample
+    /// type.
+    pub signals: Vec<String>,
+    /// The tool that calibrated it, when the header gives it away.
+    pub calibrated_by: Option<&'static str>,
+}
+
+impl CalibrationEvidence {
+    /// Integer samples and not a single sign of calibration: most likely a raw
+    /// light imported by mistake.
+    pub fn looks_raw(&self) -> bool {
+        !self.float_samples && self.signals.is_empty()
+    }
+}
+
+/// `HISTORY`/`COMMENT` text that only a calibration step writes.
+const CALIBRATION_HISTORY_WORDS: &[&str] = &[
+    "CALIBRAT",
+    "IMAGECALIBRATION",
+    "PREPROCESS",
+    "MASTER DARK",
+    "MASTER BIAS",
+    "MASTER FLAT",
+    "MASTER-DARK",
+    "MASTER-FLAT",
+    "MASTERDARK",
+    "MASTERFLAT",
+];
+
+pub fn calibration_evidence(header: &Header, path_hint: Option<&str>) -> CalibrationEvidence {
+    let mut ev = CalibrationEvidence {
+        float_samples: header.get_i64("BITPIX").is_some_and(|b| b < 0),
+        ..Default::default()
+    };
+
+    if let Some(v) = header.get("CALSTAT") {
+        ev.signals.push(format!("CALSTAT = '{v}'"));
+        ev.calibrated_by.get_or_insert("maxim");
+    }
+    if header.contains("PEDESTAL") {
+        ev.signals.push("PEDESTAL card".to_string());
+    }
+
+    let mut history_hit = false;
+    for card in &header.cards {
+        if !matches!(card.keyword.as_str(), "HISTORY" | "COMMENT") {
+            continue;
+        }
+        let Some(text) = card.comment.as_deref() else {
+            continue;
+        };
+        let upper = text.to_ascii_uppercase();
+        if upper.contains("PIXINSIGHT") || upper.contains("IMAGECALIBRATION") {
+            ev.calibrated_by = Some("pixinsight");
+        } else if upper.contains("SIRIL") {
+            ev.calibrated_by.get_or_insert("siril");
+        }
+        if !history_hit && CALIBRATION_HISTORY_WORDS.iter().any(|w| upper.contains(w)) {
+            history_hit = true;
+            ev.signals.push(format!("{}: {text}", card.keyword));
+        }
+    }
+
+    // Every program card, not just the first: capture software's SWCREATE
+    // usually survives into the calibrated file next to the calibrator's own.
+    for k in ["SWCREATE", "CREATOR", "PROGRAM", "SWOWNER", "SOFTWARE"] {
+        let Some(v) = header.get(k) else { continue };
+        let upper = v.to_ascii_uppercase();
+        if upper.contains("SIRIL") {
+            ev.calibrated_by.get_or_insert("siril");
+            ev.signals.push(format!("{k} = '{v}'"));
+        } else if upper.contains("PIXINSIGHT") {
+            ev.calibrated_by = Some("pixinsight");
+            ev.signals.push(format!("{k} = '{v}'"));
+        }
+    }
+
+    // Siril prefixes the output of its preprocessing step with `pp_`.
+    if let Some(name) = path_hint.and_then(|p| p.rsplit(['/', '\\']).next()) {
+        if name.to_ascii_lowercase().starts_with("pp_") {
+            ev.signals.push("pp_ filename prefix".to_string());
+            ev.calibrated_by.get_or_insert("siril");
+        }
+    }
+
+    ev
 }
 
 // ── Geometry, binning, ROI ───────────────────────────────────────────────────
@@ -267,6 +458,10 @@ fn extract_geometry(header: &Header, m: &mut FrameMeta) {
     m.width_px = header.get_i64("NAXIS1").map(|v| v as u32);
     m.height_px = header.get_i64("NAXIS2").map(|v| v as u32);
     m.bitpix = header.get_i64("BITPIX");
+    m.color_planes = match header.get_i64("NAXIS") {
+        Some(3) => header.get_i64("NAXIS3").unwrap_or(1).max(1) as u32,
+        _ => 1,
+    };
 
     let (bx, by) = binning(header);
     m.bin_x = bx;
@@ -672,13 +867,18 @@ mod tests {
     }
 
     fn meta_with_path(extra: &[(&str, &str)], path: Option<&str>) -> FrameMeta {
-        let mut cards: Vec<(&str, &str)> = vec![
+        // A test overriding one of the structural cards replaces it rather than
+        // adding a second copy, which the index would ignore.
+        let mut cards: Vec<(&str, &str)> = [
             ("SIMPLE", "T"),
             ("BITPIX", "16"),
             ("NAXIS", "2"),
             ("NAXIS1", "6248"),
             ("NAXIS2", "4176"),
-        ];
+        ]
+        .into_iter()
+        .filter(|(k, _)| !extra.iter().any(|(e, _)| e == k))
+        .collect();
         cards.extend_from_slice(extra);
         let bytes = build_header_blocks(&cards);
         let h = parse_header(&bytes).unwrap();
@@ -831,6 +1031,122 @@ mod tests {
         let m = meta_with_path(&[], Some("/data/session/x.fits"));
         assert_eq!(m.frame_type, None);
         assert!(m.needs_review());
+    }
+
+    // ── What gets archived ───────────────────────────────────────────────────
+
+    fn decision(extra: &[(&str, &str)]) -> ArchiveDecision {
+        archive_decision(&meta(extra))
+    }
+
+    #[test]
+    fn a_light_is_archived() {
+        assert_eq!(decision(&[("IMAGETYP", "'Light Frame'")]), ArchiveDecision::Light);
+    }
+
+    #[test]
+    fn a_file_with_no_type_at_all_is_archived_but_reviewed() {
+        let m = meta_with_path(&[], Some("/data/session/x.fits"));
+        assert_eq!(archive_decision(&m), ArchiveDecision::Light);
+        assert!(m.needs_review());
+    }
+
+    #[test]
+    fn raw_calibration_frames_are_turned_away_with_the_reason() {
+        for (raw, needle) in [
+            ("Dark Frame", "Masters page"),
+            ("Bias Frame", "Masters page"),
+            ("Flat Field", "not kept"),
+            ("Dark Flat", "not kept"),
+        ] {
+            match decision(&[("IMAGETYP", &format!("'{raw}'"))]) {
+                ArchiveDecision::Skip(why) => assert!(why.contains(needle), "{raw}: {why}"),
+                other => panic!("{raw} was {other:?}"),
+            }
+        }
+    }
+
+    /// "Master Dark" is not a frame type the classifier knows; without the
+    /// master check first it would fall through to "unrecognised, so a light".
+    #[test]
+    fn masters_are_recognised_before_the_light_default() {
+        for raw in ["Master Dark", "MASTERFLAT", "Master_Bias", "masterdark"] {
+            let m = meta(&[("IMAGETYP", &format!("'{raw}'"))]);
+            assert!(m.is_master, "{raw}");
+            assert!(
+                matches!(archive_decision(&m), ArchiveDecision::Skip(ref w) if w.starts_with("master")),
+                "{raw}"
+            );
+        }
+        assert_eq!(master_type_from_image_type("Master Dark"), Some(FrameType::Dark));
+        assert_eq!(master_type_from_image_type("MasterFlat"), Some(FrameType::Flat));
+        assert_eq!(master_type_from_image_type("Dark"), None);
+        assert_eq!(master_type_from_image_type("Master Light"), None);
+    }
+
+    #[test]
+    fn an_integration_is_not_a_sub() {
+        for k in ["STACKCNT", "NCOMBINE"] {
+            match decision(&[("IMAGETYP", "'Light Frame'"), (k, "42")]) {
+                ArchiveDecision::Skip(why) => assert!(why.contains("42"), "{why}"),
+                other => panic!("{k}: {other:?}"),
+            }
+        }
+        // A count of one is a single sub that a tool annotated.
+        assert_eq!(
+            decision(&[("IMAGETYP", "'Light Frame'"), ("NCOMBINE", "1")]),
+            ArchiveDecision::Light
+        );
+    }
+
+    #[test]
+    fn colour_lights_are_archived_and_cubes_are_not() {
+        let rgb = meta(&[("NAXIS", "3"), ("NAXIS3", "3"), ("IMAGETYP", "'Light'")]);
+        assert_eq!(rgb.color_planes, 3);
+        assert_eq!(archive_decision(&rgb), ArchiveDecision::Light);
+        let cube = meta(&[("NAXIS", "3"), ("NAXIS3", "12"), ("IMAGETYP", "'Light'")]);
+        assert!(matches!(archive_decision(&cube), ArchiveDecision::Skip(_)));
+    }
+
+    // ── Calibration evidence ─────────────────────────────────────────────────
+
+    #[test]
+    fn an_integer_light_with_no_calibration_trace_looks_raw() {
+        let m = meta(&[("IMAGETYP", "'Light Frame'"), ("SWCREATE", "'N.I.N.A.'")]);
+        assert!(m.calibration.looks_raw());
+        assert_eq!(m.calibration.calibrated_by, None);
+    }
+
+    #[test]
+    fn float_samples_alone_are_enough_not_to_look_raw() {
+        let m = meta(&[("BITPIX", "-32")]);
+        assert!(m.calibration.float_samples);
+        assert!(!m.calibration.looks_raw());
+    }
+
+    #[test]
+    fn calibration_cards_are_recognised() {
+        let m = meta(&[("CALSTAT", "'BDF'")]);
+        assert!(!m.calibration.looks_raw());
+        assert_eq!(m.calibration.calibrated_by, Some("maxim"));
+
+        let m = meta(&[("PEDESTAL", "100")]);
+        assert!(!m.calibration.looks_raw());
+
+        let m = meta(&[("HISTORY", "ImageCalibration.masterDark.fileName: x.xisf")]);
+        assert!(!m.calibration.looks_raw());
+        assert_eq!(m.calibration.calibrated_by, Some("pixinsight"));
+    }
+
+    #[test]
+    fn siril_is_recognised_by_its_program_card_or_its_prefix() {
+        let m = meta(&[("SWCREATE", "'N.I.N.A.'"), ("PROGRAM", "'Siril v1.2.4'")]);
+        assert_eq!(m.calibration.calibrated_by, Some("siril"));
+        assert!(!m.calibration.looks_raw());
+
+        let m = meta_with_path(&[], Some("/process/pp_light_00001.fit"));
+        assert_eq!(m.calibration.calibrated_by, Some("siril"));
+        assert!(!m.calibration.looks_raw());
     }
 
     // ── Binning ──────────────────────────────────────────────────────────────

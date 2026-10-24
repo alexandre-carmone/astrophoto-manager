@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(curl -s http://127.0.0.1:8099/api/stats/overview)",
+      "Bash(python3 -m json.tool)"
+    ]
+  }
+}

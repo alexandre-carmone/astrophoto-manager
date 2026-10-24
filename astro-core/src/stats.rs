@@ -19,7 +19,7 @@
 //! Bumping [`DETECTOR_VERSION`] marks every stored measurement stale so a
 //! background pass can recompute it.
 
-use crate::fits::Image;
+use crate::fits::{BitPix, Image};
 use crate::model::{BayerPattern, RowOrder};
 
 /// Increment when any measurement in this module changes meaning.
@@ -102,7 +102,23 @@ pub struct StatsOptions {
     /// arcseconds. Without it the arcsecond field stays None.
     pub pixel_scale_asec: Option<f64>,
     /// Value at which the sensor clips. Falls back to the FITS type's ceiling.
+    /// Ignored for normalised float data, where an ADU ceiling means nothing;
+    /// see [`NORMALISED_SATURATION`].
     pub saturation_adu: Option<f32>,
+}
+
+/// Clipping level assumed for normalised floating-point data.
+///
+/// Siril and PixInsight write calibrated lights as 32-bit floats scaled to
+/// `[0, 1]`, so the camera's full well (65535 ADU) would never trigger and every
+/// saturated star would be measured as if it were a real profile. Dark
+/// subtraction and the flat division move a clipped pixel a little either side
+/// of 1.0, hence the margin.
+pub const NORMALISED_SATURATION: f32 = 0.95;
+
+/// Whether a frame holds floating-point samples scaled to roughly `[0, 1]`.
+pub fn is_normalised(image: &Image, max: f32) -> bool {
+    matches!(image.spec.bitpix, BitPix::F32 | BitPix::F64) && max <= 1.5
 }
 
 /// A grid of per-tile background level and noise.
@@ -295,9 +311,8 @@ fn clipped_median_mad(values: &mut Vec<f32>) -> (f32, f32) {
 /// Median via quickselect — O(n) rather than the O(n log n) of a full sort,
 /// which is worth it when this runs once per tile on a 26 MP frame.
 ///
-/// Returns the upper of the two middle values for an even count. That is fine
-/// for a background tile estimate; [`crate::stack`] deliberately does not use it
-/// for median combination, where the half-step bias is measurable.
+/// Returns the upper of the two middle values for an even count, which is fine
+/// for a background tile estimate.
 pub(crate) fn median_of(values: &mut [f32]) -> f32 {
     if values.is_empty() {
         return 0.0;
@@ -641,10 +656,6 @@ pub fn measure(image: &Image, opts: &StatsOptions) -> FrameStats {
     let plane = to_plane(image, opts);
     let bg = estimate_background(&plane);
 
-    let saturation = opts
-        .saturation_adu
-        .unwrap_or_else(|| image.spec.saturation_value() as f32);
-
     let mut stats = FrameStats {
         detection_bin: plane.bin,
         background_median: bg.global_median,
@@ -657,15 +668,19 @@ pub fn measure(image: &Image, opts: &StatsOptions) -> FrameStats {
     let mut min = f32::MAX;
     let mut max = f32::MIN;
     let mut sum = 0.0f64;
-    let mut saturated = 0usize;
     for &v in &image.data {
         min = min.min(v);
         max = max.max(v);
         sum += v as f64;
-        if v >= saturation {
-            saturated += 1;
-        }
     }
+
+    let saturation = if is_normalised(image, max) {
+        NORMALISED_SATURATION
+    } else {
+        opts.saturation_adu
+            .unwrap_or_else(|| image.spec.saturation_value() as f32)
+    };
+    let saturated = image.data.iter().filter(|&&v| v >= saturation).count();
     stats.min_adu = if image.data.is_empty() { 0.0 } else { min };
     stats.max_adu = if image.data.is_empty() { 0.0 } else { max };
     stats.mean_adu = if image.data.is_empty() {
@@ -1183,6 +1198,37 @@ mod tests {
         );
         assert_eq!(stats.max_adu, 65535.0);
         assert!((stats.saturated_fraction - 2.0 / 4096.0).abs() < 1e-6);
+    }
+
+    /// Siril and PixInsight write calibrated lights as floats in [0, 1]. The
+    /// camera's ADU ceiling is meaningless there, so a clipped star must still
+    /// be recognised as clipped.
+    #[test]
+    fn normalised_float_data_uses_a_unit_saturation_level() {
+        let scale = 1.0 / 65535.0;
+        let mut stars = grid_stars(384, 384, 32);
+        let normalise = |mut img: Image| {
+            img.spec.bitpix = BitPix::F32;
+            img.spec.bzero = 0.0;
+            for v in &mut img.data {
+                *v = (*v * scale).min(1.0);
+            }
+            img
+        };
+        let opts = StatsOptions {
+            saturation_adu: Some(65535.0),
+            ..Default::default()
+        };
+        let clean = measure(&normalise(synth(384, 384, &stars, 2.0, 2.0, 10.0)), &opts);
+        stars.push((200.5, 200.5, 200000.0));
+        let clipped = measure(&normalise(synth(384, 384, &stars, 2.0, 2.0, 10.0)), &opts);
+        assert!(clipped.saturated_fraction > 0.0);
+        assert!(
+            (clean.fwhm_px.unwrap() - clipped.fwhm_px.unwrap()).abs() < 0.3,
+            "clean {:?} vs clipped {:?}",
+            clean.fwhm_px,
+            clipped.fwhm_px
+        );
     }
 
     // ── Thumbnails ───────────────────────────────────────────────────────────

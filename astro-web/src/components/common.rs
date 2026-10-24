@@ -1,5 +1,6 @@
-//! Shared frontend plumbing: the loading state machine, the tab enum, and the
-//! handful of presentational pieces used by more than one tab.
+//! Shared frontend plumbing: the loading state machine, the tabs and the
+//! navigation between them, and the presentational pieces used by more than one
+//! tab.
 
 use leptos::prelude::*;
 use serde_json::Value;
@@ -47,11 +48,14 @@ where
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Library,
-    /// Where frames come in. Named for what you are doing rather than for the
-    /// mechanism: you are not "importing files", you are recording a night.
+    /// Where calibrated lights come in. Named for what you are doing rather
+    /// than for the mechanism: you are not "importing files", you are recording
+    /// a night.
     Sessions,
-    Targets,
-    Calibration,
+    /// A target through one optical train: the lights that integrate together.
+    Projects,
+    /// The master bias and master dark library, shared by every session.
+    Masters,
     Gear,
 }
 
@@ -59,8 +63,8 @@ impl Tab {
     pub const ALL: [Tab; 5] = [
         Tab::Library,
         Tab::Sessions,
-        Tab::Targets,
-        Tab::Calibration,
+        Tab::Projects,
+        Tab::Masters,
         Tab::Gear,
     ];
 
@@ -68,10 +72,69 @@ impl Tab {
         match self {
             Tab::Library => "Library",
             Tab::Sessions => "Sessions",
-            Tab::Targets => "Targets",
-            Tab::Calibration => "Calibration",
+            Tab::Projects => "Projects",
+            Tab::Masters => "Masters",
             Tab::Gear => "Gear",
         }
+    }
+}
+
+/// Which tab is showing, and what each tab has open.
+///
+/// Lifted out of the tabs so they can link to each other: a project lists the
+/// sessions that fed it, a session lists its projects, and a suggestion that
+/// finds no master points at the Masters tab, filtered to the right camera.
+/// Keeping the selection here also means an open session survives a look at
+/// another tab.
+#[derive(Clone, Copy)]
+pub struct Nav {
+    pub tab: RwSignal<Tab>,
+    pub session: RwSignal<Option<i64>>,
+    pub project: RwSignal<Option<i64>>,
+    /// The camera the Masters tab is filtered to.
+    pub masters_camera: RwSignal<Option<i64>>,
+}
+
+impl Nav {
+    pub fn new() -> Self {
+        Nav {
+            tab: RwSignal::new(Tab::Library),
+            session: RwSignal::new(None),
+            project: RwSignal::new(None),
+            masters_camera: RwSignal::new(None),
+        }
+    }
+
+    pub fn open_session(self, id: i64) {
+        self.session.set(Some(id));
+        self.tab.set(Tab::Sessions);
+    }
+
+    pub fn open_project(self, id: i64) {
+        self.project.set(Some(id));
+        self.tab.set(Tab::Projects);
+    }
+
+    pub fn open_masters(self, camera_id: Option<i64>) {
+        self.masters_camera.set(camera_id);
+        self.tab.set(Tab::Masters);
+    }
+}
+
+/// The navigation context `App` provides.
+pub fn use_nav() -> Nav {
+    use_context::<Nav>().expect("App provides Nav")
+}
+
+/// How a session is named when it has no name: never blank, always identifiable.
+pub fn session_title(s: &Value) -> String {
+    let id = api::i(s, "id").unwrap_or(0);
+    match api::opt_s(s, "name") {
+        Some(name) => name,
+        None => match api::opt_s(s, "effective_night_of") {
+            Some(night) => format!("Session #{id} · {night}"),
+            None => format!("Session #{id}"),
+        },
     }
 }
 
@@ -85,6 +148,80 @@ pub fn bump_revision() {
 }
 
 // ── Presentational pieces ────────────────────────────────────────────────────
+
+/// A row of buttons, one per option, exactly one of them current.
+///
+/// Buttons rather than a `<select>` when the choice comes first and there are
+/// only a handful of answers: every option is visible without opening
+/// anything, and choosing one is a single click.
+#[component]
+pub fn TypePicker(
+    #[prop(into)] options: Vec<(&'static str, &'static str)>,
+    selected: RwSignal<String>,
+) -> impl IntoView {
+    view! {
+        <div class="flex flex-wrap gap-sp-1">
+            {options.into_iter().map(|(value, label)| {
+                let is_current = move || selected.get() == value;
+                view! {
+                    <button
+                        class=move || format!(
+                            "btn {}",
+                            if is_current() { "btn--primary" } else { "" }
+                        )
+                        on:click=move |_| selected.set(value.to_string())
+                    >{label}</button>
+                }
+            }).collect_view()}
+        </div>
+    }
+}
+
+/// The per-file outcome of an upload or a master import.
+///
+/// Both answer in the same envelope — `file`, `outcome`, an optional `detail`
+/// and a list of `warnings` — so one component renders both. The warnings are
+/// the part worth reading: none of them stopped the file, and each is a reason
+/// it may not be what you meant.
+#[component]
+pub fn ImportResults(results: Vec<Value>) -> impl IntoView {
+    view! {
+        <div class="space-y-sp-2">
+            {results.iter().map(|r| {
+                let outcome = api::s(r, "outcome");
+                let color = match outcome.as_str() {
+                    "imported" => "text-state-ok",
+                    "held" => "text-state-warn",
+                    "duplicate" | "skipped" => "text-text-muted",
+                    _ => "text-state-err",
+                };
+                let detail = api::opt_s(r, "detail");
+                let warnings: Vec<String> = r.get("warnings")
+                    .and_then(|w| w.as_array())
+                    .map(|w| w.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                view! {
+                    <div class="text-sm">
+                        <div class="flex items-baseline gap-sp-2">
+                            <span class=format!("badge {color}")>{outcome}</span>
+                            <span class="text-text-dim truncate">{api::s(r, "file")}</span>
+                            {detail.map(|d| view! {
+                                <span class="text-xs text-text-faint">{d}</span>
+                            })}
+                        </div>
+                        {(!warnings.is_empty()).then(|| view! {
+                            <ul class="mt-sp-1 ml-sp-4 space-y-sp-1">
+                                {warnings.iter().map(|w| view! {
+                                    <li class="text-xs text-state-warn">"— "{w.clone()}</li>
+                                }).collect_view()}
+                            </ul>
+                        })}
+                    </div>
+                }
+            }).collect_view()}
+        </div>
+    }
+}
 
 /// A filter name in its own colour, so channels are separable in a dense grid.
 #[component]
@@ -147,12 +284,8 @@ pub fn QualityChips(#[prop(into)] frame: Value) -> impl IntoView {
 
 // ── Job progress ─────────────────────────────────────────────────────────────
 
-/// Follow a job's SSE stream into `progress`, closing the previous stream when
-/// `job` changes.
-///
-/// Extracted rather than repeated because three call sites — import, stack and
-/// calibrate — need identical behaviour, including the leaked-closure lifetime
-/// dance, and a second copy of that is a second chance to get it wrong.
+/// Follow an import job's SSE stream into `progress`, closing the previous
+/// stream when `job` changes.
 ///
 /// `needs_confirmation` is a terminal state like any other: the job has finished
 /// asking, and is waiting on an answer.
@@ -191,62 +324,12 @@ pub fn follow_job(job: RwSignal<Option<i64>>, progress: RwSignal<Option<Value>>)
     });
 }
 
-/// The counter labels for one kind of job.
-///
-/// The server publishes every job onto one bus with one set of counter columns,
-/// because the shapes really are the same. What differs is what a unit *is* —
-/// "42 imported" and "42 masters built" are the same number meaning different
-/// things — so the wording lives here rather than in the payload.
-struct JobWords {
-    title: &'static str,
-    unit: &'static str,
-    imported: &'static str,
-    duplicates: &'static str,
-    done_note: Option<&'static str>,
-}
-
-fn words_for(kind: &str) -> JobWords {
-    match kind {
-        "stack" => JobWords {
-            title: "Stacking",
-            unit: "groups",
-            imported: "masters built",
-            duplicates: "already built",
-            done_note: Some(
-                "New masters outrank the raw sets they were built from, so calibration \
-                 assignments have been updated — except any you pinned by hand.",
-            ),
-        },
-        "calibrate" => JobWords {
-            title: "Calibrating",
-            unit: "lights",
-            imported: "calibrated",
-            duplicates: "already calibrated",
-            done_note: Some(
-                "Calibrated frames are written alongside the originals, which are never \
-                 modified. Download them from the Masters view or the frame detail panel.",
-            ),
-        },
-        _ => JobWords {
-            title: "Import progress",
-            unit: "files",
-            imported: "imported",
-            duplicates: "already in library",
-            done_note: Some(
-                "Thumbnails and star measurements are computed in the background — frames \
-                 are browsable immediately and the images fill in as they finish.",
-            ),
-        },
-    }
-}
-
-/// Progress for a job of any kind.
+/// Progress for an import.
 #[component]
 pub fn ProgressPanel<F>(progress: Value, on_cancel: F) -> impl IntoView
 where
     F: Fn(leptos::ev::MouseEvent) + 'static,
 {
-    let words = words_for(&api::s(&progress, "kind"));
     let state = api::s(&progress, "state");
     let total = api::i(&progress, "total").unwrap_or(0);
     let processed = api::i(&progress, "processed").unwrap_or(0);
@@ -269,7 +352,7 @@ where
     view! {
         <div class="border-t border-border-base pt-sp-3">
             <div class="flex items-center gap-sp-2 mb-sp-3">
-                <h2 class="section-title">{words.title}</h2>
+                <h2 class="section-title">"Import progress"</h2>
                 <span class="badge">{state.clone()}</span>
                 {running.then(|| view! {
                     <button class="btn btn--danger ml-auto" on:click=on_cancel>"Cancel"</button>
@@ -288,8 +371,8 @@ where
             }))}
 
             <div class="mt-sp-3 flex flex-wrap gap-sp-2 text-sm">
-                <span class="badge">{processed}" / "{total}" "{words.unit}</span>
-                <span class="badge text-state-ok">{imported}" "{words.imported}</span>
+                <span class="badge">{processed}" / "{total}" files"</span>
+                <span class="badge text-state-ok">{imported}" imported"</span>
                 {(held > 0).then(|| view! {
                     <span class="badge text-state-warn">{held}" awaiting confirmation"</span>
                 })}
@@ -299,7 +382,7 @@ where
                     <span class="badge text-state-warn">{warnings}" with a warning"</span>
                 })}
                 {(duplicates > 0).then(|| view! {
-                    <span class="badge">{duplicates}" "{words.duplicates}</span>
+                    <span class="badge">{duplicates}" already in library"</span>
                 })}
                 {(skipped > 0).then(|| view! {
                     <span class="badge">{skipped}" skipped"</span>
@@ -313,9 +396,12 @@ where
                 <div class="mt-sp-2 text-sm text-state-err">{e}</div>
             })}
 
-            {(state == "done").then(|| words.done_note.map(|note| view! {
-                <p class="mt-sp-3 text-xs text-text-faint">{note}</p>
-            }))}
+            {(state == "done").then(|| view! {
+                <p class="mt-sp-3 text-xs text-text-faint">
+                    "Thumbnails, star measurements and plate solves run in the background — \
+                     frames are browsable now and fill in as they finish."
+                </p>
+            })}
         </div>
     }
 }

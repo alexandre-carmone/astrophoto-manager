@@ -1,8 +1,9 @@
 //! Astrophoto Manager server.
 //!
-//! Serves both the JSON API and the compiled frontend from one binary, over one
-//! router. Point `--library-root` at where the FITS library should live and
-//! `--dist-dir` at Trunk's output.
+//! An archive of calibrated light frames, plus a shared library of master bias
+//! and master dark frames. Serves both the JSON API and the compiled frontend
+//! from one binary, over one router. Point `--library-root` at where the FITS
+//! library should live and `--dist-dir` at Trunk's output.
 
 use std::sync::Arc;
 
@@ -16,21 +17,18 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 mod api;
-mod calibratejob;
 mod catalog;
 mod config;
 mod db;
 mod error;
 mod export;
-mod frameset;
 mod identify;
 mod ingest;
 mod library;
 mod masterimport;
-mod matcher;
 mod resolve;
 mod solver;
-mod stackjob;
+mod suggest;
 mod trash;
 
 use config::Config;
@@ -75,11 +73,21 @@ async fn main() -> Result<()> {
         config.quarantine_dir(),
         config.solve_dir(),
         config.sessions_dir(),
+        config.masters_dir(),
     ] {
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     }
 
-    let db = Db::open(&config.db_path()).await?;
+    // Logged as well as returned: under `restart: unless-stopped` the refusal
+    // of an old library repeats in the container log, and it has to read as an
+    // instruction rather than a backtrace.
+    let db = match Db::open(&config.db_path()).await {
+        Ok(db) => db,
+        Err(e) => {
+            tracing::error!("{e:#}");
+            return Err(e);
+        }
+    };
 
     // Seed before anything can ask the catalogue a question. Free on every
     // start but the first after a catalogue version bump.

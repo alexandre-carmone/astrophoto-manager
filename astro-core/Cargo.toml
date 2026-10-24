@@ -4,11 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 # Shared between the native server and the wasm frontend: FITS parsing, the DTOs
-# that cross the API boundary, and the calibration scoring rules. The pixel
-# pipeline (star detection, thumbnails) is native-only and lives behind `native`.
+# that cross the API boundary, and the master-matching rules. The pixel work
+# (star detection, thumbnails) is native-only and lives behind `native`.
 [features]
 default = ["native"]
-native = ["dep:rayon", "dep:image"]
+native = ["dep:image"]
 
 [dependencies]
 serde.workspace = true
@@ -16,7 +16,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
 
-rayon = { version = "1", optional = true }
 image = { version = "0.25", default-features = false, features = [
     "jpeg",
 ], optional = true }

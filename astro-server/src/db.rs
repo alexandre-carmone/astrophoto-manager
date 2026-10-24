@@ -12,9 +12,19 @@
 use std::path::Path;
 use std::str::FromStr;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
+
+static MIGRATOR: Migrator = sqlx::migrate!("../migrations");
+
+/// Tables only a library from the raw-frame era has.
+const LEGACY_TABLES: &[&str] = &[
+    "calibration_groups",
+    "calibration_masters",
+    "calibrated_frames",
+];
 
 /// Reader and writer pools over the same database file.
 #[derive(Clone)]
@@ -54,11 +64,10 @@ impl Db {
             .context("opening the writer connection")?;
 
         // Migrations run on the writer, before any reader can observe a
-        // half-built schema.
-        sqlx::migrate!("../migrations")
-            .run(&write)
-            .await
-            .context("running migrations")?;
+        // half-built schema — and only once it is clear the file is not a
+        // library this version cannot read.
+        refuse_incompatible(&write, path).await?;
+        MIGRATOR.run(&write).await.context("running migrations")?;
 
         let read = SqlitePoolOptions::new()
             .max_connections(8)
@@ -84,7 +93,7 @@ impl Db {
             .max_lifetime(None)
             .connect_with(options.clone())
             .await?;
-        sqlx::migrate!("../migrations").run(&write).await?;
+        MIGRATOR.run(&write).await?;
         Ok(Db {
             read: write.clone(),
             write,
@@ -122,7 +131,7 @@ impl Db {
         Ok(())
     }
 
-    /// Load the calibration thresholds from `meta`, falling back to the
+    /// Load the master-matching thresholds from `meta`, falling back to the
     /// compiled-in defaults for anything missing.
     pub async fn match_config(&self) -> astro_core::calibration::MatchConfig {
         use astro_core::calibration::MatchConfig;
@@ -144,13 +153,79 @@ impl Db {
             dark_exposure_tolerance: self
                 .setting("dark_exposure_tolerance", d.dark_exposure_tolerance)
                 .await,
-            flat_max_age_days: self.setting("flat_max_age_days", d.flat_max_age_days).await,
-            flat_rotation_tolerance_deg: self
-                .setting("flat_rotation_tolerance_deg", d.flat_rotation_tolerance_deg)
+            dark_scale_min_ratio: self
+                .setting("dark_scale_min_ratio", d.dark_scale_min_ratio)
                 .await,
-            ..d
+            dark_scale_max_ratio: self
+                .setting("dark_scale_max_ratio", d.dark_scale_max_ratio)
+                .await,
         }
     }
+}
+
+/// Refuse a database this version cannot use, in words, before migrating.
+///
+/// Two cases. A library from before the rework — raw frames, calibration
+/// groups, session-owned masters — has no migration path: its raw frames have
+/// no place in a library of calibrated lights, so it is turned away with what
+/// to do instead of sqlx's "migration 2 was previously applied but is
+/// missing". And a development database whose `0001` has since been edited
+/// fails the checksum, which is just as cryptic and has a one-line fix.
+async fn refuse_incompatible(pool: &SqlitePool, path: &Path) -> Result<()> {
+    let mut legacy = false;
+    for table in LEGACY_TABLES {
+        let found: Option<(String,)> =
+            sqlx::query_as("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+                .bind(table)
+                .fetch_optional(pool)
+                .await?;
+        legacy |= found.is_some();
+    }
+
+    let has_history: Option<(String,)> = sqlx::query_as(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    let mut drifted = None;
+    if has_history.is_some() {
+        let applied: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(pool)
+                .await?;
+        for (version, checksum) in applied {
+            match MIGRATOR.iter().find(|m| m.version == version) {
+                None => legacy = true,
+                Some(m) if m.checksum.as_ref() != checksum.as_slice() => {
+                    drifted.get_or_insert(version);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    if legacy {
+        bail!(
+            "{} was created by an earlier version of Astrophoto Manager, which archived \
+             raw frames and built masters itself. This version keeps only calibrated lights \
+             and a shared library of master bias and darks, and there is no migration between \
+             the two.\n\
+             Stop the server, move library.db (with its -wal and -shm files), data/ and \
+             thumbs/ out of the library root, and start again with an empty library. Then \
+             calibrate your raw frames in Siril, PixInsight or N.I.N.A. and import the \
+             results, and import your master bias and darks on the Masters page.",
+            path.display()
+        );
+    }
+    if let Some(version) = drifted {
+        bail!(
+            "{}: migration {version} has changed since this database was created. A \
+             development database cannot follow an edited migration; delete it with \
+             `just db-reset` (imported files are left alone) and restart.",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -161,8 +236,8 @@ mod tests {
     async fn migrations_apply_and_seed_the_sentinel_rows() {
         let db = Db::open_in_memory().await.unwrap();
 
-        // The 'None' filter must exist at id 1: flat matching joins on filter
-        // equality, and a NULL filter would never match anything.
+        // The 'None' filter must exist at id 1: lights are grouped by filter,
+        // and a NULL filter would never group with anything.
         let (id, norm): (i64, String) =
             sqlx::query_as("SELECT id, norm_name FROM filters WHERE id = 1")
                 .fetch_one(&db.read)
@@ -201,181 +276,199 @@ mod tests {
         assert_eq!(db.setting("identify_min_score", 0.0).await, 0.25);
     }
 
+    /// The generated `calib_sig` on frames and on masters must both equal
+    /// `CalibSignature::to_key()`. Three copies of one expression, and the only
+    /// symptom of drift is that nothing ever matches.
     #[tokio::test]
-    async fn stacking_schema_is_in_place() {
-        let db = Db::open_in_memory().await.unwrap();
-
-        for sql in [
-            "SELECT stack_params_json, stack_job_id, stacker_version, bitpix,
-                    bayer_pattern, row_order, rejected_sample_count, thumb_state
-             FROM calibration_masters",
-            "SELECT id, source_frame_id, path, content_hash, file_size, width_px,
-                    height_px, bitpix, bayer_pattern, row_order, pedestal_adu,
-                    dark_scale, flat_norm_value, background_median, cosmetic_fixed,
-                    params_json, job_id, calibrator_version, is_superseded, created_at
-             FROM calibrated_frames",
-            "SELECT calibrated_id, role, master_id FROM calibrated_frame_masters",
-            "SELECT params_json FROM ingest_jobs",
-        ] {
-            sqlx::query(sql).fetch_optional(&db.read).await.unwrap();
-        }
-
-        assert_eq!(db.setting("stacker_version", -1i64).await, 1);
-        assert_eq!(db.setting("stack_min_frames", -1i64).await, 5);
-        assert_eq!(db.setting("flat_min_divisor", 0.0).await, 0.05);
-    }
-
-    /// The asserted frame type from 0008, and the `schema_version` that says the
-    /// whole chain ran. Kept with the newest migration rather than an older
-    /// one, so adding a migration means touching the test that tracks it.
-    #[tokio::test]
-    async fn the_import_frame_type_override_is_in_place_and_constrained() {
-        let db = Db::open_in_memory().await.unwrap();
-
-        for frame_type in ["light", "dark", "flat", "bias", "darkflat"] {
-            sqlx::query(
-                "INSERT INTO ingest_jobs (kind, state, override_frame_type)
-                 VALUES ('upload', 'queued', ?)",
-            )
-            .bind(frame_type)
-            .execute(&db.write)
-            .await
-            .unwrap_or_else(|e| panic!("frame type {frame_type} was rejected: {e}"));
-        }
-
-        // NULL is the default and means "read it from the header".
-        sqlx::query("INSERT INTO ingest_jobs (kind, state) VALUES ('scan', 'queued')")
-            .execute(&db.write)
-            .await
-            .unwrap();
-
-        // The CHECK is declared on an added column, which SQLite permits and
-        // which no test would otherwise exercise.
-        let bad = sqlx::query(
-            "INSERT INTO ingest_jobs (kind, state, override_frame_type)
-             VALUES ('upload', 'queued', 'master')",
-        )
-        .execute(&db.write)
-        .await;
-        assert!(bad.is_err(), "a nonsense frame type was accepted");
-
-        assert_eq!(db.setting("schema_version", -1i64).await, 5);
-    }
-
-    #[tokio::test]
-    async fn the_new_job_kinds_are_accepted_and_nonsense_still_is_not() {
-        // The writable_schema edit in 0007 is the kind of change that can leave
-        // the table describing one thing and enforcing another, so exercise the
-        // constraint rather than trusting the DDL text.
-        let db = Db::open_in_memory().await.unwrap();
-        for kind in ["scan", "upload", "stack", "calibrate"] {
-            sqlx::query("INSERT INTO ingest_jobs (kind, state) VALUES (?, 'queued')")
-                .bind(kind)
-                .execute(&db.write)
-                .await
-                .unwrap_or_else(|e| panic!("kind {kind} was rejected: {e}"));
-        }
-        assert!(
-            sqlx::query("INSERT INTO ingest_jobs (kind, state) VALUES ('nonsense', 'queued')")
-                .execute(&db.write)
-                .await
-                .is_err(),
-            "the CHECK stopped being enforced"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_master_in_use_cannot_be_deleted_out_from_under_a_calibrated_frame() {
-        // ON DELETE RESTRICT is the whole reason retiring exists as a concept;
-        // if it degraded to CASCADE the provenance would vanish silently.
+    async fn both_generated_signatures_equal_the_rust_key() {
+        use astro_core::calibration::CalibSignature;
         let db = Db::open_in_memory().await.unwrap();
         sqlx::query(
             "INSERT INTO cameras (id, name) VALUES (1, 'Test');
-             INSERT INTO calibration_masters
+             INSERT INTO telescopes (id, name) VALUES (1, 'Scope');
+             INSERT INTO optical_trains (id, name, telescope_id, camera_id, signature)
+             VALUES (1, 'T', 1, 1, 'T1|C1');
+             INSERT INTO frames
+                (id, path, content_hash, file_size, camera_id, optical_train_id,
+                 bin_x, bin_y, width_px, height_px, exposure_s, date_obs_utc,
+                 gain, offset_adu, readout_mode)
+             VALUES (1, 'a.fits', 'a', 1, 1, 1, 2, 2, 3000, 2000, 300,
+                     '2026-07-21T21:04:11Z', 100, 30, 'HCG'),
+                    (2, 'b.fits', 'b', 1, 1, 1, 1, 1, 6000, 4000, 300,
+                     '2026-07-21T21:04:11Z', NULL, NULL, NULL);
+             INSERT INTO masters
                 (id, master_type, path, content_hash, file_size, camera_id,
-                 calib_sig, bin_x, bin_y, width_px, height_px)
-             VALUES (1, 'bias', 'p.fits', 'h', 1, 1, 'sig', 1, 1, 10, 10);
-             INSERT INTO sessions (id) VALUES (1);
-             INSERT INTO frames
-                (id, path, content_hash, file_size, frame_type, camera_id,
-                 bin_x, bin_y, width_px, height_px, exposure_s, date_obs_utc)
-             VALUES (1, 'f.fits', 'fh', 1, 'light', 1, 1, 1, 10, 10, 300,
-                     '2026-07-21T21:04:11Z');
-             INSERT INTO calibrated_frames
-                (id, source_frame_id, path, content_hash, file_size, width_px,
-                 height_px, bitpix, params_json, calibrator_version)
-             VALUES (1, 1, 'c.fits', 'ch', 1, 10, 10, -32, '{}', 1);
-             INSERT INTO calibrated_frame_masters (calibrated_id, role, master_id)
-             VALUES (1, 'bias', 1);",
+                 bin_x, bin_y, width_px, height_px, gain, offset_adu, readout_mode)
+             VALUES (1, 'bias', 'm.fits', 'm', 1, 1, 2, 2, 3000, 2000, 100, 30, 'HCG'),
+                    (2, 'bias', 'n.fits', 'n', 1, 1, 1, 1, 6000, 4000, NULL, NULL, NULL);",
         )
         .execute(&db.write)
         .await
         .unwrap();
 
-        assert!(
-            sqlx::query("DELETE FROM calibration_masters WHERE id = 1")
-                .execute(&db.write)
-                .await
-                .is_err(),
-            "a master in use was deleted"
-        );
-
-        // Deleting the calibrated frame first releases it.
-        sqlx::query("DELETE FROM calibrated_frames WHERE id = 1")
-            .execute(&db.write)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM calibration_masters WHERE id = 1")
-            .execute(&db.write)
-            .await
-            .unwrap();
+        let known = CalibSignature {
+            camera_id: 1,
+            bin_x: 2,
+            bin_y: 2,
+            gain: Some(100),
+            offset_adu: Some(30),
+            width_px: 3000,
+            height_px: 2000,
+            readout_mode: Some("HCG".into()),
+        };
+        let unknown = CalibSignature {
+            camera_id: 1,
+            bin_x: 1,
+            bin_y: 1,
+            gain: None,
+            offset_adu: None,
+            width_px: 6000,
+            height_px: 4000,
+            readout_mode: None,
+        };
+        for (id, sig) in [(1, &known), (2, &unknown)] {
+            for table in ["frames", "masters"] {
+                let (got,): (String,) =
+                    sqlx::query_as(&format!("SELECT calib_sig FROM {table} WHERE id = ?"))
+                        .bind(id)
+                        .fetch_one(&db.read)
+                        .await
+                        .unwrap();
+                assert_eq!(got, sig.to_key(), "{table} #{id}");
+            }
+        }
     }
 
     #[tokio::test]
-    async fn only_one_live_calibration_per_light() {
+    async fn the_masters_table_enforces_the_physics() {
+        let db = Db::open_in_memory().await.unwrap();
+        sqlx::query("INSERT INTO cameras (id, name) VALUES (1, 'Test')")
+            .execute(&db.write)
+            .await
+            .unwrap();
+        let insert = |kind: &'static str, exposure: Option<f64>, sub: i64, scalable: i64| {
+            let db = db.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO masters
+                        (master_type, path, content_hash, file_size, camera_id,
+                         width_px, height_px, exposure_s, is_bias_subtracted, is_scalable)
+                     VALUES (?, ?, ?, 1, 1, 10, 10, ?, ?, ?)",
+                )
+                .bind(kind)
+                .bind(format!("{kind}{exposure:?}{sub}{scalable}.fits"))
+                .bind(format!("{kind}{exposure:?}{sub}{scalable}"))
+                .bind(exposure)
+                .bind(sub)
+                .bind(scalable)
+                .execute(&db.write)
+                .await
+            }
+        };
+        insert("dark", Some(300.0), 1, 1).await.unwrap();
+        insert("bias", None, 0, 0).await.unwrap();
+        assert!(insert("flat", None, 0, 0).await.is_err(), "a master flat was kept");
+        assert!(insert("dark", None, 0, 0).await.is_err(), "a dark with no exposure");
+        assert!(insert("dark", Some(300.0), 0, 1).await.is_err(), "scaled with its bias in");
+        assert!(insert("bias", None, 1, 1).await.is_err(), "a scalable bias");
+    }
+
+    /// Projects are kept by triggers, so no code path can forget one: a new
+    /// frame, a frame moved to another target, and a frame restored from the
+    /// trash after its project was deleted all end up with a project row.
+    #[tokio::test]
+    async fn every_identified_frame_has_a_project() {
         let db = Db::open_in_memory().await.unwrap();
         sqlx::query(
             "INSERT INTO cameras (id, name) VALUES (1, 'Test');
+             INSERT INTO telescopes (id, name) VALUES (1, 'Scope');
+             INSERT INTO optical_trains (id, name, telescope_id, camera_id, signature)
+             VALUES (1, 'T', 1, 1, 'T1|C1');
+             INSERT INTO targets (id, name, norm_name) VALUES (1, 'M 31', 'M31'), (2, 'M 33', 'M33');
              INSERT INTO frames
-                (id, path, content_hash, file_size, frame_type, camera_id,
-                 bin_x, bin_y, width_px, height_px, exposure_s, date_obs_utc)
-             VALUES (1, 'f.fits', 'fh', 1, 'light', 1, 1, 1, 10, 10, 300,
-                     '2026-07-21T21:04:11Z');
-             INSERT INTO calibrated_frames
-                (id, source_frame_id, path, content_hash, file_size, width_px,
-                 height_px, bitpix, params_json, calibrator_version)
-             VALUES (1, 1, 'a.fits', 'ah', 1, 10, 10, -32, '{}', 1);",
+                (id, path, content_hash, file_size, camera_id, optical_train_id,
+                 width_px, height_px, exposure_s, date_obs_utc, target_id)
+             VALUES (1, 'a.fits', 'a', 1, 1, 1, 10, 10, 300, '2026-07-21T21:04:11Z', 1),
+                    (2, 'b.fits', 'b', 1, 1, 1, 10, 10, 300, '2026-07-21T21:09:11Z', NULL);",
         )
         .execute(&db.write)
         .await
         .unwrap();
 
-        let second = "INSERT INTO calibrated_frames
-                (id, source_frame_id, path, content_hash, file_size, width_px,
-                 height_px, bitpix, params_json, calibrator_version)
-             VALUES (2, 1, 'b.fits', 'bh', 1, 10, 10, -32, '{}', 1)";
-        assert!(
-            sqlx::query(second).execute(&db.write).await.is_err(),
-            "two live calibrations of one light"
-        );
+        let projects = || async {
+            let rows: Vec<(i64, i64)> =
+                sqlx::query_as("SELECT target_id, optical_train_id FROM projects ORDER BY 1")
+                    .fetch_all(&db.read)
+                    .await
+                    .unwrap();
+            rows
+        };
+        // An unidentified frame makes no project.
+        assert_eq!(projects().await, vec![(1, 1)]);
 
-        // Superseding the first makes room, which is exactly how a recalibration
-        // is meant to work.
-        sqlx::query("UPDATE calibrated_frames SET is_superseded = 1 WHERE id = 1")
+        sqlx::query("UPDATE frames SET target_id = 2 WHERE id = 2")
             .execute(&db.write)
             .await
             .unwrap();
-        sqlx::query(second).execute(&db.write).await.unwrap();
+        assert_eq!(projects().await, vec![(1, 1), (2, 1)]);
+
+        sqlx::query(
+            "UPDATE frames SET deleted_at = '2026-07-22T00:00:00Z' WHERE id = 1;
+             DELETE FROM projects WHERE target_id = 1;
+             UPDATE frames SET deleted_at = NULL WHERE id = 1;",
+        )
+        .execute(&db.write)
+        .await
+        .unwrap();
+        assert_eq!(projects().await, vec![(1, 1), (2, 1)]);
+
+        let (name,): (String,) =
+            sqlx::query_as("SELECT project_name FROM v_frames_full WHERE id = 1")
+                .fetch_one(&db.read)
+                .await
+                .unwrap();
+        assert_eq!(name, "M 31 · T");
+    }
+
+    #[tokio::test]
+    async fn a_library_from_the_raw_frame_era_is_refused_in_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        {
+            let options = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))
+                .unwrap()
+                .create_if_missing(true);
+            let pool = SqlitePoolOptions::new().connect_with(options).await.unwrap();
+            sqlx::query("CREATE TABLE calibration_groups (id INTEGER PRIMARY KEY)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        }
+        let err = Db::open(&path).await.err().expect("an old library opened");
+        let text = format!("{err:#}");
+        assert!(text.contains("earlier version"), "{text}");
+        assert!(text.contains("Masters page"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_fresh_library_opens_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        let db = Db::open(&path).await.unwrap();
+        db.write.close().await;
+        db.read.close().await;
+        Db::open(&path).await.unwrap();
     }
 
     #[tokio::test]
     async fn settings_round_trip_with_a_fallback() {
         let db = Db::open_in_memory().await.unwrap();
-        assert_eq!(db.setting("flat_max_age_days", 99.0).await, 14.0);
+        assert_eq!(db.setting("dark_max_age_days", 99.0).await, 365.0);
         assert_eq!(db.setting("no_such_key", 42.0).await, 42.0);
 
-        db.set_setting("flat_max_age_days", "21").await.unwrap();
-        assert_eq!(db.setting("flat_max_age_days", 99.0).await, 21.0);
+        db.set_setting("dark_max_age_days", "180").await.unwrap();
+        assert_eq!(db.setting("dark_max_age_days", 99.0).await, 180.0);
     }
 
     #[tokio::test]

@@ -3,8 +3,9 @@
 //! Responses are handled as `serde_json::Value` rather than typed structs: the
 //! frame view is wide and mostly passed straight through to display, so mirroring
 //! every column here would be a second schema to keep in sync for no safety gain.
-//! The parts that carry real logic — calibration match explanations — come from
-//! `astro_core`, so those stay typed.
+//! The one exception is the part with real logic in it — which master fits which
+//! lights, and why — which arrives as `astro_core::calibration::SuggestResponse`,
+//! the very type the server serialized.
 
 use serde_json::Value;
 
@@ -51,6 +52,41 @@ pub async fn patch_json<T: serde::de::DeserializeOwned>(url: &str, body: &Value)
         .await
         .map_err(|e| e.to_string())?;
     parse(resp).await
+}
+
+/// Send files as one multipart POST, the way both uploaders do.
+///
+/// Options ride on `url`'s query string rather than as multipart fields: a
+/// browser sends parts in DOM order, so a field after the files would arrive
+/// after they had been processed. Goes through [`parse`], so a refusal comes
+/// back as the server's own sentence rather than as silence.
+pub async fn upload(url: &str, files: &web_sys::FileList) -> ApiResult<Value> {
+    let form = web_sys::FormData::new().map_err(|_| "could not prepare the upload".to_string())?;
+    for i in 0..files.length() {
+        if let Some(file) = files.get(i) {
+            let _ = form.append_with_blob_and_filename("files", &file, &file.name());
+        }
+    }
+    let resp = gloo_net::http::Request::post(url)
+        .body(form)
+        .map_err(|e| e.to_string())?
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    parse(resp).await
+}
+
+/// Percent-encode a query-string value. Target and master names really do
+/// contain spaces, `+` and `&`, so they cannot be passed through raw.
+pub fn encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// DELETE, for the endpoints that answer `204 No Content`.
@@ -183,6 +219,15 @@ pub fn coord_source_label(coord_source: &str, solver: Option<&str>) -> &'static 
     }
 }
 
+/// `-10 °C`, or `-9.5 °C` when the half matters.
+pub fn format_temp(celsius: f64) -> String {
+    if (celsius - celsius.round()).abs() < 0.05 {
+        format!("{} °C", celsius.round() as i64)
+    } else {
+        format!("{celsius:.1} °C")
+    }
+}
+
 pub fn format_bytes(bytes: f64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut v = bytes;
@@ -294,6 +339,22 @@ mod tests {
         assert!(b(&v, "c"));
         assert!(!b(&v, "d"));
         assert!(!b(&v, "missing"));
+    }
+
+    #[test]
+    fn query_values_are_percent_encoded() {
+        assert_eq!(encode("Sh2-155"), "Sh2-155");
+        assert_eq!(encode("heart nebula"), "heart%20nebula");
+        assert_eq!(encode("a&b+c"), "a%26b%2Bc");
+        // Multi-byte characters are encoded byte by byte, never passed raw.
+        assert_eq!(encode("—"), "%E2%80%94");
+    }
+
+    #[test]
+    fn temperatures_keep_a_decimal_only_when_it_matters() {
+        assert_eq!(format_temp(-10.0), "-10 °C");
+        assert_eq!(format_temp(-9.5), "-9.5 °C");
+        assert_eq!(format_temp(12.04), "12 °C");
     }
 
     #[test]

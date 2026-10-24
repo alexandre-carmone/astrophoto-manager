@@ -1,8 +1,12 @@
 //! The HTTP API.
 //!
 //! Handlers stay thin: parse, delegate, serialize. Anything with a judgement
-//! call in it lives in `astro_core` or in the resolve/matcher modules, where it
+//! call in it lives in `astro_core` or in the resolve/suggest modules, where it
 //! can be tested without an HTTP client.
+//!
+//! Responses are untyped JSON maps built from rows, with one exception: the
+//! master suggestions are `astro_core::calibration::SuggestResponse`, which the
+//! frontend deserializes into the same type.
 
 use std::convert::Infallible;
 use std::path::PathBuf;
@@ -11,7 +15,7 @@ use axum::extract::{Multipart, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
@@ -21,7 +25,8 @@ use tokio::io::AsyncWriteExt;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::{calibratejob, export, identify, ingest, masterimport, matcher, stackjob, trash};
+use crate::{export, identify, ingest, masterimport, suggest, trash};
+use astro_core::calibration::SuggestResponse;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -36,56 +41,44 @@ pub fn router() -> Router<AppState> {
         .route("/api/trash/restore", post(restore_frames))
         .route("/api/trash/purge", post(purge_frames))
         .route("/api/frames/:id/headers", get(frame_headers))
-        .route("/api/frames/:id/calibration", get(frame_calibration))
+        .route("/api/frames/:id/file", get(frame_file))
+        .route("/api/frames/:id/masters", get(frame_masters))
         .route("/api/thumb/:hash", get(thumbnail))
         .route("/api/targets", get(list_targets))
         .route("/api/targets/:id/panels", get(list_panels))
+        .route("/api/projects", get(list_projects).post(create_project))
+        .route(
+            "/api/projects/:id",
+            get(get_project).patch(patch_project).delete(delete_project),
+        )
+        .route("/api/projects/:id/masters", get(project_masters))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route(
             "/api/sessions/:id",
             get(get_session).patch(patch_session).delete(delete_session),
         )
-        // Both static tails sit past `:id`, so neither is ambiguous with it.
+        // The static tails sit past `:id`, so none is ambiguous with it.
         .route("/api/sessions/:id/export", get(export_session))
         .route("/api/sessions/:id/export/plan", get(export_session_plan))
+        .route("/api/sessions/:id/masters", get(session_masters))
         .route("/api/sites", get(list_sites).post(create_site))
         .route("/api/equipment", get(list_equipment))
         .route("/api/cameras/:id", axum::routing::patch(patch_camera))
         .route("/api/trains", get(list_trains))
         .route("/api/trains/:id", axum::routing::patch(patch_train))
         .route("/api/trains/:id/merge", post(merge_trains))
+        .route("/api/masters", get(list_masters))
+        // Static segments before `:id`, and none of them is a method the `:id`
+        // route also takes, so there is no ambiguity for the router to resolve.
+        .route("/api/masters/import", post(import_master))
+        .route("/api/masters/import-path", post(import_master_path))
+        .route("/api/masters/suggest", get(suggest_for_profile))
         .route(
-            "/api/trains/:id/events",
-            get(list_train_events).post(create_train_event),
-        )
-        .route("/api/train-events/:id", delete(delete_train_event))
-        .route("/api/calibration/groups", get(list_calibration_groups))
-        .route("/api/calibration/match", post(run_match))
-        .route("/api/calibration/coverage", get(coverage))
-        .route("/api/calibration/candidates", get(list_candidates))
-        .route("/api/calibration/assign", post(assign_calibration))
-        .route("/api/calibration/unpin", post(unpin_calibration))
-        .route("/api/calibration/stack", post(start_stack))
-        .route("/api/calibration/stack/preview", post(preview_stack))
-        .route("/api/calibration/masters", get(list_masters))
-        // Static segments before `:id`, and both are POST-free on the `:id`
-        // route, so there is no ambiguity for the router to resolve.
-        .route("/api/calibration/masters/import", post(import_master))
-        .route(
-            "/api/calibration/masters/import-path",
-            post(import_master_path),
-        )
-        .route(
-            "/api/calibration/masters/:id",
+            "/api/masters/:id",
             axum::routing::patch(patch_master).delete(delete_master),
         )
-        .route("/api/calibration/masters/:id/file", get(master_file))
-        .route("/api/calibration/masters/:id/copy", post(copy_master))
-        .route("/api/calibrate", post(start_calibrate))
-        .route("/api/calibrate/preview", post(preview_calibrate))
-        .route("/api/calibrated", get(list_calibrated))
-        .route("/api/calibrated/:id", delete(delete_calibrated))
-        .route("/api/calibrated/:id/file", get(calibrated_file))
+        .route("/api/masters/:id/file", get(master_file))
+        .route("/api/masters/:id/headers", get(master_headers))
         .route("/api/ingest/scan", post(start_scan))
         .route("/api/ingest/upload", post(upload))
         .route("/api/ingest/jobs", get(list_jobs))
@@ -157,7 +150,7 @@ fn rows_to_json(rows: Vec<sqlx::sqlite::SqliteRow>) -> Vec<Value> {
 
 #[derive(Debug, Deserialize)]
 pub struct FrameQuery {
-    pub frame_type: Option<String>,
+    pub project_id: Option<i64>,
     pub target_id: Option<i64>,
     pub panel_id: Option<i64>,
     pub session_id: Option<i64>,
@@ -204,7 +197,7 @@ async fn list_frames(
         };
     }
 
-    filter!(&q.frame_type, "frame_type = ?");
+    filter!(q.project_id, "project_id = ?");
     filter!(q.target_id, "target_id = ?");
     filter!(q.panel_id, "panel_id = ?");
     filter!(q.session_id, "session_id = ?");
@@ -261,15 +254,8 @@ async fn list_frames(
     }
     let total = count_query.fetch_one(&state.db.read).await?;
 
-    // The calibrated flag is added here rather than to `v_frames_full`: the view
-    // has been rewritten wholesale by two migrations already, and a third
-    // rewrite for one boolean the rest of the API does not read is cost with no
-    // user.
     let sql = format!(
-        "SELECT *, EXISTS (SELECT 1 FROM calibrated_frames cf
-                            WHERE cf.source_frame_id = v_frames_full.id
-                              AND cf.is_superseded = 0) AS is_calibrated
-         FROM v_frames_full {where_sql} ORDER BY {order} LIMIT ? OFFSET ?"
+        "SELECT * FROM v_frames_full {where_sql} ORDER BY {order} LIMIT ? OFFSET ?"
     );
     let mut query = sqlx::query(&sql);
     for b in &binds {
@@ -314,13 +300,7 @@ fn bind_json_row<'a>(
 }
 
 async fn get_frame(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
-    let row = sqlx::query(
-        "SELECT *,
-                (SELECT id FROM calibrated_frames cf
-                  WHERE cf.source_frame_id = v_frames_full.id AND cf.is_superseded = 0)
-                  AS calibrated_id
-         FROM v_frames_full WHERE id = ?",
-    )
+    let row = sqlx::query("SELECT * FROM v_frames_full WHERE id = ?")
     .bind(id)
     .fetch_optional(&state.db.read)
     .await?
@@ -391,13 +371,9 @@ async fn patch_frame(
 
     if classification_changed {
         // The canonical path is derived from exactly these fields, so the file
-        // has to follow them.
+        // has to follow them. A new (target, train) pair gets its project row
+        // from the schema's trigger.
         relocate_frame(&state, id)
-            .await
-            .map_err(ApiError::Internal)?;
-        // What a frame may be calibrated with depends on its session, filter and
-        // train, so a correction to any of them invalidates its assignments.
-        matcher::run(&state.db, None)
             .await
             .map_err(ApiError::Internal)?;
     }
@@ -429,29 +405,14 @@ pub(crate) async fn relocate_frame(state: &AppState, id: i64) -> anyhow::Result<
     };
 
     let old_path: String = row.get("path");
-    let frame_type = match row
-        .get::<String, _>("frame_type")
-        .parse::<astro_core::model::FrameType>()
-    {
-        Ok(t) => t,
-        Err(_) => return Ok(()),
-    };
-
     let parts = crate::library::PathParts {
-        frame_type,
         target: row.try_get("target_name").ok(),
         panel_index: row.try_get("panel_index").ok(),
         session_id: row.try_get("session_id").ok(),
         train: row.try_get("train_name").ok(),
         filter: row.try_get("filter_name").ok(),
-        camera: row.get("camera_name"),
-        bin_x: row.get("bin_x"),
-        bin_y: row.get("bin_y"),
         gain: row.try_get("gain").ok(),
-        offset_adu: row.try_get("offset_adu").ok(),
-        readout_mode: row.try_get("readout_mode").ok(),
         exposure_s: row.get("exposure_s"),
-        set_temp_c: row.try_get("set_temp_c").ok(),
         date_obs_utc: row.get("date_obs_utc"),
         content_hash: row.get("content_hash"),
     };
@@ -516,7 +477,7 @@ async fn trash_frames(
 async fn list_trash(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let days = trash::retention_days(&state).await;
     let rows = sqlx::query(&format!(
-        "SELECT f.id, f.frame_type, f.path, f.content_hash, f.date_obs_utc, f.exposure_s,
+        "SELECT f.id, f.path, f.content_hash, f.date_obs_utc, f.exposure_s,
                 f.file_size, f.deleted_at, f.thumb_state, f.session_id,
                 t.name AS target_name, fi.name AS filter_name, c.name AS camera_name,
                 s.name AS session_name, s.night_of,
@@ -580,44 +541,6 @@ async fn frame_headers(
     Ok(Json(rows_to_json(rows)))
 }
 
-/// What calibration this frame is matched to, and why.
-async fn frame_calibration(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-) -> ApiResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
-        "SELECT a.role, a.score, a.reasons_json, a.is_pinned, a.is_manual, a.matched_at,
-                a.master_id, a.group_id,
-                m.name AS master_name, m.path AS master_path,
-                g.frame_count AS group_frame_count, g.exposure_s AS group_exposure_s,
-                g.set_temp_c AS group_set_temp_c, g.first_obs_utc AS group_first_obs
-         FROM calibration_assignments a
-         LEFT JOIN calibration_masters m ON m.id = a.master_id
-         LEFT JOIN calibration_groups  g ON g.id = a.group_id
-         WHERE a.light_frame_id = ?
-         ORDER BY a.role",
-    )
-    .bind(id)
-    .fetch_all(&state.db.read)
-    .await?;
-
-    // reasons_json is stored as text; unwrap it so the client gets structure
-    // rather than a string it has to parse again.
-    let out = rows
-        .iter()
-        .map(|r| {
-            let mut v = row_to_json(r);
-            if let Some(raw) = v.get("reasons_json").and_then(|x| x.as_str()) {
-                if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
-                    v["reasons"] = parsed;
-                }
-            }
-            v
-        })
-        .collect();
-    Ok(Json(out))
-}
-
 async fn thumbnail(
     State(state): State<AppState>,
     Path(hash): Path<String>,
@@ -652,10 +575,11 @@ async fn list_targets(State(state): State<AppState>) -> ApiResult<Json<Vec<Value
         "SELECT t.*,
                 (SELECT COUNT(*) FROM mosaic_panels p WHERE p.target_id = t.id) AS panel_count,
                 (SELECT COUNT(*) FROM frames f
-                   WHERE f.target_id = t.id AND f.frame_type='light' AND f.deleted_at IS NULL) AS light_count,
+                   WHERE f.target_id = t.id AND f.deleted_at IS NULL) AS light_count,
                 (SELECT COALESCE(SUM(f.exposure_s),0) FROM frames f
-                   WHERE f.target_id = t.id AND f.frame_type='light' AND f.is_rejected = 0
+                   WHERE f.target_id = t.id AND f.is_rejected = 0
                      AND f.deleted_at IS NULL) AS total_exposure_s,
+                (SELECT COUNT(*) FROM projects pr WHERE pr.target_id = t.id) AS project_count,
                 (SELECT MAX(f.date_obs_utc) FROM frames f
                    WHERE f.target_id = t.id AND f.deleted_at IS NULL) AS last_obs_utc
          FROM targets t ORDER BY t.name",
@@ -701,27 +625,19 @@ const SESSION_DERIVED: &str = "
     (SELECT MAX(f.date_obs_utc) FROM frames f
      WHERE f.session_id = s.id AND f.deleted_at IS NULL) AS last_obs_utc,
     (SELECT COUNT(DISTINCT f.optical_train_id) FROM frames f
+     WHERE f.session_id = s.id AND f.deleted_at IS NULL) AS train_count,
+    (SELECT COUNT(*) FROM frames f
+     WHERE f.session_id = s.id AND f.deleted_at IS NULL) AS light_count,
+    (SELECT COUNT(*) FROM frames f
      WHERE f.session_id = s.id AND f.deleted_at IS NULL
-       AND f.optical_train_id IS NOT NULL) AS train_count,
-    (SELECT COUNT(*) FROM frames f
-     WHERE f.session_id = s.id AND f.deleted_at IS NULL) AS frame_count,
-    (SELECT COUNT(*) FROM frames f
-     WHERE f.session_id = s.id AND f.deleted_at IS NULL AND f.frame_type='light') AS light_count,
-    (SELECT COUNT(*) FROM frames f
-     WHERE f.session_id = s.id AND f.deleted_at IS NULL AND f.frame_type='dark') AS dark_count,
-    (SELECT COUNT(*) FROM frames f
-     WHERE f.session_id = s.id AND f.deleted_at IS NULL AND f.frame_type='flat') AS flat_count,
-    (SELECT COUNT(*) FROM frames f
-     WHERE f.session_id = s.id AND f.deleted_at IS NULL AND f.frame_type='bias') AS bias_count,
-    (SELECT COUNT(*) FROM frames f
-     WHERE f.session_id = s.id AND f.deleted_at IS NULL AND f.frame_type='darkflat') AS darkflat_count,
+       AND f.looks_uncalibrated = 1) AS uncalibrated_count,
     (SELECT COALESCE(SUM(f.exposure_s),0) FROM frames f
      WHERE f.session_id = s.id AND f.deleted_at IS NULL
-       AND f.frame_type='light' AND f.is_rejected = 0) AS kept_exposure_s,
-    -- Masters are not frames and have no `deleted_at`; a retired one is still
-    -- held by the session and still blocks deleting it, so it counts here.
-    (SELECT COUNT(*) FROM calibration_masters m
-     WHERE m.session_id = s.id) AS master_count
+       AND f.is_rejected = 0) AS kept_exposure_s,
+    (SELECT COUNT(DISTINCT pr.id) FROM frames f
+     JOIN projects pr ON pr.target_id = f.target_id
+                     AND pr.optical_train_id = f.optical_train_id
+     WHERE f.session_id = s.id AND f.deleted_at IS NULL) AS project_count
 ";
 
 async fn list_sessions(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
@@ -776,23 +692,22 @@ async fn get_session(State(state): State<AppState>, Path(id): Path<i64>) -> ApiR
     .fetch_all(&state.db.read)
     .await?;
 
-    // Masters the session owns. Unlike frames these are not counted anywhere in
-    // `SESSION_DERIVED`, because a session usually has a handful and each one is
-    // worth naming: which flat, from which train, built by what.
-    let masters = sqlx::query(
-        "SELECT m.id, m.master_type, m.name, m.built_by, m.exposure_s, m.set_temp_c,
-                m.bin_x, m.bin_y, m.source_frame_count, m.is_bias_subtracted,
-                m.is_scalable, m.is_retired, m.content_hash, m.created_at,
-                m.obs_start_utc, m.width_px, m.height_px, m.copied_from_master_id,
-                c.name AS camera_name, f.name AS filter_name, t.name AS train_name,
-                (SELECT COUNT(*) FROM calibrated_frame_masters cm
-                  WHERE cm.master_id = m.id) AS used_by_count
-         FROM calibration_masters m
-         JOIN      cameras        c ON c.id = m.camera_id
-         LEFT JOIN filters        f ON f.id = m.filter_id
-         LEFT JOIN optical_trains t ON t.id = m.optical_train_id
-         WHERE m.session_id = ?
-         ORDER BY m.is_retired, m.master_type, m.created_at DESC",
+    // The projects the session added to: which target through which train,
+    // and how much. Unidentified frames belong to no project yet, and the
+    // session's field suggestions are where they get one.
+    let projects = sqlx::query(
+        "SELECT pr.id, COALESCE(pr.name, t.name || ' · ' || ot.name) AS display_name,
+                t.name AS target_name, ot.name AS train_name,
+                COUNT(*) AS frame_count,
+                COALESCE(SUM(CASE WHEN f.is_rejected = 0 THEN f.exposure_s END), 0)
+                    AS kept_exposure_s
+         FROM frames f
+         JOIN projects       pr ON pr.target_id = f.target_id
+                               AND pr.optical_train_id = f.optical_train_id
+         JOIN targets        t  ON t.id  = f.target_id
+         JOIN optical_trains ot ON ot.id = f.optical_train_id
+         WHERE f.session_id = ? AND f.deleted_at IS NULL
+         GROUP BY pr.id ORDER BY display_name",
     )
     .bind(id)
     .fetch_all(&state.db.read)
@@ -801,7 +716,7 @@ async fn get_session(State(state): State<AppState>, Path(id): Path<i64>) -> ApiR
     if let Some(obj) = session.as_object_mut() {
         obj.insert("trains".into(), Value::Array(rows_to_json(trains)));
         obj.insert("targets".into(), Value::Array(rows_to_json(targets)));
-        obj.insert("masters".into(), Value::Array(rows_to_json(masters)));
+        obj.insert("projects".into(), Value::Array(rows_to_json(projects)));
     }
     Ok(Json(session))
 }
@@ -925,45 +840,10 @@ async fn delete_session(
     .bind(id)
     .fetch_one(&state.db.read)
     .await?;
-    let groups: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM calibration_groups WHERE session_id = ?")
-            .bind(id)
-            .fetch_one(&state.db.read)
-            .await?;
-
-    // `calibration_masters.session_id` declares no ON DELETE action, so a
-    // session holding one cannot be deleted at all — SQLite would refuse with a
-    // bare constraint violation. Counting them here turns that into the same
-    // actionable sentence the frames get.
-    let masters: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM calibration_masters WHERE session_id = ?")
-            .bind(id)
-            .fetch_one(&state.db.read)
-            .await?;
-
-    if frames > 0 || groups > 0 || masters > 0 {
-        let mut parts = Vec::new();
-        if frames > 0 {
-            parts.push(format!(
-                "{frames} frame{}",
-                if frames == 1 { "" } else { "s" }
-            ));
-        }
-        if groups > 0 {
-            parts.push(format!(
-                "{groups} calibration group{}",
-                if groups == 1 { "" } else { "s" }
-            ));
-        }
-        if masters > 0 {
-            parts.push(format!(
-                "{masters} master{}",
-                if masters == 1 { "" } else { "s" }
-            ));
-        }
+    if frames > 0 {
         return Err(ApiError::Conflict(format!(
-            "this session still holds {}; move or delete them first",
-            parts.join(" and ")
+            "this session still holds {frames} frame{}; move or delete them first",
+            if frames == 1 { "" } else { "s" }
         )));
     }
 
@@ -1095,17 +975,16 @@ pub struct CameraPatch {
 
 /// Edit a camera.
 ///
-/// Changing `is_cooled` re-files every one of that camera's dark groups: a
-/// cooled camera's darks live in one reusable group, an uncooled camera's are
-/// partitioned per session. Getting this wrong is the difference between reusing
-/// a dark library and silently subtracting a July dark from a January light, so
-/// the change is applied to existing data rather than only to future imports.
+/// `is_cooled` decides how master darks are compared with this camera's lights
+/// — on the setpoint under an age limit, or on the measured sensor temperature
+/// — and suggestions are computed on demand, so a correction takes effect on
+/// the next look with nothing to recompute.
 async fn patch_camera(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Json(p): Json<CameraPatch>,
 ) -> ApiResult<Json<Value>> {
-    let previously_cooled: i64 = sqlx::query_scalar("SELECT is_cooled FROM cameras WHERE id = ?")
+    sqlx::query("SELECT id FROM cameras WHERE id = ?")
         .bind(id)
         .fetch_optional(&state.db.read)
         .await?
@@ -1135,15 +1014,6 @@ async fn patch_camera(
     set!(p.is_confirmed.map(|v| v as i64), "is_confirmed = ?");
     set!(p.notes, "notes = ?");
 
-    if let Some(now_cooled) = p.is_cooled {
-        if (now_cooled as i64) != previously_cooled {
-            regroup_darks(&state, id, now_cooled).await?;
-            matcher::run(&state.db, None)
-                .await
-                .map_err(ApiError::Internal)?;
-        }
-    }
-
     let row = sqlx::query("SELECT * FROM cameras WHERE id = ?")
         .bind(id)
         .fetch_one(&state.db.read)
@@ -1151,78 +1021,13 @@ async fn patch_camera(
     Ok(Json(row_to_json(&row)))
 }
 
-/// Rebuild this camera's dark groups after its cooling status changed.
-async fn regroup_darks(state: &AppState, camera_id: i64, is_cooled: bool) -> ApiResult<()> {
-    let mut tx = state.db.write.begin().await?;
-
-    // Drop the old groups; the frames survive and are re-grouped below.
-    sqlx::query("DELETE FROM calibration_groups WHERE camera_id = ? AND group_type = 'dark'")
-        .bind(camera_id)
-        .execute(&mut *tx)
-        .await?;
-
-    let frames = sqlx::query(
-        "SELECT id, calib_sig, session_id, exposure_s, set_temp_c, date_obs_utc
-         FROM frames WHERE camera_id = ? AND frame_type = 'dark' AND deleted_at IS NULL
-          ORDER BY date_obs_utc",
-    )
-    .bind(camera_id)
-    .fetch_all(&mut *tx)
-    .await?;
-
-    for f in frames {
-        let frame_id: i64 = f.get(0);
-        let sig: String = f.get(1);
-        // The whole point: uncooled darks carry a session id, cooled ones do not.
-        let session_id: Option<i64> = if is_cooled { None } else { f.get(2) };
-        let exposure: f64 = f.get(3);
-        let set_temp: Option<f64> = f.get(4);
-        let obs: String = f.get(5);
-
-        let group = sqlx::query(
-            "INSERT INTO calibration_groups
-                (group_type, calib_sig, camera_id, session_id, exposure_s, set_temp_c,
-                 frame_count, first_obs_utc, last_obs_utc)
-             VALUES ('dark', ?, ?, ?, ?, ?, 1, ?, ?)
-             ON CONFLICT (group_type, calib_sig, COALESCE(session_id, -1),
-                          COALESCE(optical_train_id, -1), COALESCE(filter_id, -1),
-                          COALESCE(exposure_s, -1.0), COALESCE(set_temp_c, -999.0),
-                          COALESCE(panel_id, -1))
-             DO UPDATE SET
-                frame_count   = calibration_groups.frame_count + 1,
-                first_obs_utc = MIN(calibration_groups.first_obs_utc, excluded.first_obs_utc),
-                last_obs_utc  = MAX(calibration_groups.last_obs_utc,  excluded.last_obs_utc)
-             RETURNING id",
-        )
-        .bind(&sig)
-        .bind(camera_id)
-        .bind(session_id)
-        .bind(exposure)
-        .bind(set_temp)
-        .bind(&obs)
-        .bind(&obs)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        sqlx::query("UPDATE frames SET calibration_group_id = ? WHERE id = ?")
-            .bind(group.get::<i64, _>(0))
-            .bind(frame_id)
-            .execute(&mut *tx)
-            .await?;
-    }
-
-    tx.commit().await?;
-    Ok(())
-}
-
 async fn list_trains(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
     let rows = sqlx::query(
         "SELECT ot.*, t.name AS telescope_name, c.name AS camera_name,
                 (SELECT COUNT(*) FROM frames f
                    WHERE f.optical_train_id = ot.id AND f.deleted_at IS NULL) AS frame_count,
-                (SELECT COUNT(*) FROM frames f
-                   WHERE f.optical_train_id = ot.id AND f.frame_type = 'flat'
-                     AND f.deleted_at IS NULL) AS flat_count
+                (SELECT COUNT(*) FROM projects pr
+                   WHERE pr.optical_train_id = ot.id) AS project_count
          FROM optical_trains ot
          JOIN telescopes t ON t.id = ot.telescope_id
          JOIN cameras    c ON c.id = ot.camera_id
@@ -1284,7 +1089,10 @@ pub struct MergeTrains {
 ///
 /// Auto-detection creates a train per distinct `(telescope, camera)` pair, and
 /// a header typo or a renamed equipment profile produces a duplicate that
-/// silently orphans every flat shot through the original. This is the repair.
+/// silently splits every project shot through the original. This is the
+/// repair: the frames move over, each project moves with them — keeping the
+/// name and notes you gave either side — and the files are re-filed, since the
+/// train's name is part of every light's path.
 async fn merge_trains(
     State(state): State<AppState>,
     Path(keep_id): Path<i64>,
@@ -1293,277 +1101,69 @@ async fn merge_trains(
     if m.source_id == keep_id {
         return Err(ApiError::bad_request("cannot merge a train into itself"));
     }
+    for id in [keep_id, m.source_id] {
+        sqlx::query("SELECT id FROM optical_trains WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&state.db.read)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("optical train {id}")))?;
+    }
+
+    let moved: Vec<i64> = sqlx::query_scalar("SELECT id FROM frames WHERE optical_train_id = ?")
+        .bind(m.source_id)
+        .fetch_all(&state.db.read)
+        .await?;
 
     let mut tx = state.db.write.begin().await?;
-    for table in [
-        "UPDATE frames SET optical_train_id = ? WHERE optical_train_id = ?",
-        "UPDATE calibration_groups SET optical_train_id = ? WHERE optical_train_id = ?",
-        "UPDATE calibration_masters SET optical_train_id = ? WHERE optical_train_id = ?",
-        "UPDATE train_events SET optical_train_id = ? WHERE optical_train_id = ?",
-    ] {
-        sqlx::query(table)
-            .bind(keep_id)
-            .bind(m.source_id)
-            .execute(&mut *tx)
-            .await?;
-    }
+    // A target shot through both trains has a project on each side: the kept
+    // one survives, taking whatever name or notes only the other one had.
+    sqlx::query(
+        "UPDATE projects SET
+            name  = COALESCE(name,  (SELECT s.name  FROM projects s
+                                     WHERE s.optical_train_id = ?1
+                                       AND s.target_id = projects.target_id)),
+            notes = COALESCE(notes, (SELECT s.notes FROM projects s
+                                     WHERE s.optical_train_id = ?1
+                                       AND s.target_id = projects.target_id))
+         WHERE optical_train_id = ?2",
+    )
+    .bind(m.source_id)
+    .bind(keep_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM projects WHERE optical_train_id = ?1
+           AND target_id IN (SELECT target_id FROM projects WHERE optical_train_id = ?2)",
+    )
+    .bind(m.source_id)
+    .bind(keep_id)
+    .execute(&mut *tx)
+    .await?;
+    // A target shot only through the absorbed train keeps its project, re-homed.
+    sqlx::query("UPDATE projects SET optical_train_id = ? WHERE optical_train_id = ?")
+        .bind(keep_id)
+        .bind(m.source_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE frames SET optical_train_id = ? WHERE optical_train_id = ?")
+        .bind(keep_id)
+        .bind(m.source_id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM optical_trains WHERE id = ?")
         .bind(m.source_id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
 
-    // Flats that were unreachable are now in scope, so re-match.
-    let report = matcher::run(&state.db, None)
-        .await
-        .map_err(ApiError::Internal)?;
-    Ok(Json(json!({ "merged_into": keep_id, "rematch": report })))
-}
-
-async fn list_train_events(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-) -> ApiResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
-        "SELECT * FROM train_events WHERE optical_train_id = ? ORDER BY occurred_at DESC",
-    )
-    .bind(id)
-    .fetch_all(&state.db.read)
-    .await?;
-    Ok(Json(rows_to_json(rows)))
-}
-
-#[derive(Debug, Deserialize)]
-pub struct NewTrainEvent {
-    pub occurred_at: String,
-    pub kind: String,
-    pub note: Option<String>,
-}
-
-/// Record that something in the optical train moved.
-///
-/// This is the strongest signal the flat matcher has: it hard-rejects any flat
-/// on the other side of such an event, regardless of how recent the flat is.
-async fn create_train_event(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-    Json(e): Json<NewTrainEvent>,
-) -> ApiResult<Json<Value>> {
-    const KINDS: [&str; 5] = [
-        "disassembled",
-        "cleaned",
-        "rotated",
-        "spacing_changed",
-        "other",
-    ];
-    if !KINDS.contains(&e.kind.as_str()) {
-        return Err(ApiError::bad_request(format!(
-            "kind must be one of: {}",
-            KINDS.join(", ")
-        )));
+    // After the commit, one file at a time: a failed move is logged and leaves
+    // that frame's row pointing at where its file still is.
+    for id in &moved {
+        relocate_frame(&state, *id)
+            .await
+            .map_err(ApiError::Internal)?;
     }
-
-    let row = sqlx::query(
-        "INSERT INTO train_events (optical_train_id, occurred_at, kind, note)
-         VALUES (?, ?, ?, ?) RETURNING *",
-    )
-    .bind(id)
-    .bind(&e.occurred_at)
-    .bind(&e.kind)
-    .bind(&e.note)
-    .fetch_one(&state.db.write)
-    .await?;
-
-    // Flat validity just changed; recompute rather than leave stale matches.
-    matcher::run(&state.db, None)
-        .await
-        .map_err(ApiError::Internal)?;
-    Ok(Json(row_to_json(&row)))
-}
-
-async fn delete_train_event(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-) -> ApiResult<StatusCode> {
-    sqlx::query("DELETE FROM train_events WHERE id = ?")
-        .bind(id)
-        .execute(&state.db.write)
-        .await?;
-    matcher::run(&state.db, None)
-        .await
-        .map_err(ApiError::Internal)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-// ── Calibration ──────────────────────────────────────────────────────────────
-
-#[derive(Debug, Deserialize)]
-pub struct GroupQuery {
-    pub group_type: Option<String>,
-    pub camera_id: Option<i64>,
-}
-
-async fn list_calibration_groups(
-    State(state): State<AppState>,
-    Query(q): Query<GroupQuery>,
-) -> ApiResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
-        "SELECT g.*, c.name AS camera_name, c.is_cooled,
-                fi.name AS filter_name, ot.name AS train_name,
-                s.night_of, s.name AS session_name,
-                (SELECT COUNT(*) FROM calibration_assignments a WHERE a.group_id = g.id) AS used_by
-         FROM calibration_groups g
-         JOIN cameras c ON c.id = g.camera_id
-         LEFT JOIN filters fi ON fi.id = g.filter_id
-         LEFT JOIN optical_trains ot ON ot.id = g.optical_train_id
-         LEFT JOIN sessions s ON s.id = g.session_id
-         WHERE (?1 IS NULL OR g.group_type = ?1)
-           AND (?2 IS NULL OR g.camera_id = ?2)
-         ORDER BY g.group_type, c.name, g.exposure_s, g.set_temp_c",
-    )
-    .bind(&q.group_type)
-    .bind(q.camera_id)
-    .fetch_all(&state.db.read)
-    .await?;
-    Ok(Json(rows_to_json(rows)))
-}
-
-#[derive(Debug, Deserialize)]
-pub struct MatchRequest {
-    pub target_id: Option<i64>,
-}
-
-async fn run_match(
-    State(state): State<AppState>,
-    Json(req): Json<MatchRequest>,
-) -> ApiResult<Json<matcher::MatchReport>> {
-    let report = matcher::run(&state.db, req.target_id)
-        .await
-        .map_err(ApiError::Internal)?;
-    Ok(Json(report))
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CandidateQuery {
-    /// Any light from the class you want candidates for.
-    pub light_frame_id: i64,
-    pub role: String,
-}
-
-/// Every calibration set that could serve a light, scored, rejections included.
-async fn list_candidates(
-    State(state): State<AppState>,
-    Query(q): Query<CandidateQuery>,
-) -> ApiResult<Json<Vec<matcher::CandidateView>>> {
-    let role = parse_role(&q.role)?;
-    let out = matcher::candidates_for_light(&state.db, q.light_frame_id, role)
-        .await
-        .map_err(ApiError::Internal)?;
-    Ok(Json(out))
-}
-
-fn parse_role(raw: &str) -> ApiResult<astro_core::model::CalibRole> {
-    raw.parse()
-        .map_err(|_| ApiError::bad_request(format!("unknown calibration role {raw:?}")))
-}
-
-#[derive(Debug, Deserialize)]
-pub struct AssignRequest {
-    pub role: String,
-    pub master_id: Option<i64>,
-    pub group_id: Option<i64>,
-    #[serde(flatten)]
-    pub selector: matcher::LightSelector,
-}
-
-/// Pin a calibration set to a group of lights by hand.
-///
-/// The override for when the automatic answer is wrong or absent — a flat
-/// rejected for being three weeks old when the optics genuinely have not moved,
-/// say. The pin survives every later re-match.
-async fn assign_calibration(
-    State(state): State<AppState>,
-    Json(req): Json<AssignRequest>,
-) -> ApiResult<Json<Value>> {
-    let role = parse_role(&req.role)?;
-    let lights = req
-        .selector
-        .resolve(&state.db.read)
-        .await
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    if lights.is_empty() {
-        return Err(ApiError::bad_request("no lights matched that selection"));
-    }
-
-    let written = matcher::assign_manual(&state.db, role, req.master_id, req.group_id, &lights)
-        .await
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-
-    Ok(Json(json!({ "assigned": written, "lights": lights.len() })))
-}
-
-#[derive(Debug, Deserialize)]
-pub struct UnpinRequest {
-    pub role: String,
-    #[serde(flatten)]
-    pub selector: matcher::LightSelector,
-}
-
-/// Remove a manual pin and let automatic matching decide again.
-async fn unpin_calibration(
-    State(state): State<AppState>,
-    Json(req): Json<UnpinRequest>,
-) -> ApiResult<Json<Value>> {
-    let role = parse_role(&req.role)?;
-    let lights = req
-        .selector
-        .resolve(&state.db.read)
-        .await
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-
-    let cleared = matcher::unpin(&state.db, role, &lights)
-        .await
-        .map_err(ApiError::Internal)?;
-    // Fill the gap straight away rather than leaving those lights uncalibrated.
-    let report = matcher::run(&state.db, None)
-        .await
-        .map_err(ApiError::Internal)?;
-    Ok(Json(json!({ "unpinned": cleared, "rematch": report })))
-}
-
-/// Which lights have which calibration, and which do not.
-async fn coverage(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
-        "SELECT COALESCE(t.name, 'unsorted') AS target_name,
-                COALESCE(fi.name, '-')       AS filter_name,
-                COALESCE(ot.name, '-')       AS train_name,
-                f.target_id, f.filter_id, f.optical_train_id, f.panel_id,
-                p.panel_index,
-                f.exposure_s,
-                -- Any frame from the class; the UI uses it to ask for candidates
-                -- and to scope a manual assignment back to the whole class.
-                MIN(f.id) AS sample_frame_id,
-                COUNT(*) AS light_count,
-                SUM(CASE WHEN EXISTS (SELECT 1 FROM calibration_assignments a
-                        WHERE a.light_frame_id = f.id AND a.is_pinned = 1) THEN 1 ELSE 0 END) AS pinned,
-                SUM(CASE WHEN EXISTS (SELECT 1 FROM calibration_assignments a
-                        WHERE a.light_frame_id = f.id AND a.role='bias') THEN 1 ELSE 0 END) AS with_bias,
-                SUM(CASE WHEN EXISTS (SELECT 1 FROM calibration_assignments a
-                        WHERE a.light_frame_id = f.id AND a.role='dark') THEN 1 ELSE 0 END) AS with_dark,
-                SUM(CASE WHEN EXISTS (SELECT 1 FROM calibration_assignments a
-                        WHERE a.light_frame_id = f.id AND a.role='flat') THEN 1 ELSE 0 END) AS with_flat
-         FROM frames f
-         LEFT JOIN targets t  ON t.id  = f.target_id
-         LEFT JOIN filters fi ON fi.id = f.filter_id
-         LEFT JOIN optical_trains ot ON ot.id = f.optical_train_id
-         LEFT JOIN mosaic_panels  p  ON p.id  = f.panel_id
-         WHERE f.frame_type = 'light' AND f.is_rejected = 0 AND f.deleted_at IS NULL
-         GROUP BY f.target_id, f.filter_id, f.optical_train_id, f.panel_id, f.exposure_s
-         ORDER BY target_name, p.panel_index, filter_name",
-    )
-    .fetch_all(&state.db.read)
-    .await?;
-    Ok(Json(rows_to_json(rows)))
+    Ok(Json(json!({ "merged_into": keep_id, "moved_frames": moved.len() })))
 }
 
 // ── Ingest ───────────────────────────────────────────────────────────────────
@@ -1689,11 +1289,11 @@ async fn upload(
             }
             // A warning rides along with the import rather than replacing it:
             // the file is in, and the note says what was odd about it.
-            Ok(ingest::ItemOutcome::Imported { frame_id, warning }) => json!({
+            Ok(ingest::ItemOutcome::Imported { frame_id, warnings }) => json!({
                 "file": filename,
                 "outcome": "imported",
                 "frame_id": frame_id,
-                "warning": warning,
+                "warnings": warnings,
             }),
             Ok(ingest::ItemOutcome::Duplicate { frame_id }) => {
                 json!({ "file": filename, "outcome": "duplicate", "frame_id": frame_id })
@@ -1783,13 +1383,11 @@ async fn job_items(
     Ok(Json(rows_to_json(rows)))
 }
 
-/// Live progress for a job of any kind — scan, upload, stack or calibrate.
+/// Live progress for an import.
 ///
 /// Server-to-client only, and an `EventSource` reconnects by itself, which is
-/// why this is SSE rather than a WebSocket. Nothing here is import-specific:
-/// `state.ingest` owns one process-wide bus and `JobProgress.job_id` is the
-/// filter, so a new kind of job becomes visible here by publishing to it. The
-/// snapshot carries `kind` so the client can label the counters correctly.
+/// why this is SSE rather than a WebSocket. `state.ingest` owns one
+/// process-wide bus and `JobProgress.job_id` is the filter.
 async fn job_events(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -1826,72 +1424,38 @@ async fn job_events(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-// ── Stacking and calibration ─────────────────────────────────────────────────
+// ── Masters ──────────────────────────────────────────────────────────────────
 
-/// Start a stack job. 202 + `{job_id}`, exactly like `/api/ingest/scan`;
-/// progress is followed on the existing `/api/ingest/:id/events` stream, which
-/// carries stack snapshots because they publish to the same bus.
-async fn start_stack(
-    State(state): State<AppState>,
-    Json(req): Json<stackjob::StackRequest>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    let plans = stackjob::preview(&state.db, &req).await?;
-    if plans.is_empty() {
-        return Err(ApiError::bad_request(
-            "nothing to stack: no calibration group matched that scope",
-        ));
-    }
-    if !plans.iter().any(|p| p.eligible) {
-        // Every group was excluded, and the preview already knows why. Saying so
-        // beats a job that finishes instantly having done nothing.
-        let reasons: Vec<String> = plans
-            .iter()
-            .flat_map(|p| p.warnings.iter().cloned())
-            .collect();
-        return Err(ApiError::bad_request(format!(
-            "nothing to stack: {}",
-            reasons.join("; ")
-        )));
-    }
-
-    let job_id = stackjob::start(state, req).await?;
-    Ok((StatusCode::ACCEPTED, Json(json!({ "job_id": job_id }))))
+#[derive(Debug, Deserialize)]
+struct MasterQuery {
+    master_type: Option<String>,
+    camera_id: Option<i64>,
+    #[serde(default)]
+    include_retired: bool,
 }
 
-/// What a stack request would do, without doing it. Drives the form's live
-/// summary, so it must stay cheap: queries only, no file IO.
-async fn preview_stack(
+/// The master library, newest first within each type.
+///
+/// `matching_light_count` is the number that says whether a master is any use:
+/// how many live lights share its camera settings exactly.
+async fn list_masters(
     State(state): State<AppState>,
-    Json(req): Json<stackjob::StackRequest>,
-) -> ApiResult<Json<Value>> {
-    let plans = stackjob::preview(&state.db, &req).await?;
-    let eligible: Vec<_> = plans.iter().filter(|p| p.eligible).collect();
-    Ok(Json(json!({
-        "groups": plans,
-        "eligible_groups": eligible.len(),
-        "eligible_frames": eligible.iter().map(|p| p.frame_ids.len()).sum::<usize>(),
-        "read_bytes": eligible.iter().map(|p| p.read_bytes).sum::<i64>(),
-    })))
-}
-
-async fn list_masters(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
+    Query(q): Query<MasterQuery>,
+) -> ApiResult<Json<Vec<Value>>> {
     let rows = sqlx::query(
-        "SELECT m.*, c.name AS camera_name, f.name AS filter_name, t.name AS train_name,
-                -- Who owns it, in words. Masters are session-owned since `0011`, so
-                -- this is the first thing a list of them has to say: the same
-                -- master dark is useful to another night only as a copy.
-                se.name AS session_name, se.night_of AS session_night,
-                (SELECT COUNT(*) FROM master_source_frames s WHERE s.master_id = m.id)
-                  AS live_source_frames,
-                (SELECT COUNT(*) FROM calibrated_frame_masters cm
-                  WHERE cm.master_id = m.id) AS used_by_count
-         FROM calibration_masters m
-         JOIN      cameras        c ON c.id = m.camera_id
-         LEFT JOIN filters        f ON f.id = m.filter_id
-         LEFT JOIN optical_trains t ON t.id = m.optical_train_id
-         LEFT JOIN sessions       se ON se.id = m.session_id
-         ORDER BY m.is_retired, m.master_type, m.created_at DESC",
+        "SELECT m.*, c.name AS camera_name, c.is_cooled,
+                (SELECT COUNT(*) FROM frames f
+                  WHERE f.calib_sig = m.calib_sig AND f.deleted_at IS NULL)
+                  AS matching_light_count
+         FROM masters m JOIN cameras c ON c.id = m.camera_id
+         WHERE (?1 IS NULL OR m.master_type = ?1)
+           AND (?2 IS NULL OR m.camera_id = ?2)
+           AND (?3 = 1 OR m.is_retired = 0)
+         ORDER BY m.is_retired, m.master_type, c.name, m.created_at DESC",
     )
+    .bind(&q.master_type)
+    .bind(q.camera_id)
+    .bind(q.include_retired as i64)
     .fetch_all(&state.db.read)
     .await?;
     Ok(Json(rows_to_json(rows)))
@@ -1902,13 +1466,10 @@ struct MasterPatch {
     name: Option<String>,
     notes: Option<String>,
     is_retired: Option<bool>,
-    /// Kept only to answer it properly. Calibration is session-owned since
-    /// `0011`: a master's session decides which lights it may serve *and* where
-    /// its file lives, so moving one is neither a metadata edit nor something
-    /// this endpoint should do quietly. `POST :id/copy` is the operation that
-    /// exists instead, and detaching — the old negative-id sentinel — would
-    /// produce a master the matcher refuses for every light.
-    session_id: Option<i64>,
+    is_bias_subtracted: Option<bool>,
+    is_scalable: Option<bool>,
+    /// Correcting a temperature a stacking tool dropped; marks it as typed.
+    set_temp_c: Option<f64>,
 }
 
 async fn patch_master(
@@ -1916,26 +1477,45 @@ async fn patch_master(
     Path(id): Path<i64>,
     Json(patch): Json<MasterPatch>,
 ) -> ApiResult<Json<Value>> {
-    if patch.session_id.is_some() {
-        return Err(ApiError::Conflict(
-            "a master cannot be moved between sessions: its session decides which lights it \
-             may calibrate and which directory its file lives in. Copy it into the session \
-             that needs it instead — POST /api/calibration/masters/:id/copy — which leaves \
-             this one where it is and gives the other session its own file."
-                .into(),
+    let current = sqlx::query("SELECT is_bias_subtracted, is_scalable, master_type FROM masters WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await?
+        .ok_or_else(|| ApiError::not_found("master"))?;
+    let bias_subtracted = patch
+        .is_bias_subtracted
+        .unwrap_or(current.get::<i64, _>(0) == 1);
+    // Un-subtracting the bias takes scalability with it rather than tripping the
+    // CHECK constraint: the second follows from the first.
+    let scalable = patch.is_scalable.unwrap_or(current.get::<i64, _>(1) == 1) && bias_subtracted;
+    if patch.is_scalable == Some(true) && !bias_subtracted {
+        return Err(ApiError::bad_request(
+            "a master can only be scaled to another exposure once its bias pedestal has been removed",
+        ));
+    }
+    if scalable && current.get::<String, _>(2) != "dark" {
+        return Err(ApiError::bad_request(
+            "only a master dark can be scaled to another exposure",
         ));
     }
 
     let row = sqlx::query(
-        "UPDATE calibration_masters
-            SET name       = COALESCE(?1, name),
-                notes      = COALESCE(?2, notes),
-                is_retired = COALESCE(?3, is_retired)
-          WHERE id = ?4 RETURNING *",
+        "UPDATE masters
+            SET name               = COALESCE(?1, name),
+                notes              = COALESCE(?2, notes),
+                is_retired         = COALESCE(?3, is_retired),
+                is_bias_subtracted = ?4,
+                is_scalable        = ?5,
+                set_temp_c         = COALESCE(?6, set_temp_c),
+                temp_source        = CASE WHEN ?6 IS NULL THEN temp_source ELSE 'user' END
+          WHERE id = ?7 RETURNING *",
     )
-    .bind(patch.name)
+    .bind(patch.name.and_then(blank_to_null))
     .bind(patch.notes)
     .bind(patch.is_retired.map(|v| v as i64))
+    .bind(bias_subtracted as i64)
+    .bind(scalable as i64)
+    .bind(patch.set_temp_c)
     .bind(id)
     .fetch_optional(&state.db.write)
     .await?
@@ -1943,44 +1523,304 @@ async fn patch_master(
     Ok(Json(row_to_json(&row)))
 }
 
-/// Delete a master and its file.
+/// Delete a master, its file and its thumbnail.
 ///
-/// Refused while a calibrated frame depends on it. The foreign key would refuse
-/// it too, but a raw constraint violation is not a sentence anyone can act on,
-/// so the dependency is checked first and the answer names the alternative.
+/// Always allowed: nothing in the library depends on a master — the lights
+/// were calibrated before they arrived — so the only thing deletion loses is
+/// the file itself. Retiring is the gentler option, and the UI offers it first.
 async fn delete_master(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    let used: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM calibrated_frame_masters WHERE master_id = ?")
-            .bind(id)
-            .fetch_one(&state.db.read)
-            .await?;
-    if used > 0 {
-        return Err(ApiError::Conflict(format!(
-            "this master was used to calibrate {used} frame{}; retire it instead, so \
-             their provenance stays answerable",
-            if used == 1 { "" } else { "s" }
-        )));
-    }
+    let row = sqlx::query("SELECT path, content_hash FROM masters WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await?
+        .ok_or_else(|| ApiError::not_found("master"))?;
+    let path: String = row.get(0);
+    let hash: String = row.get(1);
 
-    let path: Option<String> =
-        sqlx::query_scalar("SELECT path FROM calibration_masters WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&state.db.read)
-            .await?;
-    let path = path.ok_or_else(|| ApiError::not_found("master"))?;
-
-    sqlx::query("DELETE FROM calibration_masters WHERE id = ?")
+    sqlx::query("DELETE FROM masters WHERE id = ?")
         .bind(id)
         .execute(&state.db.write)
         .await?;
-    // Row first: an orphaned file is recoverable, a row pointing at nothing is
-    // a broken calibration.
-    let _ = tokio::fs::remove_file(state.config.library_root.join(&path)).await;
+    // Row first: a file nothing points at is recoverable by hand, a row pointing
+    // at nothing is a master that downloads as a 404.
+    let root = &state.config.library_root;
+    let _ = tokio::fs::remove_file(root.join(&path)).await;
+    let _ = tokio::fs::remove_file(root.join(crate::library::thumb_path(&hash))).await;
+    crate::library::prune_empty_parents(root, &path);
 
     Ok(Json(json!({ "deleted": id })))
+}
+
+async fn master_headers(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT card_index, keyword, value, comment FROM master_headers
+         WHERE master_id = ? ORDER BY card_index",
+    )
+    .bind(id)
+    .fetch_all(&state.db.read)
+    .await?;
+    Ok(Json(rows_to_json(rows)))
+}
+
+/// Which master fits lights described by hand: what you are about to shoot,
+/// or shot and have not calibrated yet.
+async fn suggest_for_profile(
+    State(state): State<AppState>,
+    Query(profile): Query<suggest::LightProfile>,
+) -> ApiResult<Json<SuggestResponse>> {
+    let resp = suggest::for_profile(&state.db, &profile)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(resp))
+}
+
+async fn session_masters(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<SuggestResponse>> {
+    Ok(Json(suggest::for_scope(&state.db, suggest::Scope::Session(id)).await?))
+}
+
+async fn project_masters(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<SuggestResponse>> {
+    Ok(Json(suggest::for_scope(&state.db, suggest::Scope::Project(id)).await?))
+}
+
+async fn frame_masters(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<SuggestResponse>> {
+    Ok(Json(suggest::for_scope(&state.db, suggest::Scope::Frame(id)).await?))
+}
+
+// ── Projects ─────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+struct ProjectQuery {
+    target_id: Option<i64>,
+    optical_train_id: Option<i64>,
+    /// Projects whose frames are all trashed or reassigned. Hidden by default.
+    #[serde(default)]
+    include_empty: bool,
+}
+
+/// Every project: a target through one optical train, with its integration.
+async fn list_projects(
+    State(state): State<AppState>,
+    Query(q): Query<ProjectQuery>,
+) -> ApiResult<Json<Vec<Value>>> {
+    let rows = sqlx::query(
+        "SELECT * FROM v_project_summary
+         WHERE (?1 IS NULL OR target_id = ?1)
+           AND (?2 IS NULL OR optical_train_id = ?2)
+           AND (?3 = 1 OR frame_count > 0)
+         ORDER BY target_name, train_name",
+    )
+    .bind(q.target_id)
+    .bind(q.optical_train_id)
+    .bind(q.include_empty as i64)
+    .fetch_all(&state.db.read)
+    .await?;
+    Ok(Json(rows_to_json(rows)))
+}
+
+/// One project, with what it is made of: integration by filter and panel, and
+/// the sessions that contributed.
+async fn get_project(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    let row = sqlx::query("SELECT * FROM v_project_summary WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await?
+        .ok_or_else(|| ApiError::not_found("project"))?;
+    let mut project = row_to_json(&row);
+
+    let integration = sqlx::query(
+        "SELECT * FROM v_integration_summary WHERE project_id = ?
+         ORDER BY panel_index, filter_name",
+    )
+    .bind(id)
+    .fetch_all(&state.db.read)
+    .await?;
+    let sessions = sqlx::query(
+        "SELECT s.id, s.name, s.created_at,
+                COALESCE(s.night_of, MIN(date(f.date_obs_utc))) AS effective_night_of,
+                COUNT(*) AS frame_count,
+                COALESCE(SUM(CASE WHEN f.is_rejected = 0 THEN f.exposure_s END), 0)
+                    AS kept_exposure_s
+         FROM projects pr
+         JOIN frames   f ON f.target_id = pr.target_id
+                        AND f.optical_train_id = pr.optical_train_id
+                        AND f.deleted_at IS NULL
+         JOIN sessions s ON s.id = f.session_id
+         WHERE pr.id = ?
+         GROUP BY s.id ORDER BY effective_night_of DESC, s.id DESC",
+    )
+    .bind(id)
+    .fetch_all(&state.db.read)
+    .await?;
+    let panels = sqlx::query(
+        "SELECT p.*,
+                COUNT(f.id) AS frame_count,
+                COALESCE(SUM(CASE WHEN f.is_rejected = 0 THEN f.exposure_s END), 0)
+                    AS total_exposure_s
+         FROM projects pr
+         JOIN mosaic_panels p ON p.target_id = pr.target_id
+         LEFT JOIN frames f ON f.panel_id = p.id
+                           AND f.optical_train_id = pr.optical_train_id
+                           AND f.deleted_at IS NULL
+         WHERE pr.id = ?
+         GROUP BY p.id ORDER BY p.panel_index",
+    )
+    .bind(id)
+    .fetch_all(&state.db.read)
+    .await?;
+
+    if let Some(obj) = project.as_object_mut() {
+        obj.insert("integration".into(), Value::Array(rows_to_json(integration)));
+        obj.insert("sessions".into(), Value::Array(rows_to_json(sessions)));
+        obj.insert("panels".into(), Value::Array(rows_to_json(panels)));
+    }
+    Ok(Json(project))
+}
+
+#[derive(Debug, Deserialize)]
+struct NewProject {
+    target_id: i64,
+    optical_train_id: i64,
+    name: Option<String>,
+    notes: Option<String>,
+}
+
+/// Create a project before shooting it, or name one the importer made.
+///
+/// A project is the pair (target, train), so creating one that exists is a
+/// conflict rather than a second row.
+async fn create_project(
+    State(state): State<AppState>,
+    Json(p): Json<NewProject>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM projects WHERE target_id = ? AND optical_train_id = ?",
+    )
+    .bind(p.target_id)
+    .bind(p.optical_train_id)
+    .fetch_optional(&state.db.read)
+    .await?;
+    if let Some(id) = existing {
+        return Err(ApiError::Conflict(format!(
+            "that target and train already form project #{id}"
+        )));
+    }
+    let row = sqlx::query(
+        "INSERT INTO projects (target_id, optical_train_id, name, notes)
+         VALUES (?, ?, ?, ?) RETURNING id",
+    )
+    .bind(p.target_id)
+    .bind(p.optical_train_id)
+    .bind(p.name.and_then(blank_to_null))
+    .bind(p.notes.and_then(blank_to_null))
+    .fetch_one(&state.db.write)
+    .await
+    .map_err(|e| match e {
+        sqlx::Error::Database(ref d) if d.message().contains("FOREIGN KEY") => {
+            ApiError::bad_request("no such target or optical train")
+        }
+        other => other.into(),
+    })?;
+    let id: i64 = row.get(0);
+    let row = sqlx::query("SELECT * FROM v_project_summary WHERE id = ?")
+        .bind(id)
+        .fetch_one(&state.db.read)
+        .await?;
+    Ok((StatusCode::CREATED, Json(row_to_json(&row))))
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectPatch {
+    name: Option<String>,
+    notes: Option<String>,
+}
+
+async fn patch_project(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(p): Json<ProjectPatch>,
+) -> ApiResult<Json<Value>> {
+    // An emptied name box means "go back to the default name", so it is stored
+    // as NULL rather than "".
+    if let Some(name) = p.name {
+        sqlx::query("UPDATE projects SET name = ? WHERE id = ?")
+            .bind(blank_to_null(name))
+            .bind(id)
+            .execute(&state.db.write)
+            .await?;
+    }
+    if let Some(notes) = p.notes {
+        sqlx::query("UPDATE projects SET notes = ? WHERE id = ?")
+            .bind(blank_to_null(notes))
+            .bind(id)
+            .execute(&state.db.write)
+            .await?;
+    }
+    let row = sqlx::query("SELECT * FROM v_project_summary WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await?
+        .ok_or_else(|| ApiError::not_found("project"))?;
+    Ok(Json(row_to_json(&row)))
+}
+
+/// Delete a project row, but only once no frame — trashed ones included —
+/// belongs to it. A project with frames is not a row you can remove: the
+/// schema would recreate it the next time any of them was touched.
+async fn delete_project(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    let frames: Option<i64> = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM frames f
+                  WHERE f.target_id = pr.target_id
+                    AND f.optical_train_id = pr.optical_train_id)
+         FROM projects pr WHERE pr.id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.db.read)
+    .await?;
+    match frames {
+        None => Err(ApiError::not_found("project")),
+        Some(n) if n > 0 => Err(ApiError::Conflict(format!(
+            "this project still holds {n} frame{} (the trash counts); move or purge them first",
+            if n == 1 { "" } else { "s" }
+        ))),
+        Some(_) => {
+            sqlx::query("DELETE FROM projects WHERE id = ?")
+                .bind(id)
+                .execute(&state.db.write)
+                .await?;
+            Ok(StatusCode::NO_CONTENT)
+        }
+    }
+}
+
+/// Download a calibrated light as it was imported.
+async fn frame_file(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<axum::response::Response, ApiError> {
+    let row = sqlx::query("SELECT path FROM frames WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await?
+        .ok_or_else(|| ApiError::not_found("frame"))?;
+    serve_library_file(&state, row.get(0)).await
 }
 
 // ── Importing a master someone else built ────────────────────────────────────
@@ -1988,7 +1828,7 @@ async fn delete_master(
 /// Turn one file's outcome into the shape the frontend lists.
 ///
 /// Deliberately the same envelope the uploader uses — `file` plus `outcome` plus
-/// a human sentence — so the session view renders both with one component.
+/// a human sentence — so the UI renders both with one component.
 fn master_result(filename: &str, outcome: Result<masterimport::Outcome, anyhow::Error>) -> Value {
     match outcome {
         Ok(masterimport::Outcome::Imported {
@@ -2005,17 +1845,12 @@ fn master_result(filename: &str, outcome: Result<masterimport::Outcome, anyhow::
         Ok(masterimport::Outcome::Duplicate {
             master_id,
             master_type,
-            attached_to_session,
         }) => json!({
             "file": filename,
             "outcome": "duplicate",
             "master_id": master_id,
             "master_type": master_type,
-            "detail": if attached_to_session {
-                "already in the library; attached to this session"
-            } else {
-                "already in the library"
-            },
+            "detail": "already in the library",
         }),
         // The refusals this path makes are all things the user can act on — the
         // wrong kind of file, a missing camera, an impossible combination — so
@@ -2151,33 +1986,11 @@ async fn import_master_path(
     ))
 }
 
-/// Copy a master into another session, which is how one night's calibration is
-/// reused by another now that masters are session-owned.
-///
-/// Returns the new master, or the existing one when this copy had already been
-/// made — copying is idempotent, because the copy's bytes are a pure function of
-/// the source and the target session.
-async fn copy_master(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-    Json(req): Json<masterimport::MasterCopy>,
-) -> ApiResult<Json<Value>> {
-    match masterimport::copy_into_session(&state, id, &req).await {
-        Ok(outcome) => Ok(Json(
-            serde_json::to_value(outcome).map_err(anyhow::Error::from)?,
-        )),
-        // Everything this can refuse is a statement about the request — the
-        // master is retired, it is already in that session, the session is gone —
-        // so it belongs in front of the user rather than in a 500.
-        Err(e) => Err(ApiError::Conflict(e.to_string())),
-    }
-}
-
 async fn master_file(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<axum::response::Response, ApiError> {
-    let row = sqlx::query("SELECT path FROM calibration_masters WHERE id = ?")
+    let row = sqlx::query("SELECT path FROM masters WHERE id = ?")
         .bind(id)
         .fetch_optional(&state.db.read)
         .await?
@@ -2185,113 +1998,11 @@ async fn master_file(
     serve_library_file(&state, row.get(0)).await
 }
 
-/// Start a calibrate job.
-async fn start_calibrate(
-    State(state): State<AppState>,
-    Json(req): Json<calibratejob::CalibrateRequest>,
-) -> ApiResult<(StatusCode, Json<Value>)> {
-    let plan = calibratejob::preview(&state.db, &req).await?;
-    if plan.total_lights == 0 {
-        return Err(ApiError::bad_request(
-            "nothing to calibrate: no light frame matched that scope",
-        ));
-    }
-    if plan.ready == 0 {
-        return Err(ApiError::bad_request(format!(
-            "nothing to calibrate: {} light{} already calibrated, {} still waiting on a \
-             master that has not been stacked",
-            plan.already_calibrated,
-            if plan.already_calibrated == 1 {
-                " is"
-            } else {
-                "s are"
-            },
-            plan.missing_masters,
-        )));
-    }
-
-    let job_id = calibratejob::start(state, req).await?;
-    Ok((StatusCode::ACCEPTED, Json(json!({ "job_id": job_id }))))
-}
-
-async fn preview_calibrate(
-    State(state): State<AppState>,
-    Json(req): Json<calibratejob::CalibrateRequest>,
-) -> ApiResult<Json<calibratejob::CalibratePlan>> {
-    Ok(Json(calibratejob::preview(&state.db, &req).await?))
-}
-
-#[derive(Deserialize)]
-struct CalibratedQuery {
-    frame_id: Option<i64>,
-    session_id: Option<i64>,
-    #[serde(default)]
-    include_superseded: bool,
-}
-
-async fn list_calibrated(
-    State(state): State<AppState>,
-    Query(q): Query<CalibratedQuery>,
-) -> ApiResult<Json<Vec<Value>>> {
-    let rows = sqlx::query(
-        "SELECT cf.*, f.path AS source_path, f.date_obs_utc, f.exposure_s,
-                t.name AS target_name, fi.name AS filter_name
-         FROM calibrated_frames cf
-         JOIN      frames  f  ON f.id  = cf.source_frame_id
-         LEFT JOIN targets t  ON t.id  = f.target_id
-         LEFT JOIN filters fi ON fi.id = f.filter_id
-         WHERE (? = 1 OR cf.is_superseded = 0)
-           AND (?2 IS NULL OR cf.source_frame_id = ?2)
-           AND (?3 IS NULL OR f.session_id = ?3)
-         ORDER BY cf.created_at DESC, cf.id DESC",
-    )
-    .bind(q.include_superseded as i64)
-    .bind(q.frame_id)
-    .bind(q.session_id)
-    .fetch_all(&state.db.read)
-    .await?;
-    Ok(Json(rows_to_json(rows)))
-}
-
-/// Delete a calibrated output and its file. Always allowed: it is derived, and
-/// the light it came from is untouched.
-async fn delete_calibrated(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-) -> ApiResult<Json<Value>> {
-    let path: Option<String> =
-        sqlx::query_scalar("SELECT path FROM calibrated_frames WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&state.db.read)
-            .await?;
-    let path = path.ok_or_else(|| ApiError::not_found("calibrated frame"))?;
-
-    sqlx::query("DELETE FROM calibrated_frames WHERE id = ?")
-        .bind(id)
-        .execute(&state.db.write)
-        .await?;
-    let _ = tokio::fs::remove_file(state.config.library_root.join(&path)).await;
-    Ok(Json(json!({ "deleted": id })))
-}
-
-async fn calibrated_file(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-) -> Result<axum::response::Response, ApiError> {
-    let row = sqlx::query("SELECT path FROM calibrated_frames WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&state.db.read)
-        .await?
-        .ok_or_else(|| ApiError::not_found("calibrated frame"))?;
-    serve_library_file(&state, row.get(0)).await
-}
-
 /// Stream a library file as a download.
 ///
 /// The path comes from the database rather than the request, so traversal is not
-/// reachable — but these are the first endpoints to serve an arbitrary stored
-/// path, and a stored path is only as trustworthy as whatever wrote it, so the
-/// shape is checked anyway.
+/// reachable — but a stored path is only as trustworthy as whatever wrote it, so
+/// the shape is checked anyway.
 async fn serve_library_file(
     state: &AppState,
     relative: String,
@@ -2342,13 +2053,14 @@ async fn integration(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>
 async fn overview(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let row = sqlx::query(
         "SELECT
-            (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND frame_type='light')    AS lights,
-            (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND frame_type='dark')     AS darks,
-            (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND frame_type='flat')     AS flats,
-            (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND frame_type='bias')     AS bias,
-            (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND frame_type='darkflat') AS darkflats,
+            (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL) AS lights,
+            (SELECT COUNT(*) FROM v_project_summary WHERE frame_count > 0) AS projects,
             (SELECT COUNT(*) FROM targets)  AS targets,
             (SELECT COUNT(*) FROM sessions) AS sessions,
+            (SELECT COUNT(*) FROM masters WHERE is_retired = 0 AND master_type = 'bias') AS masters_bias,
+            (SELECT COUNT(*) FROM masters WHERE is_retired = 0 AND master_type = 'dark') AS masters_dark,
+            (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND looks_uncalibrated = 1)
+              AS looks_uncalibrated,
             (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND needs_review = 1) AS needs_review,
             (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND thumb_state = 'pending') AS thumbs_pending,
             (SELECT COUNT(*) FROM frames WHERE deleted_at IS NULL AND stats_state = 'pending') AS stats_pending,
@@ -2357,8 +2069,9 @@ async fn overview(State(state): State<AppState>) -> ApiResult<Json<Value>> {
                WHERE s.state = 'open' AND f.deleted_at IS NULL AND f.target_id IS NULL)
               AS suggestions_open,
             (SELECT COALESCE(SUM(exposure_s),0) FROM frames
-               WHERE deleted_at IS NULL AND frame_type='light' AND is_rejected = 0) AS total_integration_s,
-            (SELECT COALESCE(SUM(file_size),0) FROM frames WHERE deleted_at IS NULL) AS total_bytes",
+               WHERE deleted_at IS NULL AND is_rejected = 0) AS total_integration_s,
+            (SELECT COALESCE(SUM(file_size),0) FROM frames WHERE deleted_at IS NULL)
+              + (SELECT COALESCE(SUM(file_size),0) FROM masters) AS total_bytes",
     )
     .fetch_one(&state.db.read)
     .await?;
@@ -2475,7 +2188,7 @@ async fn solve_frames(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let mut sql = String::from(
         "SELECT id FROM frames
-         WHERE frame_type = 'light' AND deleted_at IS NULL AND materialized = 1",
+         WHERE deleted_at IS NULL AND materialized = 1",
     );
     if !req.force {
         sql.push_str(" AND coord_source <> 'wcs'");
@@ -2634,5 +2347,106 @@ mod tests {
             .unwrap();
         assert_eq!(after, before, "a night correction must not move anything");
         assert!(h.state.config.library_root.join(&after).exists());
+    }
+
+    fn light(date: &'static str, telescope: &'static str) -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("IMAGETYP", "'LIGHT'"),
+            ("DATE-OBS", date),
+            ("EXPTIME", "300.0"),
+            ("OBJECT", "'M 31'"),
+            ("INSTRUME", "'ZWO ASI2600MM Pro'"),
+            ("TELESCOP", telescope),
+            ("GAIN", "100"),
+        ]
+    }
+
+    /// A duplicated train splits a project in two. Merging puts it back
+    /// together: one project, the name given to either half, and every file
+    /// re-filed under the surviving train's directory.
+    #[tokio::test]
+    async fn merging_trains_rejoins_the_project_and_moves_the_files() {
+        let h = crate::ingest::tests::Harness::new().await;
+        h.write_frame("a.fits", &light("'2026-07-25T22:14:03.250'", "'Esprit 100'"));
+        h.write_frame("b.fits", &light("'2026-07-25T22:20:03.250'", "'Esprit100 ED'"));
+        h.scan().await.unwrap();
+        assert_eq!(h.count("SELECT COUNT(*) FROM projects").await, 2);
+
+        let (keep, source): (i64, i64) = (
+            h.one("SELECT optical_train_id FROM frames WHERE original_path LIKE '%a.fits'").await,
+            h.one("SELECT optical_train_id FROM frames WHERE original_path LIKE '%b.fits'").await,
+        );
+        sqlx::query("UPDATE projects SET name = 'Andromeda' WHERE optical_train_id = ?")
+            .bind(source)
+            .execute(&h.state.db.write)
+            .await
+            .unwrap();
+
+        let _ = merge_trains(State(h.state.clone()), Path(keep), Json(MergeTrains { source_id: source }))
+            .await
+            .unwrap();
+
+        assert_eq!(h.count("SELECT COUNT(*) FROM projects").await, 1);
+        assert_eq!(h.one::<String>("SELECT name FROM projects").await, "Andromeda");
+        let train_slug = crate::library::slug(
+            &h.one::<String>(&format!("SELECT name FROM optical_trains WHERE id = {keep}"))
+                .await,
+        );
+        let paths: Vec<String> = sqlx::query_scalar("SELECT path FROM frames")
+            .fetch_all(&h.state.db.read)
+            .await
+            .unwrap();
+        for path in paths {
+            assert!(path.contains(&format!("/{train_slug}/")), "{path}");
+            assert!(h.state.config.library_root.join(&path).exists(), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_project_with_frames_cannot_be_deleted() {
+        let h = crate::ingest::tests::Harness::new().await;
+        h.write_frame("a.fits", &light("'2026-07-25T22:14:03.250'", "'Esprit 100'"));
+        h.scan().await.unwrap();
+        let project: i64 = h.one("SELECT id FROM projects").await;
+        assert!(matches!(
+            delete_project(State(h.state.clone()), Path(project)).await,
+            Err(ApiError::Conflict(_))
+        ));
+
+        let detail = get_project(State(h.state.clone()), Path(project)).await.unwrap().0;
+        assert_eq!(detail["frame_count"], 1);
+        assert_eq!(detail["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(detail["integration"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_master_removes_its_file_and_thumbnail() {
+        let h = crate::ingest::tests::Harness::new().await;
+        let mut cards = light("'2026-07-25T22:14:03.250'", "'Esprit 100'");
+        cards[0] = ("IMAGETYP", "'Master Dark'");
+        let path = h.write_frame("dark.fits", &cards);
+        let outcome = masterimport::import(
+            &h.state,
+            &path,
+            "dark.fits",
+            &masterimport::MasterImport::default(),
+        )
+        .await
+        .unwrap();
+        let masterimport::Outcome::Imported { master_id, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
+        let (file, hash): (String, String) =
+            sqlx::query_as("SELECT path, content_hash FROM masters")
+                .fetch_one(&h.state.db.read)
+                .await
+                .unwrap();
+        let root = h.state.config.library_root.clone();
+        assert!(root.join(&file).exists());
+
+        let _ = delete_master(State(h.state.clone()), Path(master_id)).await.unwrap();
+        assert!(!root.join(&file).exists());
+        assert!(!root.join(crate::library::thumb_path(&hash)).exists());
+        assert_eq!(h.count("SELECT COUNT(*) FROM masters").await, 0);
     }
 }

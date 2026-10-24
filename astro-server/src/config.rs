@@ -11,7 +11,7 @@ use clap::Parser;
 #[derive(Debug, Parser)]
 #[command(
     name = "astro-server",
-    about = "Astrophotography library manager — FITS ingest, metadata, calibration matching"
+    about = "Astrophotography library manager — an archive of calibrated lights and a shared master bias/dark library"
 )]
 pub struct Config {
     /// Address the HTTP server binds to.
@@ -146,13 +146,16 @@ impl Config {
         self.library_root.join("data")
     }
 
-    /// Where sessions live, and with them everything the library holds: frames,
-    /// the masters built from them, and calibrated output. There is deliberately
-    /// no `masters_dir` or `calibrated_dir` beside this one any more — both were
-    /// top-level trees before calibration became session-owned, and a helper
-    /// pointing at a directory nothing writes to is how a stale layout survives.
+    /// Where sessions live, and with them the calibrated lights each one holds.
     pub fn sessions_dir(&self) -> PathBuf {
         self.data_dir().join("sessions")
+    }
+
+    /// The master bias and master dark library. A sibling of `sessions/` rather
+    /// than inside it, because a master belongs to no session: one dark serves
+    /// every night shot with the same camera settings.
+    pub fn masters_dir(&self) -> PathBuf {
+        self.data_dir().join("masters")
     }
 
     pub fn cpu_workers(&self) -> usize {

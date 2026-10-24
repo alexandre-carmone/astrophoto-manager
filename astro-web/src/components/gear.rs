@@ -1,16 +1,16 @@
-//! The gear tab: cameras, telescopes, filters, optical trains, and the train
-//! event timeline.
+//! The gear tab: cameras, telescopes, filters and optical trains.
 //!
-//! Two controls here have real consequences and are treated accordingly:
-//! toggling a camera's cooling re-partitions its whole dark library, and
-//! recording a train event invalidates flats on the other side of it. Both are
-//! labelled with what they will do rather than presented as inert settings.
+//! Two things here have real consequences and are treated accordingly: a
+//! camera's cooling decides how master darks are compared with its lights, and
+//! an optical train is half of every project's identity — a duplicated train
+//! splits a project in two. Both are labelled with what they do rather than
+//! presented as inert settings.
 
 use leptos::prelude::*;
 use serde_json::{Value, json};
 
 use crate::api;
-use crate::components::common::{Field, Load, bump_revision, fetch_into};
+use crate::components::common::{Field, Load, bump_revision, fetch_into, use_nav};
 
 #[component]
 pub fn GearTab() -> impl IntoView {
@@ -71,7 +71,7 @@ fn TrainList(trains: RwSignal<Load<Vec<Value>>>, selected: RwSignal<Option<i64>>
                         let name = api::s(t, "name");
                         let confirmed = api::b(t, "is_confirmed");
                         let frames = api::i(t, "frame_count").unwrap_or(0);
-                        let flats = api::i(t, "flat_count").unwrap_or(0);
+                        let projects = api::i(t, "project_count").unwrap_or(0);
                         let focal = api::f(t, "effective_focal_length_mm");
                         // An auto-created train is named "<scope> + <camera>", so
                         // spelling the components out again would just repeat the
@@ -92,7 +92,7 @@ fn TrainList(trains: RwSignal<Load<Vec<Value>>>, selected: RwSignal<Option<i64>>
                                 <div class="flex items-start justify-between gap-sp-2">
                                     <span class="text-md text-text">{name}</span>
                                     // An unconfirmed train is the failure mode
-                                    // that silently orphans flats, so it is
+                                    // that silently splits projects, so it is
                                     // called out rather than left implicit.
                                     {(!confirmed).then(|| view! {
                                         <span class="badge text-state-warn">"unconfirmed"</span>
@@ -100,7 +100,7 @@ fn TrainList(trains: RwSignal<Load<Vec<Value>>>, selected: RwSignal<Option<i64>>
                                 </div>
                                 <div class="mt-sp-2 flex flex-wrap gap-sp-1">
                                     <span class="badge">{frames}" frames"</span>
-                                    <span class="badge">{flats}" flats"</span>
+                                    <span class="badge">{projects}" project"{if projects == 1 { "" } else { "s" }}</span>
                                     {focal.map(|f| view! {
                                         <span class="badge font-mono">{format!("{f:.0} mm")}</span>
                                     })}
@@ -121,6 +121,7 @@ fn TrainList(trains: RwSignal<Load<Vec<Value>>>, selected: RwSignal<Option<i64>>
 
 #[component]
 fn CameraList(equipment: RwSignal<Load<Value>>) -> impl IntoView {
+    let nav = use_nav();
     let toggle_cooled = move |id: i64, now: bool| {
         leptos::task::spawn_local(async move {
             let _ = api::patch_json::<Value>(
@@ -189,13 +190,18 @@ fn CameraList(equipment: RwSignal<Load<Value>>) -> impl IntoView {
                                             "Actively cooled"
                                             <span class="block text-xs text-text-faint">
                                                 {if cooled {
-                                                    "Darks are reusable across nights, matched on set point."
+                                                    "Master darks are matched on set point, within an age limit."
                                                 } else {
-                                                    "Darks are only valid within the session they were shot in."
+                                                    "Master darks are matched on the measured sensor temperature."
                                                 }}
                                             </span>
                                         </span>
                                     </label>
+
+                                    <button class="btn mt-sp-3"
+                                            on:click=move |_| nav.open_masters(Some(id))>
+                                        "Masters for this camera"
+                                    </button>
                                 </div>
                             }
                         }).collect_view()}
@@ -260,44 +266,16 @@ fn SimpleList(equipment: RwSignal<Load<Value>>, key: &'static str) -> impl IntoV
     }
 }
 
-/// Train detail: confirmation, merging, and the event timeline.
+/// Train detail: confirmation and merging.
 #[component]
 fn TrainPanel(
     train_id: i64,
     selected: RwSignal<Option<i64>>,
     trains: RwSignal<Load<Vec<Value>>>,
 ) -> impl IntoView {
-    let events = RwSignal::new(Load::<Vec<Value>>::Idle);
-    let new_kind = RwSignal::new("cleaned".to_string());
-    let new_date = RwSignal::new(String::new());
-    let new_note = RwSignal::new(String::new());
     let merge_target = RwSignal::new(None::<i64>);
     let busy = RwSignal::new(false);
-
-    Effect::new(move |_| {
-        fetch_into(events, format!("/api/trains/{train_id}/events"));
-    });
-
-    let add_event = move |_| {
-        let date = new_date.get();
-        if date.is_empty() {
-            return;
-        }
-        busy.set(true);
-        let body = json!({
-            "occurred_at": format!("{date}T12:00:00.000Z"),
-            "kind": new_kind.get(),
-            "note": new_note.get(),
-        });
-        leptos::task::spawn_local(async move {
-            let _ = api::post_json::<Value>(&format!("/api/trains/{train_id}/events"), &body).await;
-            busy.set(false);
-            new_note.set(String::new());
-            fetch_into(events, format!("/api/trains/{train_id}/events"));
-            // Flat validity just changed, so every view of it is stale.
-            bump_revision();
-        });
-    };
+    let error = RwSignal::new(None::<String>);
 
     let confirm = move |_| {
         leptos::task::spawn_local(async move {
@@ -315,14 +293,21 @@ fn TrainPanel(
             return;
         };
         busy.set(true);
+        error.set(None);
         leptos::task::spawn_local(async move {
-            let _ = api::post_json::<Value>(
+            let result = api::post_json::<Value>(
                 &format!("/api/trains/{train_id}/merge"),
                 &json!({ "source_id": source }),
             )
             .await;
             busy.set(false);
-            bump_revision();
+            match result {
+                Ok(_) => {
+                    merge_target.set(None);
+                    bump_revision();
+                }
+                Err(e) => error.set(Some(e)),
+            }
         });
     };
 
@@ -338,13 +323,13 @@ fn TrainPanel(
                     "Confirm this train is correct"
                 </button>
                 <p class="mt-sp-2 text-xs text-text-faint">
-                    "Flats are matched to lights through the train they were shot in. \
-                     A duplicate train silently orphans every flat, so confirm the ones you recognise \
-                     and merge the ones you do not."
+                    "A project is a target through one train, so a duplicate train — a header \
+                     typo, a renamed equipment profile — silently splits every project shot \
+                     through it. Confirm the ones you recognise and merge the ones you do not."
                 </p>
             </div>
 
-            <div class="p-sp-3 border-b border-border-base">
+            <div class="p-sp-3">
                 <div class="section-title mb-sp-2">"Merge another train into this one"</div>
                 <select
                     class="input"
@@ -368,68 +353,12 @@ fn TrainPanel(
                     class="btn w-full mt-sp-2"
                     disabled=move || merge_target.get().is_none() || busy.get()
                     on:click=do_merge
-                >"Merge and re-match"</button>
-            </div>
-
-            <div class="p-sp-3">
-                <div class="section-title mb-sp-2">"Train events"</div>
-                <p class="text-xs text-text-faint mb-sp-3">
-                    "Record when the optics were disturbed. Flats from before the event will no \
-                     longer be matched to lights after it, regardless of how recent they are."
+                >"Merge"</button>
+                <p class="mt-sp-2 text-xs text-text-faint">
+                    "Its frames move here, its projects join this train's, keeping the name \
+                     either one was given, and the files are re-filed under this train."
                 </p>
-
-                <div class="space-y-sp-2 mb-sp-4">
-                    <select class="input" on:change=move |ev| new_kind.set(event_target_value(&ev))>
-                        <option value="cleaned">"Cleaned"</option>
-                        <option value="disassembled">"Disassembled"</option>
-                        <option value="rotated">"Rotated"</option>
-                        <option value="spacing_changed">"Spacing changed"</option>
-                        <option value="other">"Other (does not invalidate flats)"</option>
-                    </select>
-                    <input
-                        type="date" class="input"
-                        prop:value=move || new_date.get()
-                        on:input=move |ev| new_date.set(event_target_value(&ev))
-                    />
-                    <input
-                        class="input" placeholder="note (optional)"
-                        prop:value=move || new_note.get()
-                        on:input=move |ev| new_note.set(event_target_value(&ev))
-                    />
-                    <button
-                        class="btn w-full"
-                        disabled=move || busy.get() || new_date.get().is_empty()
-                        on:click=add_event
-                    >"Record event"</button>
-                </div>
-
-                {move || match events.get() {
-                    Load::Ready(list) if list.is_empty() => view! {
-                        <div class="text-xs text-text-faint">"No events recorded."</div>
-                    }.into_any(),
-                    Load::Ready(list) => list.iter().map(|e| {
-                        let kind = api::s(e, "kind");
-                        let when = api::date_of(&api::s(e, "occurred_at"));
-                        let note = api::opt_s(e, "note");
-                        let invalidates = kind != "other";
-                        view! {
-                            <div class="flex items-baseline gap-sp-2 py-sp-1 border-b border-border-base">
-                                <span class="text-xs font-mono text-text-faint w-[80px]">{when}</span>
-                                <span class=format!("badge {}",
-                                    if invalidates { "text-state-warn" } else { "" })>
-                                    {kind.replace('_', " ")}
-                                </span>
-                                {note.map(|n| view! {
-                                    <span class="text-xs text-text-muted truncate">{n}</span>
-                                })}
-                            </div>
-                        }
-                    }).collect_view().into_any(),
-                    Load::Failed(e) => view! {
-                        <div class="text-xs text-state-err">{e}</div>
-                    }.into_any(),
-                    _ => view! { <div class="text-xs text-text-faint">"Loading…"</div> }.into_any(),
-                }}
+                {move || error.get().map(|e| view! { <div class="mt-sp-2 text-sm text-state-err">{e}</div> })}
             </div>
         </aside>
     }

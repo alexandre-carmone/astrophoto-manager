@@ -1,20 +1,19 @@
 //! Handing a whole session to somebody else: one ZIP, one download.
 //!
 //! A session is already a self-contained unit on disk (see the layout notes in
-//! [`crate::library`]), so exporting one is mostly a question of naming the files
-//! it owns and streaming them out. Two things make it more than a `zip -r`:
+//! [`crate::library`]): its calibrated lights, in a tree by target, panel,
+//! train and filter. Exporting one is mostly a question of naming those files
+//! and streaming them out. Two things make it more than a `zip -r`:
 //!
-//! - **The masters come from the database, not from a walk.** They live inside the
-//!   session tree now — they are session-owned since `0011`, and before that they
-//!   were shared out in `data/masters/`, which is why a recursive zip used to
-//!   produce an archive whose flats were missing exactly when they mattered. The
-//!   list is still taken from the rows, so a retired or externally-imported master
-//!   is included with its provenance rather than by whatever happens to be on
-//!   disk.
 //! - **The database holds what the tree cannot say.** Site, Bortle, seeing, which
-//!   train shot what, why a frame was rejected — none of it is in the FITS files.
-//!   `manifest.json` carries the rows themselves, so the archive stays readable
-//!   without this program.
+//!   project a frame belongs to, why one was rejected — none of it is in the FITS
+//!   files. `manifest.json` carries the rows themselves, so the archive stays
+//!   readable without this program.
+//! - **Masters are optional, and chosen rather than owned.** A master belongs to
+//!   no session, so there is nothing a session "has". Asking for masters ships
+//!   the best-fitting bias and dark from the library for each kind of light in
+//!   the session — what you would download to calibrate the same setup again —
+//!   and the manifest always records those suggestions, shipped or not.
 //!
 //! # Streaming
 //!
@@ -50,21 +49,14 @@ use crate::error::{ApiError, ApiResult};
 /// What to put in the archive.
 ///
 /// Only `manifest.json` is not optional — it is what makes the rest legible, and
-/// it costs kilobytes. Everything else is a category that can be dropped:
-/// frames, because a machine that only stacks wants the calibrated lights and
-/// not the fifty gigabytes they were made from; masters, because a machine that
-/// already has them does not want them twice; calibrated lights, because they
-/// are derived and would roughly double a full export.
-///
-/// The defaults describe "hand this night to somebody else". `frames=false,
-/// masters=false, calibrated=true` describes the other common ask — the
-/// calibrated lights alone, ready to stack.
+/// it costs kilobytes. The lights can be dropped, for a manifest-only export;
+/// the masters are off by default because they are large, shared, and probably
+/// already on the machine the archive is going to.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(default)]
 pub struct Options {
     pub frames: bool,
     pub masters: bool,
-    pub calibrated: bool,
     pub compress: bool,
 }
 
@@ -72,8 +64,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             frames: true,
-            masters: true,
-            calibrated: false,
+            masters: false,
             compress: false,
         }
     }
@@ -116,7 +107,6 @@ pub struct Plan {
     filename: String,
     frames: Vec<Entry>,
     masters: Vec<Entry>,
-    calibrated: Vec<Entry>,
     missing: Vec<Missing>,
     total_bytes: u64,
     manifest: Value,
@@ -125,14 +115,11 @@ pub struct Plan {
 
 impl Plan {
     fn entries(&self) -> impl Iterator<Item = &Entry> {
-        self.frames
-            .iter()
-            .chain(&self.masters)
-            .chain(&self.calibrated)
+        self.frames.iter().chain(&self.masters)
     }
 
     pub fn file_count(&self) -> usize {
-        self.frames.len() + self.masters.len() + self.calibrated.len()
+        self.frames.len() + self.masters.len()
     }
 
     /// What the UI needs to say "142 files, 8.4 GiB" before starting a download
@@ -146,7 +133,6 @@ impl Plan {
             "filename": self.filename,
             "frame_count": self.frames.len(),
             "master_count": self.masters.len(),
-            "calibrated_count": self.calibrated.len(),
             "file_count": self.file_count(),
             // The archive is a little larger than this — headers, the manifest —
             // but for a stored archive of FITS the difference is noise, and a
@@ -186,57 +172,62 @@ pub async fn plan(state: &AppState, session_id: i64, opts: Options) -> ApiResult
         "SELECT f.*,
                 t.name  AS target_name,  p.panel_index,
                 fi.name AS filter_name,  fi.kind AS filter_kind,
-                ot.name AS train_name,   c.name AS camera_name
+                ot.name AS train_name,   c.name AS camera_name,
+                pr.id   AS project_id,
+                COALESCE(pr.name, t.name || ' · ' || ot.name) AS project_name
          FROM frames f
+         JOIN      optical_trains ot ON ot.id = f.optical_train_id
          LEFT JOIN targets        t  ON t.id  = f.target_id
+         LEFT JOIN projects       pr ON pr.target_id = f.target_id
+                                    AND pr.optical_train_id = f.optical_train_id
          LEFT JOIN mosaic_panels  p  ON p.id  = f.panel_id
          LEFT JOIN filters        fi ON fi.id = f.filter_id
-         LEFT JOIN optical_trains ot ON ot.id = f.optical_train_id
          LEFT JOIN cameras        c  ON c.id  = f.camera_id
          WHERE f.session_id = ? AND f.deleted_at IS NULL
-         ORDER BY f.frame_type, f.date_obs_utc, f.id",
+         ORDER BY f.date_obs_utc, f.id",
     )
     .bind(session_id)
     .fetch_all(&state.db.read)
     .await?;
 
-    // Masters the session owns, retired ones included: a retired master is still
-    // what some of these lights were calibrated with, and an archive that drops
-    // it cannot reproduce them.
-    let master_rows = if opts.masters {
-        sqlx::query(
-            "SELECT m.*, c.name AS camera_name, fi.name AS filter_name, ot.name AS train_name
-             FROM calibration_masters m
-             JOIN      cameras        c  ON c.id  = m.camera_id
-             LEFT JOIN filters        fi ON fi.id = m.filter_id
-             LEFT JOIN optical_trains ot ON ot.id = m.optical_train_id
-             WHERE m.session_id = ?
-             ORDER BY m.master_type, m.created_at, m.id",
-        )
-        .bind(session_id)
-        .fetch_all(&state.db.read)
-        .await?
-    } else {
-        Vec::new()
-    };
+    // Every project the session contributed to, with the name you gave it.
+    let project_rows = sqlx::query(
+        "SELECT ps.* FROM v_project_summary ps
+         WHERE ps.id IN (
+             SELECT pr.id FROM projects pr JOIN frames f
+               ON f.target_id = pr.target_id AND f.optical_train_id = pr.optical_train_id
+             WHERE f.session_id = ? AND f.deleted_at IS NULL)
+         ORDER BY ps.display_name",
+    )
+    .bind(session_id)
+    .fetch_all(&state.db.read)
+    .await?;
+    let projects: Vec<Value> = project_rows.iter().map(crate::api::row_to_json).collect();
 
-    // Only the current calibration of each light. A superseded output is a file
-    // that has been replaced; carrying it would make the archive contradict
-    // itself about what "the calibrated frames" are.
-    let calibrated_rows = if opts.calibrated {
-        sqlx::query(
-            "SELECT cf.*, f.path AS source_library_path, f.date_obs_utc, f.exposure_s,
-                    t.name AS target_name, fi.name AS filter_name
-             FROM calibrated_frames cf
-             JOIN      frames  f  ON f.id  = cf.source_frame_id
-             LEFT JOIN targets t  ON t.id  = f.target_id
-             LEFT JOIN filters fi ON fi.id = f.filter_id
-             WHERE f.session_id = ? AND f.deleted_at IS NULL AND cf.is_superseded = 0
-             ORDER BY cf.created_at, cf.id",
-        )
-        .bind(session_id)
-        .fetch_all(&state.db.read)
-        .await?
+    // Computed whether or not the masters ship: which master fits these lights
+    // is worth knowing to whoever unpacks the archive either way.
+    let suggestions = crate::suggest::for_scope(&state.db, crate::suggest::Scope::Session(session_id))
+        .await
+        .map_err(ApiError::from)?;
+    let master_rows = if opts.masters {
+        let ids = crate::suggest::best_masters(&state.db, session_id)
+            .await
+            .map_err(ApiError::from)?;
+        let mut rows = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(row) = sqlx::query(
+                "SELECT m.*, c.name AS camera_name
+                 FROM masters m JOIN cameras c ON c.id = m.camera_id
+                 WHERE m.id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&state.db.read)
+            .await?
+            {
+                rows.push(row);
+            }
+        }
+        rows
     } else {
         Vec::new()
     };
@@ -256,16 +247,12 @@ pub async fn plan(state: &AppState, session_id: i64, opts: Options) -> ApiResult
     // folder in the archive. The tree is how a night is legible without a
     // database, so it is worth preserving exactly.
     let session_prefix = format!("data/sessions/{session_id}/");
-    // Masters live inside the session too since `0011`, in its own `masters/`
-    // subtree, so the prefix to strip is that subtree — otherwise the tail would
-    // be `masters/dark/…` under a `masters/` folder.
-    let master_prefix = format!("{session_prefix}masters/");
-    let calibrated_prefix = format!("{session_prefix}calibrated/");
+    // Masters keep their place in the shared library's tree, by type, camera
+    // and settings.
+    let master_prefix = "data/masters/";
 
     // The frame rows stay in the manifest even when their files are left out:
-    // that metadata is the whole reason a calibrated-lights-only archive is
-    // readable, since a calibrated file's exposure, target and pointing live on
-    // the row it came from. `export_path` being null is what says "not in here".
+    // `export_path` being null is what says "not in here".
     let mut frames = Vec::new();
     let mut frame_manifest = Vec::new();
     for row in &frame_rows {
@@ -313,7 +300,7 @@ pub async fn plan(state: &AppState, session_id: i64, opts: Options) -> ApiResult
         match resolve(
             state,
             &library_path,
-            &place(&stem, "masters", &library_path, &master_prefix),
+            &place(&stem, "masters", &library_path, master_prefix),
             &mut taken,
         )
         .await
@@ -331,73 +318,36 @@ pub async fn plan(state: &AppState, session_id: i64, opts: Options) -> ApiResult
         master_manifest.push(record);
     }
 
-    let mut calibrated = Vec::new();
-    let mut calibrated_manifest = Vec::new();
-    for row in &calibrated_rows {
-        let mut record = crate::api::row_to_json(row);
-        let library_path = record
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        match resolve(
-            state,
-            &library_path,
-            &place(&stem, "calibrated", &library_path, &calibrated_prefix),
-            &mut taken,
-        )
-        .await
-        {
-            Ok(entry) => {
-                record["export_path"] = json!(entry.zip_path);
-                calibrated.push(entry);
-            }
-            Err(m) => {
-                record["export_path"] = Value::Null;
-                record["export_missing"] = json!(m.reason);
-                missing.push(m);
-            }
-        }
-        calibrated_manifest.push(record);
+    if frames.is_empty() && masters.is_empty() {
+        // Three different empties, and the difference is the whole message.
+        return Err(ApiError::bad_request(if !opts.frames && !opts.masters {
+            "nothing to export: no category is selected"
+        } else if frame_rows.is_empty() {
+            "nothing to export: this session holds no lights yet"
+        } else if !opts.frames {
+            "nothing to export: no master in the library fits this session's lights"
+        } else {
+            "nothing to export: this session holds no file that could be found on disk"
+        }));
     }
 
-    if frames.is_empty() && masters.is_empty() && calibrated.is_empty() {
-        // Two different empties, and the difference is the whole message: one is
-        // a choice to fix in the form, the other is a session with nothing on
-        // disk behind it.
-        return Err(ApiError::bad_request(
-            if !opts.frames && !opts.masters && !opts.calibrated {
-                "nothing to export: no category is selected"
-            } else if opts.calibrated && !opts.frames && !opts.masters {
-                "nothing to export: this session has no calibrated lights yet — apply its masters first"
-            } else {
-                "nothing to export: this session holds no file that could be found on disk"
-            },
-        ));
-    }
-
-    let total_bytes = frames
-        .iter()
-        .chain(&masters)
-        .chain(&calibrated)
-        .map(|e| e.size_bytes)
-        .sum();
+    let total_bytes = frames.iter().chain(&masters).map(|e| e.size_bytes).sum();
 
     let manifest = json!({
         "format": "astrophoto-manager/session-export",
-        "format_version": 1,
+        "format_version": 2,
         "app_version": env!("CARGO_PKG_VERSION"),
         "exported_at": chrono::Utc::now().to_rfc3339(),
         "session": session,
         "counts": {
             "frames": frames.len(),
             "masters": masters.len(),
-            "calibrated": calibrated.len(),
         },
         "total_bytes": total_bytes,
+        "projects": projects,
         "frames": frame_manifest,
         "masters": master_manifest,
-        "calibrated": calibrated_manifest,
+        "master_suggestions": suggestions.classes,
         "missing": missing,
     });
 
@@ -407,7 +357,6 @@ pub async fn plan(state: &AppState, session_id: i64, opts: Options) -> ApiResult
         stem,
         frames,
         masters,
-        calibrated,
         missing,
         total_bytes,
         manifest,
@@ -642,10 +591,12 @@ fn readme(plan: &Plan) -> String {
         ),
         String::new(),
         "manifest.json  Every database row behind these files: the session and its".into(),
-        "               conditions, and one record per frame with its target,".into(),
-        "               filter, train, exposure, temperature, pointing and".into(),
-        "               rejection state. Each record's \"export_path\" says where".into(),
-        "               that frame's file is in here.".into(),
+        "               conditions, the projects it contributed to, and one record".into(),
+        "               per frame with its target, filter, train, exposure,".into(),
+        "               temperature, pointing and rejection state. Each record's".into(),
+        "               \"export_path\" says where that frame's file is in here.".into(),
+        "               \"master_suggestions\" names the master bias and dark that".into(),
+        "               fit each kind of light, and why.".into(),
     ];
     if plan.frames.is_empty() {
         // The records are still there, so say what they are for rather than
@@ -655,19 +606,12 @@ fn readme(plan: &Plan) -> String {
         );
         lines.push("               export; their metadata is here for what was kept.".into());
     } else {
-        lines.push("frames/        The FITS files as acquired, in the session's own tree:".into());
-        lines
-            .push("               lights/<target>/p<NN>/<train>/<filter>/, flats/, darks/,".into());
-        lines.push("               darkflats/, bias/.".into());
+        lines.push("frames/        The calibrated lights, in the session's own tree:".into());
+        lines.push("               lights/<target>/p<NN>/<train>/<filter>/.".into());
     }
     if !plan.masters.is_empty() {
-        lines.push("masters/       Master calibration frames this session owns, by type.".into());
-    }
-    if !plan.calibrated.is_empty() {
-        lines.push("calibrated/    Calibrated lights, in the session's own tree.".into());
-        if !plan.frames.is_empty() {
-            lines.push("               Derived: the originals under frames/ are untouched.".into());
-        }
+        lines.push("masters/       The master bias and dark that best fit these lights,".into());
+        lines.push("               by type, camera and settings.".into());
     }
     lines.push(String::new());
     lines.push(format!(
@@ -786,11 +730,12 @@ mod tests {
             ],
         );
         h.write_frame(
-            "Bias/bias_001.fits",
+            "Light/M31/frame_002.fits",
             &[
-                ("IMAGETYP", "'BIAS'"),
-                ("DATE-OBS", "'2026-07-25T18:02:00.000'"),
-                ("EXPTIME", "0.001"),
+                ("IMAGETYP", "'LIGHT'"),
+                ("DATE-OBS", "'2026-07-25T22:20:03.250'"),
+                ("EXPTIME", "300.0"),
+                ("OBJECT", "'M 31'"),
                 ("INSTRUME", "'ZWO ASI2600MM Pro'"),
                 ("GAIN", "100"),
             ],
@@ -806,6 +751,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(plan.frames.len(), 2, "both frames belong to the session");
+        assert!(plan.masters.is_empty(), "masters are opt-in");
         assert!(plan.missing.is_empty(), "{:?}", plan.missing);
 
         // Collect the response body the way a browser would.
@@ -853,6 +799,9 @@ mod tests {
         let manifest: Value =
             serde_json::from_slice(&found[&format!("{}/manifest.json", plan.stem)]).unwrap();
         assert_eq!(manifest["counts"]["frames"], 2);
+        assert_eq!(manifest["format_version"], 2);
+        assert_eq!(manifest["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(manifest["master_suggestions"].as_array().unwrap().len(), 1);
         assert!(found.contains_key(&format!("{}/README.txt", plan.stem)));
 
         // Each frame's bytes survive the round trip intact, at the path the
@@ -880,52 +829,35 @@ mod tests {
             "the light keeps its place in the session tree: {:?}",
             found.keys()
         );
-        assert!(
-            found.keys().any(|k| k.contains("/frames/bias/")),
-            "and so does the bias: {:?}",
-            found.keys()
-        );
     }
 
-    /// The other export anyone asks for: the calibrated lights on their own,
-    /// ready to hand to a stacker, without the fifty gigabytes they came from.
+    /// Masters are shared, so a session ships the ones that fit it — and only
+    /// when asked.
     #[tokio::test]
-    async fn calibrated_only_ships_the_outputs_and_keeps_the_frames_in_the_manifest() {
+    async fn asking_for_masters_ships_the_ones_that_fit() {
         let h = crate::ingest::tests::Harness::new().await;
-        h.write_frame(
-            "Light/M31/frame_001.fits",
-            &[
-                ("IMAGETYP", "'LIGHT'"),
-                ("DATE-OBS", "'2026-07-25T22:14:03.250'"),
-                ("EXPTIME", "300.0"),
-                ("OBJECT", "'M 31'"),
-                ("INSTRUME", "'ZWO ASI2600MM Pro'"),
-                ("GAIN", "100"),
-            ],
-        );
+        let light = [
+            ("IMAGETYP", "'LIGHT'"),
+            ("DATE-OBS", "'2026-07-25T22:14:03.250'"),
+            ("EXPTIME", "300.0"),
+            ("OBJECT", "'M 31'"),
+            ("INSTRUME", "'ZWO ASI2600MM Pro'"),
+            ("GAIN", "100"),
+            ("SET-TEMP", "-10"),
+        ];
+        h.write_frame("light.fits", &light);
         h.scan().await.unwrap();
+        let session_id: i64 = h.one("SELECT session_id FROM frames").await;
 
-        let (frame_id, session_id): (i64, i64) =
-            sqlx::query_as("SELECT id, session_id FROM frames WHERE frame_type = 'light'")
-                .fetch_one(&h.state.db.read)
-                .await
-                .unwrap();
-
-        // Stand in for a calibration run: a real file where the row says, which
-        // is all the export cares about.
-        let relative = format!("data/sessions/{session_id}/calibrated/lights/m-31/cal_001.fits");
-        let absolute = h.state.config.library_root.join(&relative);
-        std::fs::create_dir_all(absolute.parent().unwrap()).unwrap();
-        std::fs::write(&absolute, b"calibrated pixels").unwrap();
-        sqlx::query(
-            "INSERT INTO calibrated_frames
-                 (source_frame_id, path, content_hash, file_size, width_px, height_px,
-                  bitpix, params_json, calibrator_version)
-             VALUES (?, ?, 'deadbeef', 17, 16, 16, -32, '{}', 1)",
+        let mut dark = light.to_vec();
+        dark[0] = ("IMAGETYP", "'Master Dark'");
+        let path = h.write_frame("masters/dark.fits", &dark);
+        crate::masterimport::import(
+            &h.state,
+            &path,
+            "dark.fits",
+            &crate::masterimport::MasterImport::default(),
         )
-        .bind(frame_id)
-        .bind(&relative)
-        .execute(&h.state.db.write)
         .await
         .unwrap();
 
@@ -933,52 +865,17 @@ mod tests {
             &h.state,
             session_id,
             Options {
-                frames: false,
-                masters: false,
-                calibrated: true,
-                compress: false,
+                masters: true,
+                ..Options::default()
             },
         )
         .await
         .unwrap();
-
-        assert!(plan.frames.is_empty(), "the raw lights are not carried");
-        assert_eq!(plan.calibrated.len(), 1);
-        assert_eq!(plan.total_bytes, 17, "and nothing else is paid for");
-        assert!(plan.missing.is_empty(), "{:?}", plan.missing);
+        assert_eq!(plan.masters.len(), 1, "{:?}", plan.missing);
         assert!(
-            plan.calibrated[0]
-                .zip_path
-                .contains("/calibrated/lights/m-31/"),
+            plan.masters[0].zip_path.contains("/masters/dark/"),
             "{}",
-            plan.calibrated[0].zip_path
-        );
-
-        // The frame rows stay, without their files: that metadata is what makes
-        // the calibrated file readable at the other end.
-        let frames = plan.manifest["frames"].as_array().unwrap();
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0]["export_path"], Value::Null);
-        assert_eq!(frames[0]["exposure_s"], 300.0);
-        assert_eq!(plan.manifest["counts"]["frames"], 0);
-        assert_eq!(plan.manifest["counts"]["calibrated"], 1);
-
-        // Unticking everything is a mistake to name, not an empty zip to send.
-        let none = super::plan(
-            &h.state,
-            session_id,
-            Options {
-                frames: false,
-                masters: false,
-                calibrated: false,
-                compress: false,
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            format!("{none:?}").contains("no category is selected"),
-            "{none:?}"
+            plan.masters[0].zip_path
         );
     }
 

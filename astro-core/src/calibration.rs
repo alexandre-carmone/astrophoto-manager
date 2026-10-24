@@ -1,33 +1,43 @@
-//! Deciding which bias, dark and flat apply to a given light frame.
+//! Deciding which master bias and master dark in the library fit a set of lights.
 //!
-//! The rules live here as pure functions rather than in SQL for three reasons:
-//! they need to be exhaustively unit-testable without a database, they need to
-//! produce an *explanation* the UI can render (both for matches and for
-//! rejections), and they need to be versionable — bumping [`MATCHER_VERSION`]
-//! re-runs matching without a schema migration.
+//! The library keeps masters, not the frames they were built from, and it does
+//! not calibrate anything: lights arrive already calibrated by Siril, PixInsight
+//! or N.I.N.A. What it answers is the question you have *before* calibrating —
+//! "which of my masters fits these lights?" — and that answer is computed on
+//! demand from the rules below rather than stored, because it changes every time
+//! a master is imported or retired and nothing downstream depends on it.
 //!
-//! The database's job is only the indexable part: fetch candidates whose
+//! Bias and darks are properties of the camera, not of a night or a target, so
+//! the library is shared: one master dark serves every session and every project
+//! shot with the same camera settings. Flats are not here at all. A flat belongs
+//! to one night's optics, it was applied before the lights arrived, and keeping
+//! it would only invite reusing it where it does not apply.
+//!
+//! The rules are pure functions for three reasons: they need to be exhaustively
+//! unit-testable without a database, they need to produce an *explanation* the
+//! UI can render (both for matches and for rejections), and they compile to wasm
+//! so the frontend deserializes the same types the server produced.
+//!
+//! The database's job is only the indexable part: fetch masters whose
 //! calibration signature is equal. Everything judgemental happens here.
 //!
 //! # Scoring convention
 //!
-//! Score is a **sum of penalties, lower is better**, and 0 is a perfect match
-//! (a master built from the same session with identical parameters). This is the
-//! opposite of the usual "higher is better" and is chosen deliberately: penalties
-//! compose additively without needing a normalisation constant, and a new rule
-//! can be added without rebalancing the existing ones.
+//! Score is a **sum of penalties, lower is better**, and 0 is a perfect match.
+//! This is the opposite of the usual "higher is better" and is chosen
+//! deliberately: penalties compose additively without needing a normalisation
+//! constant, and a new rule can be added without rebalancing the existing ones.
 
 use serde::{Deserialize, Serialize};
 
-/// Bumping this re-runs matching for every non-pinned assignment.
-pub const MATCHER_VERSION: i64 = 1;
+use crate::model::MasterType;
 
-/// The identity a light and its calibration frames must share exactly.
+/// The identity a light and its masters must share exactly.
 ///
-/// In the database this is one stored, indexed TEXT column, so the hard
-/// eligibility test is a single equality rather than six comparisons. It is
-/// reproduced here as a struct so the matcher can explain *which* component
-/// differed when a candidate is rejected.
+/// In the database this is one stored, indexed TEXT column — generated, with the
+/// same expression, on both `frames` and `masters` — so the hard eligibility
+/// test is a single equality rather than six comparisons. It is reproduced here
+/// as a struct so a rejection can say *which* component differed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalibSignature {
     pub camera_id: i64,
@@ -42,7 +52,7 @@ pub struct CalibSignature {
 
 impl CalibSignature {
     /// The canonical string form, which must match the `calib_sig` generated
-    /// column in the schema exactly. `-1` stands in for NULL so that two frames
+    /// columns in the schema exactly. `-1` stands in for NULL so that two frames
     /// with unknown gain compare equal to each other but not to gain 0.
     pub fn to_key(&self) -> String {
         format!(
@@ -81,15 +91,6 @@ impl CalibSignature {
     }
 }
 
-/// Where a candidate's pixels live: a pre-built master file, or the raw set of
-/// frames it would be built from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CandidateKind {
-    Master,
-    Group,
-}
-
 /// A cropped readout's position within the full sensor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Roi {
@@ -100,75 +101,58 @@ pub struct Roi {
 /// The light frames being matched, collapsed into the tuple that fully
 /// determines the answer.
 ///
-/// Bucketing into classes is what keeps matching cheap: a session of 300 lights
-/// on one target through one filter is a single class, so it costs one candidate
-/// query per role instead of 900.
+/// Bucketing into classes is what keeps this cheap: a session of 300 lights on
+/// one target through one filter is a single class, so it costs one candidate
+/// query per master type instead of 600.
 #[derive(Debug, Clone)]
 pub struct CalibClass {
     pub signature: CalibSignature,
     /// Set only when the lights are a cropped readout whose origin is known.
     pub roi: Option<Roi>,
     pub exposure_s: f64,
+    /// The cooler setpoint, or — when the writer omitted `SET-TEMP` — the
+    /// rounded sensor temperature, with `temp_is_setpoint` false.
     pub set_temp_c: Option<f64>,
     pub ccd_temp_c: Option<f64>,
-    /// True when the temperature came from a real `SET-TEMP` card. A setpoint
-    /// derived by rounding `CCD-TEMP` gets a widened tolerance.
+    /// True when `set_temp_c` came from a real `SET-TEMP` card. A setpoint
+    /// derived from `CCD-TEMP` gets a widened tolerance.
     pub temp_is_setpoint: bool,
-    pub optical_train_id: Option<i64>,
-    pub filter_id: Option<i64>,
-    pub session_id: Option<i64>,
-    /// Mosaic panel these lights belong to, when they are part of a mosaic.
-    pub panel_id: Option<i64>,
-    /// Julian-day-style decimal days, so age arithmetic is a subtraction.
+    /// Decimal days, so age arithmetic is a subtraction.
     pub obs_day: f64,
-    pub rotation_deg: Option<f64>,
     /// Which temperature a dark is matched on. A cooled camera holds a commanded
-    /// setpoint, so its darks are compared on `SET-TEMP` and carry an age limit;
-    /// an uncooled one tracks ambient, so the measured `CCD-TEMP` is all there is
-    /// to compare. It no longer decides *reuse* — [`check_session`] refuses
-    /// another session's darks either way.
+    /// setpoint, so its darks are compared on it and carry an age limit; an
+    /// uncooled one tracks ambient, so the measured `CCD-TEMP` is all there is.
     pub camera_is_cooled: bool,
     pub camera_has_amp_glow: bool,
     /// Per-camera override of the global dark age limit.
     pub camera_dark_max_age_days: Option<f64>,
 }
 
-/// One candidate master or raw group, with the fields the rules compare.
+/// One master in the library, with the fields the rules compare.
 #[derive(Debug, Clone)]
 pub struct Candidate {
     pub id: i64,
-    pub kind: CandidateKind,
     pub signature: CalibSignature,
-    pub roi: Option<Roi>,
     pub exposure_s: Option<f64>,
+    /// Setpoint, or the rounded sensor temperature when `temp_is_setpoint` is
+    /// false — the same convention as [`CalibClass::set_temp_c`].
     pub set_temp_c: Option<f64>,
     pub ccd_temp_c: Option<f64>,
-    pub optical_train_id: Option<i64>,
-    pub filter_id: Option<i64>,
-    pub session_id: Option<i64>,
-    /// Mosaic panel this set was shot for, when the capture recorded one.
-    pub panel_id: Option<i64>,
+    pub temp_is_setpoint: bool,
     pub obs_day: f64,
-    pub frame_count: i64,
-    pub rotation_deg: Option<f64>,
+    /// How many frames went into the master; `None` when the importer could not
+    /// tell, which is costed like a thin set rather than assumed to be plenty.
+    pub frame_count: Option<i64>,
     /// A bias-subtracted master dark can be scaled to a different exposure. One
     /// that still contains the bias pedestal cannot — scaling would scale the
-    /// pedestal too. Raw groups are never scalable.
+    /// pedestal too.
     pub is_scalable: bool,
-    /// Mean ADU of a flat, used to spot under- and over-exposed flat sets.
-    pub mean_level_adu: Option<f64>,
-    /// Full-well capacity, for judging that mean level. None disables the check.
-    pub full_well_adu: Option<f64>,
-    /// Explicit validity window set by the user on a master, which overrides the
-    /// age heuristic in both directions.
-    pub valid_from_day: Option<f64>,
-    pub valid_until_day: Option<f64>,
 }
 
 /// A single scoring rule's contribution, kept so the UI can show its work.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Rule {
-    pub name: &'static str,
+    pub name: String,
     /// The measured difference this penalty was computed from, when there is one.
     pub delta: Option<f64>,
     pub penalty: f64,
@@ -176,18 +160,18 @@ pub struct Rule {
 }
 
 impl Rule {
-    fn with_delta(name: &'static str, delta: f64, penalty: f64) -> Self {
+    fn with_delta(name: &str, delta: f64, penalty: f64) -> Self {
         Rule {
-            name,
+            name: name.to_string(),
             delta: Some(delta),
             penalty,
             detail: None,
         }
     }
 
-    fn detailed(name: &'static str, penalty: f64, detail: impl Into<String>) -> Self {
+    fn detailed(name: &str, penalty: f64, detail: impl Into<String>) -> Self {
         Rule {
-            name,
+            name: name.to_string(),
             delta: None,
             penalty,
             detail: Some(detail.into()),
@@ -197,15 +181,13 @@ impl Rule {
 
 /// The verdict for one candidate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "verdict", rename_all = "lowercase")]
 pub enum Eligibility {
     Eligible { score: f64, rules: Vec<Rule> },
     /// Carries the rule that rejected it and a sentence the UI can show. A
-    /// missing calibration frame with a reason ("nearest dark is 300 s, yours is
-    /// 180 s") is far more actionable than an empty list.
-    Rejected {
-        rule: &'static str,
-        why: String,
-    },
+    /// missing master with a reason ("nearest dark is 300 s, yours is 180 s") is
+    /// far more actionable than an empty list.
+    Rejected { rule: String, why: String },
 }
 
 impl Eligibility {
@@ -220,9 +202,9 @@ impl Eligibility {
         matches!(self, Eligibility::Eligible { .. })
     }
 
-    fn reject(rule: &'static str, why: impl Into<String>) -> Self {
+    fn reject(rule: &str, why: impl Into<String>) -> Self {
         Eligibility::Rejected {
-            rule,
+            rule: rule.to_string(),
             why: why.into(),
         }
     }
@@ -236,12 +218,12 @@ pub struct MatchConfig {
     /// Dark current roughly doubles every 6 °C, so 1 °C is ~12% — tight enough
     /// to matter, loose enough to tolerate a cooler that undershoots.
     pub dark_temp_tolerance_c: f64,
-    /// Widened tolerance when the setpoint was inferred from `CCD-TEMP` rather
-    /// than read from `SET-TEMP`.
+    /// Widened tolerance when either setpoint was inferred from `CCD-TEMP`
+    /// rather than read from `SET-TEMP`.
     pub dark_temp_tolerance_derived_c: f64,
     /// Uncooled cameras: how far the *actual* sensor temperature may differ.
     pub uncooled_temp_tolerance_c: f64,
-    /// Default cap on how old a reusable (cooled) dark may be.
+    /// Default cap on how old a cooled camera's dark may be.
     pub dark_max_age_days: f64,
     /// Fractional exposure mismatch tolerated for a non-scalable dark.
     pub dark_exposure_tolerance: f64,
@@ -249,18 +231,6 @@ pub struct MatchConfig {
     /// Beyond these the noise scaling stops being a reasonable approximation.
     pub dark_scale_min_ratio: f64,
     pub dark_scale_max_ratio: f64,
-    /// How long a flat stays valid, absent an explicit train event.
-    pub flat_max_age_days: f64,
-    /// Field rotation beyond which a flat's dust motes no longer line up.
-    pub flat_rotation_tolerance_deg: f64,
-    /// Acceptable flat exposure level, as a fraction of full well.
-    pub flat_level_min_frac: f64,
-    pub flat_level_max_frac: f64,
-    /// Turn the session gate into a penalty, letting one session's calibration
-    /// serve another's lights. Off by default, and deliberately not exposed in
-    /// the UI: the sanctioned way to use another night's master is to copy it
-    /// into the session that needs it. See [`check_session`].
-    pub allow_cross_session_reuse: bool,
 }
 
 impl Default for MatchConfig {
@@ -273,42 +243,19 @@ impl Default for MatchConfig {
             dark_exposure_tolerance: 0.02,
             dark_scale_min_ratio: 0.25,
             dark_scale_max_ratio: 4.0,
-            flat_max_age_days: 14.0,
-            flat_rotation_tolerance_deg: 2.0,
-            flat_level_min_frac: 0.25,
-            flat_level_max_frac: 0.70,
-            allow_cross_session_reuse: false,
         }
     }
 }
 
-/// A user-declared event that invalidates flats taken on the other side of it.
+/// What an uncooled dark costs when a temperature is missing on either side.
 ///
-/// This is ground truth in a way that an age heuristic never is: a flat from
-/// three weeks ago is fine if nothing moved, and a flat from this morning is
-/// useless if the camera was rotated since.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TrainEvent {
-    pub optical_train_id: i64,
-    pub occurred_day: f64,
-    pub kind: String,
-}
-
-impl TrainEvent {
-    /// Whether this kind of event breaks flat validity. A note-only event
-    /// (`other`) does not.
-    pub fn invalidates_flats(&self) -> bool {
-        matches!(
-            self.kind.as_str(),
-            "disassembled" | "cleaned" | "rotated" | "spacing_changed"
-        )
-    }
-}
-
-/// Penalty for preferring a pre-built master over a raw frame set. A master is
-/// strictly better — already integrated, already outlier-rejected — but a raw
-/// group is perfectly usable, so this is a preference, not a barrier.
-const RAW_GROUP_PENALTY: f64 = 8.0;
+/// Large on purpose. With the library shared across nights, the temperature is
+/// the only thing that stops a July dark scoring perfectly against a January
+/// light on a camera with no cooler — so "unknown" must never read as "equal".
+/// It stays a penalty rather than a rejection because a master imported from
+/// a tool that drops `CCD-TEMP` is still better than nothing, and the reason
+/// line says what is missing.
+const UNKNOWN_TEMP_PENALTY: f64 = 15.0;
 
 // ── Bias ─────────────────────────────────────────────────────────────────────
 
@@ -316,16 +263,12 @@ const RAW_GROUP_PENALTY: f64 = 8.0;
 /// definition and nearly temperature-independent, so the only hard requirement
 /// is an identical calibration signature. There is deliberately **no age limit**:
 /// a sensor's bias structure is stable for months to years.
-pub fn score_bias(class: &CalibClass, cand: &Candidate, cfg: &MatchConfig) -> Eligibility {
+pub fn score_bias(class: &CalibClass, cand: &Candidate, _cfg: &MatchConfig) -> Eligibility {
     let mut rules = Vec::new();
-    if let Err(e) = check_session(class, cand, cfg, &mut rules) {
-        return e;
-    }
     if let Err(e) = check_signature(class, cand, &mut rules) {
         return e;
     }
 
-    push_kind_penalty(cand, &mut rules);
     push_age_penalty(class, cand, 0.02, 20.0, &mut rules);
     push_thin_set_penalty(cand, 25, 0.4, &mut rules);
 
@@ -345,16 +288,13 @@ pub fn score_bias(class: &CalibClass, cand: &Candidate, cfg: &MatchConfig) -> El
 /// Dark frames capture thermal signal, which depends on both exposure time and
 /// sensor temperature — hence the two hard gates below.
 ///
-/// The cooled/uncooled split is the core rule of the whole library. A cooled
-/// camera holds a commanded setpoint, so a dark shot at −10 °C in January is
-/// still valid in July: the dark library is reusable. An uncooled camera tracks
-/// ambient, so its darks are only trustworthy for the session they were shot in.
-/// Reusing a summer dark on a winter light would over-subtract badly.
+/// A cooled camera holds a commanded setpoint, so a dark shot at −10 °C in
+/// January is still valid in July, within an age limit for sensor drift. An
+/// uncooled camera tracks ambient, so its darks are only as good as the match
+/// between the sensor temperatures, and a summer dark on a winter light would
+/// over-subtract badly.
 pub fn score_dark(class: &CalibClass, cand: &Candidate, cfg: &MatchConfig) -> Eligibility {
     let mut rules = Vec::new();
-    if let Err(e) = check_session(class, cand, cfg, &mut rules) {
-        return e;
-    }
     if let Err(e) = check_signature(class, cand, &mut rules) {
         return e;
     }
@@ -362,12 +302,12 @@ pub fn score_dark(class: &CalibClass, cand: &Candidate, cfg: &MatchConfig) -> El
     // ── Exposure ─────────────────────────────────────────────────────────────
     let cand_exp = match cand.exposure_s {
         Some(e) => e,
-        None => return Eligibility::reject("exposure", "candidate has no exposure time recorded"),
+        None => return Eligibility::reject("exposure", "master has no exposure time recorded"),
     };
     let ratio = if cand_exp > 0.0 {
         class.exposure_s / cand_exp
     } else {
-        return Eligibility::reject("exposure", "candidate exposure time is zero");
+        return Eligibility::reject("exposure", "master exposure time is zero");
     };
 
     if (ratio - 1.0).abs() <= cfg.dark_exposure_tolerance {
@@ -391,15 +331,15 @@ pub fn score_dark(class: &CalibClass, cand: &Candidate, cfg: &MatchConfig) -> El
         return Eligibility::reject(
             "exposure",
             format!(
-                "dark is {cand_exp:.0}s but the light is {:.0}s, and it is not bias-subtracted so it cannot be scaled",
+                "dark is {cand_exp:.0}s but the light is {:.0}s, and it is not marked scalable (only a bias-subtracted dark may be scaled to another exposure)",
                 class.exposure_s
             ),
         );
     }
 
-    // ── Temperature and session locality ─────────────────────────────────────
+    // ── Temperature ──────────────────────────────────────────────────────────
     if class.camera_is_cooled {
-        let tolerance = if class.temp_is_setpoint {
+        let tolerance = if class.temp_is_setpoint && cand.temp_is_setpoint {
             cfg.dark_temp_tolerance_c
         } else {
             cfg.dark_temp_tolerance_derived_c
@@ -434,7 +374,7 @@ pub fn score_dark(class: &CalibClass, cand: &Candidate, cfg: &MatchConfig) -> El
         if age > max_age {
             return Eligibility::reject(
                 "age",
-                format!("dark is {age:.0} days old, past the {max_age:.0} day limit for this camera"),
+                format!("dark is {age:.0} days from this light, past the {max_age:.0} day limit for this camera"),
             );
         }
         // Amp glow drifts with sensor ageing more than plain dark current does.
@@ -443,187 +383,39 @@ pub fn score_dark(class: &CalibClass, cand: &Candidate, cfg: &MatchConfig) -> El
             rules.push(Rule::with_delta("age", age, rate * age));
         }
     } else {
-        // Uncooled darks used to need a session check of their own here. They no
-        // longer do: [`check_session`] has already refused anything from another
-        // night, for every role. What is left is the temperature comparison,
-        // which for an uncooled camera is the measured sensor temperature rather
-        // than a setpoint it does not have.
-        if let (Some(a), Some(b)) = (class.ccd_temp_c, cand.ccd_temp_c) {
-            let d = (a - b).abs();
-            if d > cfg.uncooled_temp_tolerance_c {
-                return Eligibility::reject(
-                    "ccd_temp",
-                    format!(
-                        "sensor was at {b:.1}°C for the dark and {a:.1}°C for the light ({d:.1}°C apart, limit {:.1}°C)",
-                        cfg.uncooled_temp_tolerance_c
-                    ),
-                );
+        match (class.ccd_temp_c, cand.ccd_temp_c) {
+            (Some(a), Some(b)) => {
+                let d = (a - b).abs();
+                if d > cfg.uncooled_temp_tolerance_c {
+                    return Eligibility::reject(
+                        "ccd_temp",
+                        format!(
+                            "sensor was at {b:.1}°C for the dark and {a:.1}°C for the light ({d:.1}°C apart, limit {:.1}°C)",
+                            cfg.uncooled_temp_tolerance_c
+                        ),
+                    );
+                }
+                if d > 0.0 {
+                    rules.push(Rule::with_delta("ccd_temp", d, 3.0 * d));
+                }
             }
-            if d > 0.0 {
-                rules.push(Rule::with_delta("ccd_temp", d, 3.0 * d));
-            }
-        }
-    }
-
-    push_kind_penalty(cand, &mut rules);
-    push_thin_set_penalty(cand, 20, 0.5, &mut rules);
-    eligible(rules)
-}
-
-// ── Flat ─────────────────────────────────────────────────────────────────────
-
-/// Flat frames capture the optical path's response: vignetting and dust motes.
-/// They therefore belong to the *optical train and filter*, not to the target,
-/// and they stop being valid the moment anything in that path moves.
-///
-/// `events` should be every event for this train; the function selects the ones
-/// that fall between the flat and the light.
-pub fn score_flat(
-    class: &CalibClass,
-    cand: &Candidate,
-    cfg: &MatchConfig,
-    events: &[TrainEvent],
-) -> Eligibility {
-    let mut rules = Vec::new();
-    if let Err(e) = check_session(class, cand, cfg, &mut rules) {
-        return e;
-    }
-    if let Err(e) = check_signature(class, cand, &mut rules) {
-        return e;
-    }
-
-    // ── Optical train and filter must be identical ───────────────────────────
-    match (class.optical_train_id, cand.optical_train_id) {
-        (Some(a), Some(b)) if a == b => {}
-        _ => {
-            return Eligibility::reject(
-                "optical_train",
-                "flats belong to the optical train they were shot through; this one is from a different train",
-            );
-        }
-    }
-    // Filter is never NULL in the schema — filterless and OSC rigs use a seeded
-    // 'None' filter row — precisely so this equality test always works.
-    match (class.filter_id, cand.filter_id) {
-        (Some(a), Some(b)) if a == b => {}
-        _ => {
-            return Eligibility::reject(
-                "filter",
-                "flat was taken through a different filter",
-            );
-        }
-    }
-
-    // ── A declared train event beats any age heuristic ───────────────────────
-    let (lo, hi) = if class.obs_day <= cand.obs_day {
-        (class.obs_day, cand.obs_day)
-    } else {
-        (cand.obs_day, class.obs_day)
-    };
-    if let Some(train_id) = class.optical_train_id {
-        if let Some(ev) = events.iter().find(|e| {
-            e.optical_train_id == train_id
-                && e.invalidates_flats()
-                && e.occurred_day > lo
-                && e.occurred_day < hi
-        }) {
-            return Eligibility::reject(
-                "train_event",
-                format!(
-                    "the train was {} between this flat and this light, so the flat no longer matches the optics",
-                    ev.kind.replace('_', " ")
-                ),
-            );
-        }
-    }
-
-    // ── Rotation ─────────────────────────────────────────────────────────────
-    if let (Some(a), Some(b)) = (class.rotation_deg, cand.rotation_deg) {
-        let d = angular_difference(a, b);
-        if d > cfg.flat_rotation_tolerance_deg {
-            return Eligibility::reject(
-                "rotation",
-                format!(
-                    "field rotation differs by {d:.1}°, so dust motes and vignetting will not line up"
-                ),
-            );
-        }
-        if d > 0.0 {
-            rules.push(Rule::with_delta("rotation", d, 2.0 * d));
-        }
-    }
-
-    // ── Age, unless the user set an explicit validity window ─────────────────
-    let age = (class.obs_day - cand.obs_day).abs();
-    let has_window = cand.valid_from_day.is_some() || cand.valid_until_day.is_some();
-    if has_window {
-        if let Some(from) = cand.valid_from_day {
-            if class.obs_day < from {
-                return Eligibility::reject(
-                    "valid_window",
-                    "the light predates this flat's declared validity window",
-                );
-            }
-        }
-        if let Some(until) = cand.valid_until_day {
-            if class.obs_day > until {
-                return Eligibility::reject(
-                    "valid_window",
-                    "the light is past this flat's declared validity window",
-                );
-            }
-        }
-    } else if age > cfg.flat_max_age_days {
-        return Eligibility::reject(
-            "age",
-            format!(
-                "flat is {age:.0} days from this light, past the {:.0} day limit (record a train event or set a validity window if the optics have not moved)",
-                cfg.flat_max_age_days
-            ),
-        );
-    }
-
-    // ── Mosaic panel ─────────────────────────────────────────────────────────
-    // A strong preference, not a requirement. A flat set describes the optical
-    // train, so unless the camera moved between panels — which the rotation rule
-    // above already catches — one set is usable across all of them. Refusing to
-    // calibrate a panel whose own flats were never shot would be worse than
-    // using a neighbour's and saying so. A flat with no panel recorded is a
-    // general flat and costs nothing.
-    if let (Some(light_panel), Some(flat_panel)) = (class.panel_id, cand.panel_id) {
-        if light_panel != flat_panel {
-            rules.push(Rule::detailed(
-                "different_panel",
-                12.0,
-                "shot for a different mosaic panel",
-            ));
-        }
-    }
-
-    // A flat from another session is refused by [`check_session`] rather than
-    // penalised here, and within the session direction does not matter: flats
-    // shot at dawn after a night's lights are exactly as good as dusk flats.
-
-    // ── Exposure level sanity ────────────────────────────────────────────────
-    if let (Some(level), Some(full_well)) = (cand.mean_level_adu, cand.full_well_adu) {
-        if full_well > 0.0 {
-            let frac = level / full_well;
-            if frac < cfg.flat_level_min_frac || frac > cfg.flat_level_max_frac {
+            (light, _) => {
                 rules.push(Rule::detailed(
-                    "flat_level",
-                    15.0,
-                    format!(
-                        "flat sits at {:.0}% of full well, outside the {:.0}–{:.0}% sweet spot",
-                        frac * 100.0,
-                        cfg.flat_level_min_frac * 100.0,
-                        cfg.flat_level_max_frac * 100.0
-                    ),
+                    "unknown_temp",
+                    UNKNOWN_TEMP_PENALTY,
+                    if light.is_none() {
+                        "the lights record no sensor temperature, so this uncooled dark cannot be checked against them"
+                    } else {
+                        "this master records no sensor temperature, so it cannot be checked against an uncooled camera's lights"
+                    },
                 ));
             }
         }
+        // Without a cooler, nights apart usually means degrees apart; a weak
+        // nudge towards the nearest night breaks ties the temperatures cannot.
+        push_age_penalty(class, cand, 0.01, 10.0, &mut rules);
     }
 
-    push_kind_penalty(cand, &mut rules);
     push_thin_set_penalty(cand, 20, 0.5, &mut rules);
     eligible(rules)
 }
@@ -645,21 +437,15 @@ pub struct ScoredCandidate {
 pub fn rank(
     class: &CalibClass,
     candidates: Vec<Candidate>,
-    role: crate::model::CalibRole,
+    kind: MasterType,
     cfg: &MatchConfig,
-    events: &[TrainEvent],
 ) -> Vec<ScoredCandidate> {
-    use crate::model::CalibRole;
-
     let mut scored: Vec<ScoredCandidate> = candidates
         .into_iter()
         .map(|c| {
-            let eligibility = match role {
-                CalibRole::Bias => score_bias(class, &c, cfg),
-                // Dark-flats obey dark physics, just measured against the flat's
-                // own exposure and temperature.
-                CalibRole::Dark | CalibRole::DarkFlat => score_dark(class, &c, cfg),
-                CalibRole::Flat => score_flat(class, &c, cfg, events),
+            let eligibility = match kind {
+                MasterType::Bias => score_bias(class, &c, cfg),
+                MasterType::Dark => score_dark(class, &c, cfg),
             };
             ScoredCandidate {
                 candidate: c,
@@ -668,40 +454,35 @@ pub fn rank(
         })
         .collect();
 
-    // Deterministic ordering all the way down, so repeated runs produce
-    // identical assignments and a diff of the database is meaningful.
-    scored.sort_by(|a, b| {
-        match (a.eligibility.score(), b.eligibility.score()) {
-            (Some(x), Some(y)) => x
-                .partial_cmp(&y)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| kind_rank(a).cmp(&kind_rank(b)))
-                .then_with(|| b.candidate.frame_count.cmp(&a.candidate.frame_count))
-                .then_with(|| {
-                    age_of(class, a)
-                        .partial_cmp(&age_of(class, b))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .then_with(|| a.candidate.id.cmp(&b.candidate.id)),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            // Among rejections, prefer the closest in time — that is the one
-            // most likely to be what the user meant to use.
-            (None, None) => age_of(class, a)
-                .partial_cmp(&age_of(class, b))
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.candidate.id.cmp(&b.candidate.id)),
-        }
+    // Deterministic ordering all the way down, so the same library always gives
+    // the same answer.
+    scored.sort_by(|a, b| match (a.eligibility.score(), b.eligibility.score()) {
+        (Some(x), Some(y)) => x
+            .partial_cmp(&y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.candidate
+                    .frame_count
+                    .unwrap_or(0)
+                    .cmp(&a.candidate.frame_count.unwrap_or(0))
+            })
+            .then_with(|| {
+                age_of(class, a)
+                    .partial_cmp(&age_of(class, b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.candidate.id.cmp(&b.candidate.id)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        // Among rejections, prefer the closest in time — that is the one most
+        // likely to be what the user meant to use.
+        (None, None) => age_of(class, a)
+            .partial_cmp(&age_of(class, b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.candidate.id.cmp(&b.candidate.id)),
     });
 
     scored
-}
-
-fn kind_rank(s: &ScoredCandidate) -> u8 {
-    match s.candidate.kind {
-        CandidateKind::Master => 0,
-        CandidateKind::Group => 1,
-    }
 }
 
 fn age_of(class: &CalibClass, s: &ScoredCandidate) -> f64 {
@@ -710,61 +491,11 @@ fn age_of(class: &CalibClass, s: &ScoredCandidate) -> f64 {
 
 // ── Shared rule helpers ──────────────────────────────────────────────────────
 
-/// The hard equality gate shared by all three roles, plus the ROI exception.
+/// The hard equality gate, plus the ROI exception.
 ///
-/// A cropped light can legitimately use a full-frame calibration frame, but only
-/// if we know *where* the crop sits — otherwise we would be subtracting the
-/// wrong pixels, which is worse than subtracting nothing.
-/// Session locality: a calibration frame serves the session it was shot in, and
-/// no other.
-///
-/// This is a hard gate for every role, checked before any physics. The library is
-/// session-owned — each night's bias, darks and flats belong to that night, and
-/// the way to use one night's master for another night is to **copy** it into
-/// that session, which gives the second session its own master with its own
-/// provenance. So a candidate from elsewhere is not scored, it is refused; there
-/// is no penalty large enough to express "this is somebody else's frame".
-///
-/// A candidate with no session at all is refused for the same reason: after the
-/// `0011` migration nothing in the pipeline produces one, so it is either a
-/// pre-migration leftover or a master whose session was deleted, and in both
-/// cases guessing that it belongs here is worse than saying it does not.
-///
-/// [`MatchConfig::allow_cross_session_reuse`] turns the gate into a penalty
-/// instead, for a library that would rather keep the old sharing behaviour. It is
-/// off by default and nothing in the UI sets it.
-fn check_session(
-    class: &CalibClass,
-    cand: &Candidate,
-    cfg: &MatchConfig,
-    rules: &mut Vec<Rule>,
-) -> Result<(), Eligibility> {
-    if let (Some(a), Some(b)) = (class.session_id, cand.session_id) {
-        if a == b {
-            return Ok(());
-        }
-    }
-    if !cfg.allow_cross_session_reuse {
-        return Err(Eligibility::reject(
-            "session",
-            match cand.session_id {
-                Some(_) => "this belongs to another session — copy it into this session to use it",
-                None => "this belongs to no session, so nothing can be calibrated with it",
-            },
-        ));
-    }
-    // Sharing was explicitly re-enabled: cost it by how far apart the nights are,
-    // which is the only thing that makes one night's calibration less like
-    // another's.
-    let age = (class.obs_day - cand.obs_day).abs();
-    rules.push(Rule::with_delta(
-        "different_session",
-        age,
-        10.0 + 1.5 * age,
-    ));
-    Ok(())
-}
-
+/// A cropped light can legitimately use a full-frame master, but only if we
+/// know *where* the crop sits — otherwise the master would be applied to the
+/// wrong pixels, which is worse than not applying it at all.
 fn check_signature(
     class: &CalibClass,
     cand: &Candidate,
@@ -791,7 +522,7 @@ fn check_signature(
             return Err(Eligibility::reject(
                 "dimensions",
                 format!(
-                    "frame is {}x{} but the calibration frame is {}x{}, and this light records no subframe origin so the calibration frame cannot be cropped to fit",
+                    "frame is {}x{} but the master is {}x{}, and this light records no subframe origin so the master cannot be cropped to fit",
                     class.signature.width_px,
                     class.signature.height_px,
                     cand.signature.width_px,
@@ -801,16 +532,15 @@ fn check_signature(
         }
     };
 
-    // The candidate must be the larger frame, and must fully contain the crop.
-    let fits = cand.roi.is_none()
-        && roi.x + class.signature.width_px <= cand.signature.width_px
+    // The master must be the larger frame, and must fully contain the crop.
+    let fits = roi.x + class.signature.width_px <= cand.signature.width_px
         && roi.y + class.signature.height_px <= cand.signature.height_px;
 
     if !fits {
         return Err(Eligibility::reject(
             "dimensions",
             format!(
-                "this light's {}x{} subframe at ({}, {}) does not fit inside the calibration frame's {}x{}",
+                "this light's {}x{} subframe at ({}, {}) does not fit inside the master's {}x{}",
                 class.signature.width_px,
                 class.signature.height_px,
                 roi.x,
@@ -825,21 +555,11 @@ fn check_signature(
         "crop",
         1.0,
         format!(
-            "calibration frame must be cropped to {}x{} at ({}, {}) before use",
+            "master must be cropped to {}x{} at ({}, {}) before use",
             class.signature.width_px, class.signature.height_px, roi.x, roi.y
         ),
     ));
     Ok(())
-}
-
-fn push_kind_penalty(cand: &Candidate, rules: &mut Vec<Rule>) {
-    if cand.kind == CandidateKind::Group {
-        rules.push(Rule::detailed(
-            "raw_group",
-            RAW_GROUP_PENALTY,
-            "no master built yet; these are the raw frames",
-        ));
-    }
 }
 
 fn push_age_penalty(
@@ -855,16 +575,20 @@ fn push_age_penalty(
     }
 }
 
-/// Penalise sets with too few frames: the residual noise a master leaves behind
-/// scales as 1/sqrt(n), so a 5-frame master is meaningfully worse than a 30.
+/// Penalise masters built from too few frames: the residual noise a master
+/// leaves behind scales as 1/sqrt(n), so a 5-frame master is meaningfully worse
+/// than a 30. An unknown count is costed as if it were half the ideal.
 fn push_thin_set_penalty(cand: &Candidate, ideal: i64, per_frame: f64, rules: &mut Vec<Rule>) {
-    let missing = (ideal - cand.frame_count).max(0);
+    let (count, detail) = match cand.frame_count {
+        Some(n) => (n, format!("built from {n} frames; {ideal} would be better")),
+        None => (
+            ideal / 2,
+            "the number of frames it was built from is unknown".to_string(),
+        ),
+    };
+    let missing = (ideal - count).max(0);
     if missing > 0 {
-        rules.push(Rule::detailed(
-            "thin_set",
-            missing as f64 * per_frame,
-            format!("built from {} frames; {ideal} would be better", cand.frame_count),
-        ));
+        rules.push(Rule::detailed("thin_set", missing as f64 * per_frame, detail));
     }
 }
 
@@ -873,16 +597,128 @@ fn eligible(rules: Vec<Rule>) -> Eligibility {
     Eligibility::Eligible { score, rules }
 }
 
-/// Smallest angle between two position angles, accounting for wraparound.
-fn angular_difference(a: f64, b: f64) -> f64 {
-    let d = (a - b).rem_euclid(360.0);
-    if d > 180.0 { 360.0 - d } else { d }
+// ── Wire types ───────────────────────────────────────────────────────────────
+//
+// What `/api/{sessions,projects,frames}/:id/masters` and `/api/masters/suggest`
+// return. They live here rather than in the server so the frontend deserializes
+// exactly what the server serialized: a shape change is a build error, not an
+// empty panel. Owned strings throughout, so they are `DeserializeOwned`.
+
+/// The lights a suggestion is for, described the way the UI shows them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LightClass {
+    pub camera_id: i64,
+    pub camera_name: String,
+    pub camera_is_cooled: bool,
+    pub gain: Option<i64>,
+    pub offset_adu: Option<i64>,
+    pub bin_x: u32,
+    pub bin_y: u32,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub readout_mode: Option<String>,
+    pub exposure_s: f64,
+    pub set_temp_c: Option<f64>,
+    pub ccd_temp_c: Option<f64>,
+    pub temp_is_setpoint: bool,
+    pub first_obs_utc: Option<String>,
+    pub light_count: i64,
+    pub total_exposure_s: f64,
+}
+
+/// Enough of a master to name it and link to it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MasterRef {
+    pub id: i64,
+    pub master_type: MasterType,
+    pub name: Option<String>,
+    pub exposure_s: Option<f64>,
+    pub set_temp_c: Option<f64>,
+    pub ccd_temp_c: Option<f64>,
+    pub frame_count: Option<i64>,
+    pub is_scalable: bool,
+    pub obs_start_utc: Option<String>,
+    pub file_size: i64,
+}
+
+/// An eligible master and the rules that priced it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Scored {
+    pub master: MasterRef,
+    pub score: f64,
+    pub rules: Vec<Rule>,
+}
+
+/// A master that was considered and refused, with the reason.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NearMiss {
+    pub master: MasterRef,
+    pub rule: String,
+    pub why: String,
+}
+
+/// The answer for one master type: the best fit, the runners-up, and — when
+/// nothing fits — why the nearest ones did not.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct RoleSuggestion {
+    pub best: Option<Scored>,
+    pub alternatives: Vec<Scored>,
+    pub near_misses: Vec<NearMiss>,
+}
+
+impl RoleSuggestion {
+    /// Fold a ranked list into the wire shape, keeping at most `keep` of each
+    /// kind. `master_of` maps a candidate id back to its descriptive row.
+    pub fn from_ranked(
+        ranked: Vec<ScoredCandidate>,
+        keep: usize,
+        mut master_of: impl FnMut(i64) -> Option<MasterRef>,
+    ) -> Self {
+        let mut out = RoleSuggestion::default();
+        for s in ranked {
+            let Some(master) = master_of(s.candidate.id) else {
+                continue;
+            };
+            match s.eligibility {
+                Eligibility::Eligible { score, rules } => {
+                    let scored = Scored {
+                        master,
+                        score,
+                        rules,
+                    };
+                    if out.best.is_none() {
+                        out.best = Some(scored);
+                    } else if out.alternatives.len() < keep {
+                        out.alternatives.push(scored);
+                    }
+                }
+                Eligibility::Rejected { rule, why } => {
+                    if out.near_misses.len() < keep {
+                        out.near_misses.push(NearMiss { master, rule, why });
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// One light class with its bias and dark suggestions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClassSuggestion {
+    pub class: LightClass,
+    pub bias: RoleSuggestion,
+    pub dark: RoleSuggestion,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SuggestResponse {
+    pub classes: Vec<ClassSuggestion>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::CalibRole;
 
     fn sig() -> CalibSignature {
         CalibSignature {
@@ -905,39 +741,34 @@ mod tests {
             set_temp_c: Some(-10.0),
             ccd_temp_c: Some(-10.0),
             temp_is_setpoint: true,
-            optical_train_id: Some(1),
-            filter_id: Some(2),
-            session_id: Some(10),
-            panel_id: None,
             obs_day: 1000.0,
-            rotation_deg: Some(45.0),
             camera_is_cooled: true,
             camera_has_amp_glow: false,
             camera_dark_max_age_days: None,
         }
     }
 
+    fn uncooled_class() -> CalibClass {
+        CalibClass {
+            set_temp_c: None,
+            ccd_temp_c: Some(12.0),
+            temp_is_setpoint: false,
+            camera_is_cooled: false,
+            ..cooled_class()
+        }
+    }
+
     fn candidate() -> Candidate {
         Candidate {
             id: 1,
-            kind: CandidateKind::Master,
             signature: sig(),
-            roi: None,
             exposure_s: Some(300.0),
             set_temp_c: Some(-10.0),
             ccd_temp_c: Some(-10.0),
-            optical_train_id: Some(1),
-            filter_id: Some(2),
-            session_id: Some(10),
-            panel_id: None,
+            temp_is_setpoint: true,
             obs_day: 1000.0,
-            frame_count: 30,
-            rotation_deg: Some(45.0),
+            frame_count: Some(30),
             is_scalable: false,
-            mean_level_adu: None,
-            full_well_adu: None,
-            valid_from_day: None,
-            valid_until_day: None,
         }
     }
 
@@ -945,6 +776,13 @@ mod tests {
         match e {
             Eligibility::Rejected { why, .. } => why.clone(),
             Eligibility::Eligible { .. } => "eligible".into(),
+        }
+    }
+
+    fn rule_of(e: &Eligibility) -> &str {
+        match e {
+            Eligibility::Rejected { rule, .. } => rule,
+            Eligibility::Eligible { .. } => "",
         }
     }
 
@@ -962,15 +800,15 @@ mod tests {
     }
 
     #[test]
-    fn gain_mismatch_is_a_hard_rejection_for_every_role() {
+    fn gain_mismatch_is_a_hard_rejection_for_both_types() {
         let class = cooled_class();
         let mut c = candidate();
         c.signature.gain = Some(120);
-        for role in CalibRole::ALL {
-            let r = rank(&class, vec![c.clone()], role, &MatchConfig::default(), &[]);
+        for kind in MasterType::ALL {
+            let r = rank(&class, vec![c.clone()], kind, &MatchConfig::default());
             assert!(
                 !r[0].eligibility.is_eligible(),
-                "{role} accepted a gain mismatch"
+                "{kind} accepted a gain mismatch"
             );
         }
     }
@@ -983,10 +821,7 @@ mod tests {
         let mut c = candidate();
         c.signature.bin_x = 2;
         c.signature.bin_y = 2;
-        assert!(matches!(
-            score_dark(&class, &c, &cfg),
-            Eligibility::Rejected { rule: "signature", .. }
-        ));
+        assert_eq!(rule_of(&score_dark(&class, &c, &cfg)), "signature");
 
         let mut c = candidate();
         c.signature.readout_mode = Some("High Gain".into());
@@ -1023,7 +858,7 @@ mod tests {
     #[test]
     fn a_thin_bias_set_is_penalised() {
         let mut c = candidate();
-        c.frame_count = 5;
+        c.frame_count = Some(5);
         let thin = score_bias(&cooled_class(), &c, &MatchConfig::default())
             .score()
             .unwrap();
@@ -1033,52 +868,26 @@ mod tests {
         assert!(thin > full);
     }
 
-    // ── Dark: the cooled/uncooled rule ───────────────────────────────────────
-
-    /// A cooled camera's darks used to be reusable across nights — that was the
-    /// dark library. The library is session-owned now, so the same setpoint on a
-    /// different night is refused, and the rejection has to say what to do about
-    /// it rather than just "no".
     #[test]
-    fn a_cooled_dark_from_another_session_is_refused_and_says_how_to_use_it() {
+    fn an_unknown_frame_count_is_not_assumed_to_be_plenty() {
+        let mut c = candidate();
+        c.frame_count = None;
+        let e = score_bias(&cooled_class(), &c, &MatchConfig::default());
+        assert!(e.is_eligible());
+        assert!(e.score().unwrap() > 0.0);
+    }
+
+    // ── Dark: cooled ─────────────────────────────────────────────────────────
+
+    /// The point of the shared library: a cooled camera's dark from another
+    /// night is exactly as good as one from tonight, short of the age limit.
+    #[test]
+    fn a_cooled_dark_from_another_night_is_reused() {
         let class = cooled_class();
         let mut c = candidate();
-        c.session_id = Some(999);
         c.obs_day = 1000.0 - 60.0;
         let e = score_dark(&class, &c, &MatchConfig::default());
-        assert!(!e.is_eligible(), "{}", why(&e));
-        assert!(why(&e).contains("copy it into this session"), "{}", why(&e));
-    }
-
-    /// The gate is not about cooling, exposure or age: it applies to every role,
-    /// so a bias and a flat from another session are refused on the same grounds
-    /// as a dark.
-    #[test]
-    fn every_role_refuses_a_candidate_from_another_session() {
-        let class = cooled_class();
-        let mut c = candidate();
-        c.session_id = Some(999);
-        let cfg = MatchConfig::default();
-        for e in [
-            score_bias(&class, &c, &cfg),
-            score_dark(&class, &c, &cfg),
-            score_flat(&class, &c, &cfg, &[]),
-        ] {
-            assert!(!e.is_eligible(), "{}", why(&e));
-            assert!(why(&e).contains("another session"), "{}", why(&e));
-        }
-    }
-
-    /// A candidate with no session at all is the pre-migration leftover, or a
-    /// master whose session was deleted. Refused rather than treated as global.
-    #[test]
-    fn a_candidate_belonging_to_no_session_is_refused() {
-        let class = cooled_class();
-        let mut c = candidate();
-        c.session_id = None;
-        let e = score_dark(&class, &c, &MatchConfig::default());
-        assert!(!e.is_eligible());
-        assert!(why(&e).contains("no session"), "{}", why(&e));
+        assert!(e.is_eligible(), "{}", why(&e));
     }
 
     #[test]
@@ -1105,67 +914,20 @@ mod tests {
     }
 
     #[test]
-    fn a_derived_setpoint_gets_a_wider_tolerance() {
+    fn a_derived_setpoint_on_either_side_gets_a_wider_tolerance() {
         let cfg = MatchConfig::default();
         let mut class = cooled_class();
         let mut c = candidate();
         c.set_temp_c = Some(-11.5); // 1.5 deg away
 
-        // With a real SET-TEMP card, 1.5 deg is out of bounds.
+        // With a real SET-TEMP card on both sides, 1.5 deg is out of bounds.
         assert!(!score_dark(&class, &c, &cfg).is_eligible());
-        // Derived from CCD-TEMP, the tolerance widens to 2.0.
+        // Derived from CCD-TEMP on the light, the tolerance widens to 2.0.
         class.temp_is_setpoint = false;
         assert!(score_dark(&class, &c, &cfg).is_eligible());
-    }
-
-    #[test]
-    fn an_uncooled_dark_from_another_session_is_rejected() {
-        // This is the rule that stops a July dark being subtracted from a
-        // January light on a camera with no cooler. It is now the same rule that
-        // applies to a cooled camera, so the reason no longer mentions cooling.
-        let mut class = cooled_class();
-        class.camera_is_cooled = false;
-        let mut c = candidate();
-        c.session_id = Some(999);
-
-        let e = score_dark(&class, &c, &MatchConfig::default());
-        assert!(!e.is_eligible());
-        assert!(why(&e).contains("another session"), "{}", why(&e));
-    }
-
-    #[test]
-    fn an_uncooled_dark_from_the_same_session_is_accepted() {
-        let mut class = cooled_class();
-        class.camera_is_cooled = false;
-        class.set_temp_c = None;
-        let mut c = candidate();
-        c.set_temp_c = None;
-        let e = score_dark(&class, &c, &MatchConfig::default());
-        assert!(e.is_eligible(), "{}", why(&e));
-    }
-
-    #[test]
-    fn an_uncooled_dark_with_drifting_sensor_temperature_is_rejected() {
-        let mut class = cooled_class();
-        class.camera_is_cooled = false;
-        class.ccd_temp_c = Some(20.0);
-        let mut c = candidate();
-        c.ccd_temp_c = Some(5.0);
-        let e = score_dark(&class, &c, &MatchConfig::default());
-        assert!(!e.is_eligible());
-        assert!(why(&e).contains("15.0"), "{}", why(&e));
-    }
-
-    #[test]
-    fn the_cross_session_escape_hatch_works_when_enabled() {
-        let mut class = cooled_class();
-        class.camera_is_cooled = false;
-        let mut c = candidate();
-        c.session_id = Some(999);
-        let cfg = MatchConfig {
-            allow_cross_session_reuse: true,
-            ..Default::default()
-        };
+        // And the same when it is the master that only had CCD-TEMP.
+        class.temp_is_setpoint = true;
+        c.temp_is_setpoint = false;
         assert!(score_dark(&class, &c, &cfg).is_eligible());
     }
 
@@ -1175,6 +937,60 @@ mod tests {
         let mut c = candidate();
         c.set_temp_c = None;
         assert!(!score_dark(&class, &c, &MatchConfig::default()).is_eligible());
+    }
+
+    #[test]
+    fn dark_age_limit_is_enforced_and_per_camera_overridable() {
+        let mut class = cooled_class();
+        let mut c = candidate();
+        c.obs_day = 1000.0 - 400.0;
+        let e = score_dark(&class, &c, &MatchConfig::default());
+        assert!(!e.is_eligible());
+        assert!(why(&e).contains("400 days"), "{}", why(&e));
+
+        class.camera_dark_max_age_days = Some(500.0);
+        assert!(score_dark(&class, &c, &MatchConfig::default()).is_eligible());
+    }
+
+    // ── Dark: uncooled ───────────────────────────────────────────────────────
+
+    #[test]
+    fn an_uncooled_dark_at_the_same_sensor_temperature_is_accepted() {
+        let class = uncooled_class();
+        let mut c = candidate();
+        c.set_temp_c = None;
+        c.ccd_temp_c = Some(12.0);
+        let e = score_dark(&class, &c, &MatchConfig::default());
+        assert_eq!(e.score(), Some(0.0), "{e:?}");
+    }
+
+    #[test]
+    fn an_uncooled_dark_with_drifting_sensor_temperature_is_rejected() {
+        let mut class = uncooled_class();
+        class.ccd_temp_c = Some(20.0);
+        let mut c = candidate();
+        c.ccd_temp_c = Some(5.0);
+        let e = score_dark(&class, &c, &MatchConfig::default());
+        assert!(!e.is_eligible());
+        assert!(why(&e).contains("15.0"), "{}", why(&e));
+    }
+
+    /// With no session rule left, an unknown temperature is the one thing that
+    /// could let a summer dark score perfectly on a winter light. It must cost.
+    #[test]
+    fn an_uncooled_master_without_a_temperature_is_penalised_not_scored_perfect() {
+        let class = uncooled_class();
+        let mut c = candidate();
+        c.ccd_temp_c = None;
+        let e = score_dark(&class, &c, &MatchConfig::default());
+        assert!(e.is_eligible());
+        assert!(e.score().unwrap() >= UNKNOWN_TEMP_PENALTY, "{e:?}");
+
+        let mut known = candidate();
+        known.id = 2;
+        known.ccd_temp_c = Some(13.0);
+        let ranked = rank(&class, vec![c, known], MasterType::Dark, &MatchConfig::default());
+        assert_eq!(ranked[0].candidate.id, 2);
     }
 
     // ── Dark: exposure ───────────────────────────────────────────────────────
@@ -1218,195 +1034,6 @@ mod tests {
         assert!(!score_dark(&class, &c, &MatchConfig::default()).is_eligible());
     }
 
-    #[test]
-    fn dark_age_limit_is_enforced_and_per_camera_overridable() {
-        let mut class = cooled_class();
-        let mut c = candidate();
-        c.obs_day = 1000.0 - 400.0;
-        assert!(!score_dark(&class, &c, &MatchConfig::default()).is_eligible());
-
-        class.camera_dark_max_age_days = Some(500.0);
-        assert!(score_dark(&class, &c, &MatchConfig::default()).is_eligible());
-    }
-
-    // ── Flat ─────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn a_flat_from_a_different_train_is_rejected() {
-        let class = cooled_class();
-        let mut c = candidate();
-        c.optical_train_id = Some(2);
-        let e = score_flat(&class, &c, &MatchConfig::default(), &[]);
-        assert!(!e.is_eligible());
-        assert!(why(&e).contains("different train"), "{}", why(&e));
-    }
-
-    #[test]
-    fn a_flat_through_a_different_filter_is_rejected() {
-        let class = cooled_class();
-        let mut c = candidate();
-        c.filter_id = Some(3);
-        assert!(!score_flat(&class, &c, &MatchConfig::default(), &[]).is_eligible());
-    }
-
-    #[test]
-    fn an_intervening_train_event_invalidates_a_flat() {
-        // The strongest available signal: the user said they took the train
-        // apart, so nothing shot before it can describe the optics now.
-        let class = cooled_class();
-        let mut c = candidate();
-        c.obs_day = 995.0;
-        let events = vec![TrainEvent {
-            optical_train_id: 1,
-            occurred_day: 997.0,
-            kind: "disassembled".into(),
-        }];
-        let e = score_flat(&class, &c, &MatchConfig::default(), &events);
-        assert!(!e.is_eligible());
-        assert!(why(&e).contains("disassembled"), "{}", why(&e));
-    }
-
-    #[test]
-    fn an_event_outside_the_interval_does_not_invalidate() {
-        let class = cooled_class();
-        let mut c = candidate();
-        c.obs_day = 995.0;
-        let events = vec![
-            TrainEvent {
-                optical_train_id: 1,
-                occurred_day: 990.0, // before both
-                kind: "cleaned".into(),
-            },
-            TrainEvent {
-                optical_train_id: 1,
-                occurred_day: 1010.0, // after both
-                kind: "rotated".into(),
-            },
-            TrainEvent {
-                optical_train_id: 2, // different train
-                occurred_day: 997.0,
-                kind: "disassembled".into(),
-            },
-            TrainEvent {
-                optical_train_id: 1,
-                occurred_day: 997.0,
-                kind: "other".into(), // a note, not a disturbance
-            },
-        ];
-        let e = score_flat(&class, &c, &MatchConfig::default(), &events);
-        assert!(e.is_eligible(), "{}", why(&e));
-    }
-
-    #[test]
-    fn a_rotated_flat_is_rejected() {
-        let class = cooled_class();
-        let mut c = candidate();
-        c.rotation_deg = Some(60.0);
-        let e = score_flat(&class, &c, &MatchConfig::default(), &[]);
-        assert!(!e.is_eligible());
-        assert!(why(&e).contains("dust motes"), "{}", why(&e));
-    }
-
-    #[test]
-    fn rotation_comparison_wraps_around_360() {
-        // 359 deg and 1 deg are 2 deg apart, not 358.
-        assert!((angular_difference(359.0, 1.0) - 2.0).abs() < 1e-9);
-        assert!((angular_difference(1.0, 359.0) - 2.0).abs() < 1e-9);
-        assert!((angular_difference(10.0, 350.0) - 20.0).abs() < 1e-9);
-
-        let class = cooled_class();
-        let mut c = candidate();
-        let mut class2 = class.clone();
-        class2.rotation_deg = Some(359.5);
-        c.rotation_deg = Some(0.5);
-        assert!(score_flat(&class2, &c, &MatchConfig::default(), &[]).is_eligible());
-    }
-
-    #[test]
-    fn an_old_flat_is_rejected_unless_a_validity_window_says_otherwise() {
-        let class = cooled_class();
-        let mut c = candidate();
-        // Age within the session, not a flat from another one: cross-session is a
-        // refusal now, and would mask the age rule this test is about.
-        c.obs_day = 1000.0 - 30.0;
-        assert!(!score_flat(&class, &c, &MatchConfig::default(), &[]).is_eligible());
-
-        c.valid_from_day = Some(900.0);
-        c.valid_until_day = Some(1100.0);
-        let e = score_flat(&class, &c, &MatchConfig::default(), &[]);
-        assert!(e.is_eligible(), "{}", why(&e));
-    }
-
-    #[test]
-    fn dawn_flats_are_as_good_as_dusk_flats() {
-        // Same session, flat taken *after* the lights. Direction must not matter.
-        let class = cooled_class();
-        let mut c = candidate();
-        c.obs_day = 1000.3;
-        let after = score_flat(&class, &c, &MatchConfig::default(), &[]);
-        c.obs_day = 999.7;
-        let before = score_flat(&class, &c, &MatchConfig::default(), &[]);
-        assert_eq!(after.score(), before.score());
-    }
-
-    #[test]
-    fn a_flat_from_the_same_panel_is_preferred_over_one_from_another() {
-        let mut class = cooled_class();
-        class.panel_id = Some(2);
-
-        let mut same = candidate();
-        same.id = 1;
-        same.panel_id = Some(2);
-        let mut other = candidate();
-        other.id = 2;
-        other.panel_id = Some(1);
-
-        let ranked = rank(
-            &class,
-            vec![other, same],
-            CalibRole::Flat,
-            &MatchConfig::default(),
-            &[],
-        );
-        assert_eq!(ranked[0].candidate.id, 1);
-        // The other panel's flats stay usable — they are just second choice.
-        assert!(ranked[1].eligibility.is_eligible());
-        match &ranked[1].eligibility {
-            Eligibility::Eligible { rules, .. } => {
-                assert!(rules.iter().any(|r| r.name == "different_panel"));
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    #[test]
-    fn a_flat_with_no_panel_recorded_is_a_general_flat() {
-        // Most people shoot one flat set for the whole mosaic. That must not be
-        // penalised against a light that does know its panel.
-        let mut class = cooled_class();
-        class.panel_id = Some(2);
-        let c = candidate(); // panel_id: None
-        let e = score_flat(&class, &c, &MatchConfig::default(), &[]);
-        assert_eq!(e.score(), Some(0.0), "{e:?}");
-    }
-
-    #[test]
-    fn a_badly_exposed_flat_is_penalised_but_still_usable() {
-        let class = cooled_class();
-        let mut c = candidate();
-        c.mean_level_adu = Some(3000.0);
-        c.full_well_adu = Some(65535.0); // ~5% of full well
-        let e = score_flat(&class, &c, &MatchConfig::default(), &[]);
-        assert!(e.is_eligible());
-        assert!(e.score().unwrap() >= 15.0);
-        match &e {
-            Eligibility::Eligible { rules, .. } => {
-                assert!(rules.iter().any(|r| r.name == "flat_level"));
-            }
-            _ => unreachable!(),
-        }
-    }
-
     // ── ROI ──────────────────────────────────────────────────────────────────
 
     #[test]
@@ -1429,8 +1056,6 @@ mod tests {
 
     #[test]
     fn a_subframe_light_without_a_known_origin_is_rejected_not_guessed() {
-        // Subtracting a full-frame dark at the wrong offset is worse than not
-        // calibrating at all, so this must never be a silent best-effort.
         let mut class = cooled_class();
         class.signature.width_px = 2000;
         class.signature.height_px = 1000;
@@ -1442,7 +1067,7 @@ mod tests {
     }
 
     #[test]
-    fn a_subframe_that_overruns_the_calibration_frame_is_rejected() {
+    fn a_subframe_that_overruns_the_master_is_rejected() {
         let mut class = cooled_class();
         class.signature.width_px = 2000;
         class.signature.height_px = 1000;
@@ -1454,37 +1079,18 @@ mod tests {
     // ── Ranking ──────────────────────────────────────────────────────────────
 
     #[test]
-    fn masters_outrank_raw_groups_at_equal_quality() {
-        let class = cooled_class();
-        let group = Candidate {
-            id: 2,
-            kind: CandidateKind::Group,
-            ..candidate()
-        };
-        let ranked = rank(
-            &class,
-            vec![group, candidate()],
-            CalibRole::Dark,
-            &MatchConfig::default(),
-            &[],
-        );
-        assert_eq!(ranked[0].candidate.kind, CandidateKind::Master);
-    }
-
-    #[test]
     fn a_closer_temperature_outranks_a_bigger_frame_count() {
         let class = cooled_class();
         let mut far = candidate();
         far.id = 2;
         far.set_temp_c = Some(-10.9);
-        far.frame_count = 100;
+        far.frame_count = Some(100);
 
         let ranked = rank(
             &class,
             vec![far, candidate()],
-            CalibRole::Dark,
+            MasterType::Dark,
             &MatchConfig::default(),
-            &[],
         );
         assert_eq!(ranked[0].candidate.id, 1);
     }
@@ -1499,9 +1105,8 @@ mod tests {
         let ranked = rank(
             &class,
             vec![bad, candidate()],
-            CalibRole::Dark,
+            MasterType::Dark,
             &MatchConfig::default(),
-            &[],
         );
         assert_eq!(ranked.len(), 2);
         assert!(ranked[0].eligibility.is_eligible());
@@ -1523,9 +1128,8 @@ mod tests {
         let ranked = rank(
             &class,
             vec![far, near],
-            CalibRole::Dark,
+            MasterType::Dark,
             &MatchConfig::default(),
-            &[],
         );
         assert!(ranked.iter().all(|r| !r.eligibility.is_eligible()));
         assert_eq!(ranked[0].candidate.id, 1);
@@ -1539,23 +1143,89 @@ mod tests {
         let mut b = candidate();
         b.id = 3;
 
-        let forward = rank(
-            &class,
-            vec![a.clone(), b.clone()],
-            CalibRole::Dark,
-            &MatchConfig::default(),
-            &[],
-        );
-        let backward = rank(
-            &class,
-            vec![b, a],
-            CalibRole::Dark,
-            &MatchConfig::default(),
-            &[],
-        );
+        let cfg = MatchConfig::default();
+        let forward = rank(&class, vec![a.clone(), b.clone()], MasterType::Dark, &cfg);
+        let backward = rank(&class, vec![b, a], MasterType::Dark, &cfg);
         let ids: Vec<i64> = forward.iter().map(|s| s.candidate.id).collect();
         let ids2: Vec<i64> = backward.iter().map(|s| s.candidate.id).collect();
         assert_eq!(ids, ids2);
         assert_eq!(ids, vec![3, 7], "ties break on the lower id");
+    }
+
+    // ── Wire shape ───────────────────────────────────────────────────────────
+
+    fn master_ref(id: i64) -> MasterRef {
+        MasterRef {
+            id,
+            master_type: MasterType::Dark,
+            name: None,
+            exposure_s: Some(300.0),
+            set_temp_c: Some(-10.0),
+            ccd_temp_c: None,
+            frame_count: Some(30),
+            is_scalable: false,
+            obs_start_utc: None,
+            file_size: 1,
+        }
+    }
+
+    #[test]
+    fn a_ranked_list_folds_into_best_alternatives_and_near_misses() {
+        let class = cooled_class();
+        let mut b = candidate();
+        b.id = 2;
+        b.set_temp_c = Some(-10.5);
+        let mut bad = candidate();
+        bad.id = 3;
+        bad.exposure_s = Some(60.0);
+        let ranked = rank(
+            &class,
+            vec![bad, b, candidate()],
+            MasterType::Dark,
+            &MatchConfig::default(),
+        );
+        let s = RoleSuggestion::from_ranked(ranked, 5, |id| Some(master_ref(id)));
+        assert_eq!(s.best.as_ref().unwrap().master.id, 1);
+        assert_eq!(s.alternatives.len(), 1);
+        assert_eq!(s.near_misses.len(), 1);
+        assert_eq!(s.near_misses[0].rule, "exposure");
+    }
+
+    #[test]
+    fn suggestions_survive_a_json_round_trip() {
+        let ranked = rank(
+            &cooled_class(),
+            vec![candidate()],
+            MasterType::Dark,
+            &MatchConfig::default(),
+        );
+        let resp = SuggestResponse {
+            classes: vec![ClassSuggestion {
+                class: LightClass {
+                    camera_id: 1,
+                    camera_name: "ZWO ASI2600MM Pro".into(),
+                    camera_is_cooled: true,
+                    gain: Some(100),
+                    offset_adu: Some(30),
+                    bin_x: 1,
+                    bin_y: 1,
+                    width_px: 6248,
+                    height_px: 4176,
+                    readout_mode: None,
+                    exposure_s: 300.0,
+                    set_temp_c: Some(-10.0),
+                    ccd_temp_c: None,
+                    temp_is_setpoint: true,
+                    first_obs_utc: None,
+                    light_count: 3,
+                    total_exposure_s: 900.0,
+                },
+                bias: RoleSuggestion::default(),
+                dark: RoleSuggestion::from_ranked(ranked, 3, |id| Some(master_ref(id))),
+            }],
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        let back: SuggestResponse = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, resp);
     }
 }

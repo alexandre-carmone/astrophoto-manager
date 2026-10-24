@@ -1,4 +1,15 @@
--- Astrophoto Manager — initial schema.
+-- Astrophoto Manager — schema.
+--
+-- The library archives *calibrated* light frames, and keeps a shared library of
+-- master bias and master dark frames beside them. Nothing is calibrated here:
+-- Siril, PixInsight or N.I.N.A. do that before the files arrive. What the
+-- library adds is what a folder of FITS cannot: where each frame belongs (night,
+-- target, optical train, filter, mosaic panel), how good it is, how much
+-- integration a project has, and which master in the library fits the next
+-- night's lights.
+--
+-- Raw frames are not kept — not raw lights, not raw bias, darks or flats — and
+-- neither are master flats, which only fit the night they were shot.
 --
 -- Conventions used throughout:
 --   * Timestamps are TEXT, ISO-8601, UTC, millisecond precision. They sort
@@ -11,11 +22,15 @@
 --   * File paths are stored RELATIVE to the library root. This is what makes the
 --     whole library relocatable: moving it to a different NAS mount is a config
 --     change, not a database migration.
+--
+-- This file replaced eleven migrations when the library stopped archiving raw
+-- frames. A database created by those is refused at startup (see `db.rs`)
+-- rather than migrated: its raw frames have no place in this schema.
 
 -- ── Meta / settings ─────────────────────────────────────────────────────────
 --
 -- One key/value table rather than a settings table per domain: there are about
--- twenty knobs total, and typed accessors in Rust give back the type safety.
+-- a dozen knobs total, and typed accessors in Rust give back the type safety.
 
 CREATE TABLE meta (
     key        TEXT PRIMARY KEY,
@@ -24,24 +39,34 @@ CREATE TABLE meta (
 );
 
 INSERT INTO meta (key, value) VALUES
-    ('schema_version',            '1'),
-    ('matcher_version',           '1'),
-    ('detector_version',          '1'),
-    ('thumb_version',             '1'),
-    -- Calibration matching thresholds; see astro-core::calibration::MatchConfig
-    -- for what each one means and why it defaults where it does.
+    -- Marks a library created by this schema, for the legacy check in db.rs.
+    ('library_format',               '2'),
+    ('thumb_version',                '1'),
+    -- Master-matching thresholds; see astro-core::calibration::MatchConfig for
+    -- what each one means and why it defaults where it does.
     ('dark_temp_tolerance_c',        '1.0'),
     ('dark_temp_tolerance_derived_c','2.0'),
     ('uncooled_temp_tolerance_c',    '3.0'),
     ('dark_max_age_days',            '365'),
     ('dark_exposure_tolerance',      '0.02'),
-    ('flat_max_age_days',            '14'),
-    ('flat_rotation_tolerance_deg',  '2.0'),
+    ('dark_scale_min_ratio',         '0.25'),
+    ('dark_scale_max_ratio',         '4.0'),
     -- Fraction of the frame's field of view within which two pointings are
     -- considered the same mosaic panel. 0.30 sits comfortably above any dither
     -- (tens of pixels) and below any sane mosaic step (panels overlap 10-20%,
     -- so their centres are at least 0.8 x FOV apart).
-    ('mosaic_panel_fov_fraction',    '0.30');
+    ('mosaic_panel_fov_fraction',    '0.30'),
+    -- How long a trashed frame waits before the hourly purge deletes it.
+    ('trash_retention_days',         '30'),
+    -- Site used when a header carries no coordinates; the sentinel below.
+    ('default_site_id',              '1'),
+    -- Bumped by the server when it seeds a newer compiled-in catalogue.
+    -- 0 forces the first seed to run.
+    ('dso_catalog_version',          '0'),
+    -- Below this a field identification is not worth showing at all.
+    ('identify_min_score',           '0.25'),
+    -- Field size assumed when neither a solve nor a focal length gives one.
+    ('identify_default_fov_deg',     '1.0');
 
 -- ── Sites and sessions ──────────────────────────────────────────────────────
 
@@ -58,19 +83,22 @@ CREATE TABLE sites (
     created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
--- A sentinel row so sessions.site_id can be NOT NULL. SQLite treats NULLs as
--- distinct in UNIQUE constraints, so a nullable site_id would silently permit
--- duplicate sessions for the same night.
+-- A sentinel row for frames whose headers carry no site coordinates.
 INSERT INTO sites (id, name, timezone, notes)
 VALUES (1, 'Unknown site', 'UTC', 'Fallback for frames whose headers carry no site coordinates.');
 
+-- A session is one night's imaging, and the unit you import into. It is created
+-- *first*, empty, and the frames you add fill in what it is — so `night_of` and
+-- `site_id` are nullable, and one night can hold several sessions. Its directory
+-- on disk is named by id alone: renaming a session or correcting its night is an
+-- UPDATE, never a walk over its files.
 CREATE TABLE sessions (
     id                  INTEGER PRIMARY KEY,
-    -- The local civil date of the *evening* the session began. Computed as the
+    -- The local civil date of the *evening* the session began, computed as the
     -- local date of (observation time - 12h), so a night that crosses midnight
-    -- stays one session and dawn flats land with the lights they belong to.
-    night_of            TEXT NOT NULL,
-    site_id             INTEGER NOT NULL REFERENCES sites(id) ON DELETE RESTRICT,
+    -- stays one session. NULL until frames supply one or you type it in.
+    night_of            TEXT,
+    site_id             INTEGER REFERENCES sites(id) ON DELETE RESTRICT,
     -- Sky quality genuinely varies night to night (haze, moon), so Bortle lives
     -- on the site as a baseline and is overridable per session.
     bortle              INTEGER CHECK (bortle BETWEEN 1 AND 9),
@@ -86,10 +114,18 @@ CREATE TABLE sessions (
     ended_at            TEXT,                             -- max(date_obs), maintained on ingest
     is_confirmed        INTEGER NOT NULL DEFAULT 0 CHECK (is_confirmed IN (0, 1)),
     created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    UNIQUE (night_of, site_id)
+    -- Optional, and the only human-chosen part of a session's identity.
+    name                TEXT,
+    -- Set only on sessions the ingest created for itself, to `night_of|site_id`,
+    -- so an unattended scan cannot scatter one night across many sessions.
+    -- Sessions you create by hand leave it NULL and are unconstrained.
+    auto_key            TEXT
 );
 
-CREATE INDEX idx_sessions_night ON sessions (night_of DESC);
+CREATE INDEX idx_sessions_night   ON sessions (night_of DESC);
+-- Sessions are listed newest-first by when you made them, not by when you shot.
+CREATE INDEX idx_sessions_created ON sessions (created_at DESC);
+CREATE UNIQUE INDEX uq_sessions_auto ON sessions (auto_key) WHERE auto_key IS NOT NULL;
 
 -- ── Targets and mosaic panels ───────────────────────────────────────────────
 
@@ -167,9 +203,10 @@ CREATE TABLE cameras (
     full_well_adu     REAL,
     is_color          INTEGER NOT NULL DEFAULT 0 CHECK (is_color IN (0, 1)),
     bayer_pattern     TEXT CHECK (bayer_pattern IN ('RGGB', 'BGGR', 'GRBG', 'GBRG')),
-    -- THE dark-reuse discriminator. A cooled camera holds a commanded setpoint,
-    -- so its darks are reusable across nights; an uncooled one tracks ambient,
-    -- so its darks are only valid within the session they were shot in.
+    -- Decides how a master dark is compared with the lights. A cooled camera
+    -- holds a commanded setpoint, so its darks are matched on SET-TEMP under an
+    -- age limit; an uncooled one tracks ambient, so only the measured CCD-TEMP
+    -- means anything.
     -- Auto-detected on import but always flagged for confirmation, because
     -- guessing it wrong silently corrupts every dark match.
     is_cooled         INTEGER NOT NULL DEFAULT 0 CHECK (is_cooled IN (0, 1)),
@@ -208,8 +245,7 @@ CREATE TABLE filter_wheels (
 );
 
 -- Filters are modelled globally rather than per-wheel, because a physical filter
--- can move between rigs. Flats key on (train, filter), so a filter physically
--- swapped between trains relies on a train_events row to invalidate the old flats.
+-- can move between rigs.
 CREATE TABLE filters (
     id           INTEGER PRIMARY KEY,
     name         TEXT NOT NULL,             -- display, e.g. 'Ha 3nm'
@@ -224,9 +260,9 @@ CREATE TABLE filters (
 
 -- The sentinel filter for one-shot-colour and filterless rigs.
 --
--- This exists so filter_id is NEVER NULL on lights and flats. The flat matcher
--- joins on filter equality, and in SQL `NULL = NULL` is NULL, not true — a
--- nullable filter would silently drop every flat match on an OSC rig.
+-- This exists so filter_id is NEVER NULL on lights. Integration is grouped by
+-- filter, and in SQL `NULL = NULL` is NULL, not true — a nullable filter would
+-- split an OSC rig's frames into groups that never add up.
 INSERT INTO filters (id, name, norm_name, kind)
 VALUES (1, 'None', 'NONE', 'None');
 
@@ -245,9 +281,9 @@ CREATE TABLE correctors (
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
--- The optical train is the unit flats attach to: the same camera on a different
--- scope, or the same scope with a different reducer, has different vignetting
--- and different dust.
+-- The optical train is half of a project's identity (see `projects`): the same
+-- object shot through a different scope, or the same scope with a different
+-- camera, is a different data set that does not integrate with the first.
 CREATE TABLE optical_trains (
     id                        INTEGER PRIMARY KEY,
     name                      TEXT NOT NULL UNIQUE,
@@ -260,8 +296,9 @@ CREATE TABLE optical_trains (
     guide_camera_id           INTEGER REFERENCES cameras(id),
     effective_focal_length_mm REAL,
     signature                 TEXT NOT NULL UNIQUE,  -- 'T3|C1|R2|W1|M1' from the ids above
-    -- Always 0 on auto-creation. A spuriously duplicated train silently orphans
-    -- every flat shot through the original, so first sight demands confirmation.
+    -- Always 0 on auto-creation. A spuriously duplicated train silently splits
+    -- every project shot through the original, so first sight demands
+    -- confirmation.
     is_confirmed              INTEGER NOT NULL DEFAULT 0 CHECK (is_confirmed IN (0, 1)),
     created_at                TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     retired_at                TEXT
@@ -269,89 +306,15 @@ CREATE TABLE optical_trains (
 
 CREATE INDEX idx_trains_camera ON optical_trains (camera_id);
 
--- Flat invalidation markers. An age limit is a heuristic; a user saying "I took
--- the imaging train apart on Tuesday" is ground truth, and the matcher treats it
--- as a hard rejection for any flat on the other side of it.
-CREATE TABLE train_events (
-    id               INTEGER PRIMARY KEY,
-    optical_train_id INTEGER NOT NULL REFERENCES optical_trains(id) ON DELETE CASCADE,
-    occurred_at      TEXT NOT NULL,
-    kind             TEXT NOT NULL CHECK (kind IN
-                       ('disassembled', 'cleaned', 'rotated', 'spacing_changed', 'other')),
-    note             TEXT,
-    created_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-);
-
-CREATE INDEX idx_train_events ON train_events (optical_train_id, occurred_at);
-
--- ── Calibration groups ──────────────────────────────────────────────────────
---
--- Declared before `frames` because frames reference them.
---
--- A group is a raw set: "the 30 darks you shot at 300s / -10C / gain 100 that
--- night". It gets a stable id so a calibration assignment can point at it even
--- before a master has been built.
---
--- The uniqueness key includes session_id, which is where the cooled/uncooled
--- distinction is encoded in the data model rather than in application code:
--- uncooled dark groups are created WITH a session_id (so each night gets its own
--- group and cross-session reuse is structurally impossible), while cooled dark
--- groups are created with session_id NULL (so one group accumulates frames
--- across nights and forms the reusable dark library).
-
-CREATE TABLE calibration_groups (
-    id               INTEGER PRIMARY KEY,
-    group_type       TEXT NOT NULL CHECK (group_type IN ('dark', 'bias', 'flat', 'darkflat')),
-    calib_sig        TEXT NOT NULL,
-    camera_id        INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
-    session_id       INTEGER REFERENCES sessions(id) ON DELETE SET NULL,
-    optical_train_id INTEGER REFERENCES optical_trains(id) ON DELETE SET NULL,  -- flats
-    filter_id        INTEGER REFERENCES filters(id),                            -- flats
-    exposure_s       REAL,
-    set_temp_c       REAL,
-    frame_count      INTEGER NOT NULL DEFAULT 0,
-    first_obs_utc    TEXT,
-    last_obs_utc     TEXT,
-    mean_level_adu   REAL,                 -- flats: for the exposure-level sanity check
-    rotation_deg     REAL,                 -- flats: dust motes rotate with the train
-    is_retired       INTEGER NOT NULL DEFAULT 0 CHECK (is_retired IN (0, 1)),
-    created_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-);
-
--- SQLite cannot put expressions in a table-level UNIQUE constraint, so the
--- COALESCE-based key has to be a unique index. The sentinels (-1, -999) exist
--- because NULLs compare distinct, which would let duplicate groups accumulate.
-CREATE UNIQUE INDEX uq_calib_groups ON calibration_groups (
-    group_type,
-    calib_sig,
-    COALESCE(session_id, -1),
-    COALESCE(optical_train_id, -1),
-    COALESCE(filter_id, -1),
-    COALESCE(exposure_s, -1.0),
-    COALESCE(set_temp_c, -999.0)
-);
-
-CREATE INDEX idx_groups_lookup ON calibration_groups (group_type, calib_sig, is_retired);
 
 -- ── Frames ──────────────────────────────────────────────────────────────────
 --
--- One table for all five frame types, rather than one table per type.
---
--- Around 90% of the columns are shared (storage identity, camera, binning, gain,
--- offset, dimensions, temperature, timestamps). More importantly, the calibration
--- matcher is fundamentally a self-join of lights against calibration rows on the
--- same signature columns; with per-type tables that becomes a four-way UNION
--- whose column lists must be kept in lockstep forever. Dedup by content hash,
--- "where is this file", re-thumbnailing and orphan sweeps are all single-table
--- operations here.
---
--- The cost is nullable type-specific columns, which the CHECK constraints at the
--- bottom keep honest, and per-type index selectivity, which the partial indexes
--- recover.
+-- One row per calibrated light. Every frame here was calibrated before it was
+-- imported; the columns describe how it was shot (read from the header the
+-- calibrating tool carried over) and where it belongs.
 
 CREATE TABLE frames (
     id         INTEGER PRIMARY KEY,
-    frame_type TEXT NOT NULL CHECK (frame_type IN ('light', 'dark', 'flat', 'bias', 'darkflat')),
 
     -- Storage identity ------------------------------------------------------
     content_hash  TEXT NOT NULL UNIQUE,     -- BLAKE3-256 hex of the whole file
@@ -363,16 +326,23 @@ CREATE TABLE frames (
     -- janitor reconciles anything left at 0. See the ordering note in ingest.
     materialized  INTEGER NOT NULL DEFAULT 0 CHECK (materialized IN (0, 1)),
     imported_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    -- NULL means live. The file stays where it is while trashed, so restoring
+    -- costs nothing and only the purge ever touches the filesystem.
+    -- `content_hash` and `path` stay UNIQUE across trashed rows on purpose:
+    -- re-importing a trashed file restores it instead of refusing it.
+    deleted_at    TEXT,
 
     -- Resolved context ------------------------------------------------------
     session_id       INTEGER REFERENCES sessions(id)       ON DELETE SET NULL,
-    optical_train_id INTEGER REFERENCES optical_trains(id) ON DELETE SET NULL,
+    optical_train_id INTEGER NOT NULL REFERENCES optical_trains(id) ON DELETE RESTRICT,
     camera_id        INTEGER NOT NULL REFERENCES cameras(id) ON DELETE RESTRICT,
+    -- NULL until the frame is identified: OBJECT was blank or a sequence name,
+    -- and a field suggestion has not been accepted yet.
     target_id        INTEGER REFERENCES targets(id)        ON DELETE SET NULL,
     panel_id         INTEGER REFERENCES mosaic_panels(id)  ON DELETE SET NULL,
-    filter_id        INTEGER REFERENCES filters(id),
+    filter_id        INTEGER NOT NULL DEFAULT 1 REFERENCES filters(id),
 
-    -- Acquisition parameters (the calibration-critical block) ---------------
+    -- Acquisition parameters ------------------------------------------------
     date_obs_utc TEXT NOT NULL,             -- exposure START, UTC
     exposure_s   REAL NOT NULL,
     gain         INTEGER,
@@ -383,18 +353,22 @@ CREATE TABLE frames (
     width_px     INTEGER NOT NULL,
     height_px    INTEGER NOT NULL,
     bitpix       INTEGER,
+    -- 3 for a light debayered during calibration, 1 for mono or CFA.
+    color_planes INTEGER NOT NULL DEFAULT 1 CHECK (color_planes IN (1, 3)),
     set_temp_c   REAL,
     ccd_temp_c   REAL,
     temp_source  TEXT NOT NULL DEFAULT 'none' CHECK (temp_source IN ('set', 'ccd', 'user', 'none')),
 
-    -- Cropped readout origin. Without it a subframe cannot be matched against
-    -- full-frame calibration, because we would not know where to crop.
+    -- Cropped readout origin. Without it a subframe cannot be matched against a
+    -- full-frame master, because we would not know where to crop.
     roi_x        INTEGER,
     roi_y        INTEGER,
 
-    -- Pointing and geometry (lights) ----------------------------------------
+    -- Pointing and geometry -------------------------------------------------
     ra_j2000_deg     REAL,
     dec_j2000_deg    REAL,
+    -- How much the coordinates can be trusted. Stays 'wcs' for a solver result:
+    -- a solve is a solve whoever ran it, and `solver` records who.
     coord_source     TEXT NOT NULL DEFAULT 'none'
                        CHECK (coord_source IN ('wcs', 'radec', 'objct', 'user', 'none')),
     rotation_deg     REAL,
@@ -404,10 +378,18 @@ CREATE TABLE frames (
     airmass          REAL,
     altitude_deg     REAL,
     azimuth_deg      REAL,
+    -- 'pending' waiting for the solver; 'ok' a reliable WCS exists, from the
+    -- header or the solver; 'failed' the solver found nothing; 'skipped' solving
+    -- disabled, no solver installed, or nothing to seed it with.
+    solve_state      TEXT NOT NULL DEFAULT 'pending'
+                       CHECK (solve_state IN ('pending', 'ok', 'failed', 'skipped')),
+    solver           TEXT,                  -- NULL | 'header' | 'astap'
+    solved_at        TEXT,
 
     -- Optics as recorded (may disagree with the resolved train) -------------
     focal_length_mm REAL,
     pixel_size_um   REAL,
+    -- NULL for a colour light: once debayered there is no mosaic left.
     bayer_pattern   TEXT,
     row_order       TEXT CHECK (row_order IN ('BOTTOM-UP', 'TOP-DOWN')),
 
@@ -418,6 +400,13 @@ CREATE TABLE frames (
     object_text     TEXT,
     imagetyp_text   TEXT,
     filter_text     TEXT,
+    -- The tool that calibrated it, when the header gives it away:
+    -- 'siril' | 'pixinsight' | 'maxim' | NULL.
+    calibrated_by   TEXT,
+    -- Integer samples and no sign of calibration anywhere in the header: most
+    -- likely a raw light imported by mistake. Flagged on import, never refused —
+    -- the heuristic cannot be certain, and you can.
+    looks_uncalibrated INTEGER NOT NULL DEFAULT 0 CHECK (looks_uncalibrated IN (0, 1)),
     auto_confidence REAL NOT NULL DEFAULT 1.0 CHECK (auto_confidence BETWEEN 0 AND 1),
     needs_review    INTEGER NOT NULL DEFAULT 0 CHECK (needs_review IN (0, 1)),
     -- Set when the user corrects a field by hand; re-detection must not undo it.
@@ -431,15 +420,14 @@ CREATE TABLE frames (
                     CHECK (thumb_state IN ('pending', 'ok', 'failed', 'skipped')),
     thumb_version INTEGER,
     stats_state   TEXT NOT NULL DEFAULT 'pending'
-                    CHECK (stats_state IN ('pending', 'ok', 'failed', 'na')),
+                    CHECK (stats_state IN ('pending', 'ok', 'failed')),
 
-    calibration_group_id INTEGER REFERENCES calibration_groups(id) ON DELETE SET NULL,
-
-    -- The generated join key for calibration matching. Every hard equality the
-    -- matcher requires -- camera, binning, gain, offset, dimensions, readout
-    -- mode -- collapses into this one indexed TEXT comparison. -1 stands in for
-    -- NULL so two frames with unknown gain match each other but not gain 0.
-    -- The format must stay identical to CalibSignature::to_key() in astro-core.
+    -- The generated key for finding a master that fits. Every hard equality
+    -- the matching rules require -- camera, binning, gain, offset, dimensions,
+    -- readout mode -- collapses into this one indexed TEXT comparison. -1
+    -- stands in for NULL so two frames with unknown gain match each other but
+    -- not gain 0. The expression must stay identical to `masters.calib_sig`
+    -- below and to CalibSignature::to_key() in astro-core.
     calib_sig TEXT GENERATED ALWAYS AS (
         camera_id || '|' || bin_x || 'x' || bin_y
                   || '|g' || COALESCE(gain, -1)
@@ -448,34 +436,26 @@ CREATE TABLE frames (
                   || '|'  || COALESCE(readout_mode, '')
     ) STORED,
 
-    -- Integrity guards -------------------------------------------------------
-    -- Only lights point at a target or a panel: darks and bias are properties of
-    -- the camera, and flats belong to the optical train, not to the object.
-    CHECK (frame_type = 'light' OR (target_id IS NULL AND panel_id IS NULL)),
-    -- Darks and bias are taken with the shutter closed, so a filter is meaningless.
-    CHECK (frame_type IN ('light', 'flat', 'darkflat') OR filter_id IS NULL),
-    -- A "bias" with a one-second exposure is a mislabelled dark.
-    CHECK (frame_type <> 'bias' OR exposure_s < 1.0)
+    -- A panel is a panel *of* a target.
+    CHECK (panel_id IS NULL OR target_id IS NOT NULL)
 );
 
--- Partial indexes give the matcher per-type selectivity in a single table.
-CREATE INDEX idx_frames_dark_lookup ON frames (calib_sig, exposure_s, set_temp_c, date_obs_utc)
-    WHERE frame_type = 'dark' AND is_rejected = 0;
-CREATE INDEX idx_frames_bias_lookup ON frames (calib_sig, date_obs_utc)
-    WHERE frame_type = 'bias' AND is_rejected = 0;
-CREATE INDEX idx_frames_flat_lookup ON frames (optical_train_id, filter_id, calib_sig, date_obs_utc)
-    WHERE frame_type = 'flat' AND is_rejected = 0;
-CREATE INDEX idx_frames_light_browse ON frames (target_id, filter_id, date_obs_utc)
-    WHERE frame_type = 'light';
-CREATE INDEX idx_frames_session    ON frames (session_id, frame_type);
+CREATE INDEX idx_frames_browse     ON frames (target_id, filter_id, date_obs_utc);
+CREATE INDEX idx_frames_project    ON frames (target_id, optical_train_id);
+CREATE INDEX idx_frames_session    ON frames (session_id, date_obs_utc);
 CREATE INDEX idx_frames_panel      ON frames (panel_id);
-CREATE INDEX idx_frames_train      ON frames (optical_train_id, frame_type);
-CREATE INDEX idx_frames_group      ON frames (calibration_group_id);
+CREATE INDEX idx_frames_train      ON frames (optical_train_id);
+CREATE INDEX idx_frames_sig        ON frames (calib_sig) WHERE deleted_at IS NULL;
+-- The same sub calibrated twice is a different file with a different hash, so
+-- content dedup cannot see it; this is what the duplicate-capture warning uses.
+CREATE INDEX idx_frames_capture    ON frames (camera_id, date_obs_utc);
 CREATE INDEX idx_frames_review     ON frames (needs_review) WHERE needs_review = 1;
 CREATE INDEX idx_frames_thumb_todo ON frames (thumb_state)  WHERE thumb_state = 'pending';
 CREATE INDEX idx_frames_stats_todo ON frames (stats_state)  WHERE stats_state = 'pending';
+CREATE INDEX idx_frames_solve_state ON frames (solve_state) WHERE solve_state = 'pending';
 -- Finds rows whose file never landed, for the startup janitor.
 CREATE INDEX idx_frames_unmaterialized ON frames (materialized) WHERE materialized = 0;
+CREATE INDEX idx_frames_deleted    ON frames (deleted_at) WHERE deleted_at IS NOT NULL;
 
 -- ── Raw header archive ──────────────────────────────────────────────────────
 --
@@ -498,8 +478,8 @@ CREATE INDEX idx_headers_kw ON frame_headers (keyword, value);
 
 -- ── Quality statistics ──────────────────────────────────────────────────────
 --
--- A separate 1:1 table rather than columns on `frames`, because only lights have
--- these, they are produced by a slower pipeline stage under their own
+-- A separate 1:1 table rather than columns on `frames`, because these are
+-- produced by a slower pipeline stage under their own
 -- detector_version, and keeping them out of `frames` keeps the hot browse row
 -- narrow.
 
@@ -529,83 +509,138 @@ CREATE INDEX idx_quality_hfr   ON frame_quality (hfr_px);
 CREATE INDEX idx_quality_ecc   ON frame_quality (eccentricity);
 CREATE INDEX idx_quality_stars ON frame_quality (star_count);
 
--- ── Calibration masters ─────────────────────────────────────────────────────
+-- ── Projects ────────────────────────────────────────────────────────────────
+--
+-- A project is one target shot through one optical train: the frames that
+-- integrate together. The same object through a different scope or camera is a
+-- different data set, so it is a different project.
+--
+-- Frames do not carry a project_id. A project *is* the pair (target, train), so
+-- a column would be a second copy of two values the frame already holds, and
+-- every edit that touches either one — reassigning a target, accepting a field
+-- suggestion, merging two trains — would have to remember to update it. The
+-- row here only holds what the pair cannot: a name and notes.
+--
+-- The two triggers keep "every identified frame has a project row" true without
+-- any code path having to remember it. `deleted_at` is in the update list
+-- because restoring from the trash is an UPDATE, and the project may have been
+-- deleted while the frame sat there. They use INSERT OR IGNORE; an outer
+-- `INSERT OR REPLACE INTO frames` would override that, so nothing should use one.
 
-CREATE TABLE calibration_masters (
+CREATE TABLE projects (
+    id               INTEGER PRIMARY KEY,
+    target_id        INTEGER NOT NULL REFERENCES targets(id)        ON DELETE CASCADE,
+    optical_train_id INTEGER NOT NULL REFERENCES optical_trains(id) ON DELETE CASCADE,
+    -- NULL shows as '<target> · <train>'.
+    name             TEXT,
+    notes            TEXT,
+    created_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    UNIQUE (target_id, optical_train_id)
+);
+
+CREATE INDEX idx_projects_train ON projects (optical_train_id);
+
+CREATE TRIGGER trg_frames_project_ai AFTER INSERT ON frames
+WHEN NEW.target_id IS NOT NULL
+BEGIN
+    INSERT OR IGNORE INTO projects (target_id, optical_train_id)
+    VALUES (NEW.target_id, NEW.optical_train_id);
+END;
+
+CREATE TRIGGER trg_frames_project_au AFTER UPDATE OF target_id, optical_train_id, deleted_at ON frames
+WHEN NEW.target_id IS NOT NULL
+BEGIN
+    INSERT OR IGNORE INTO projects (target_id, optical_train_id)
+    VALUES (NEW.target_id, NEW.optical_train_id);
+END;
+
+-- ── Masters ─────────────────────────────────────────────────────────────────
+--
+-- The master bias and master dark library, shared by every session and every
+-- project. Bias and darks describe the camera — its read pattern and its
+-- thermal signal at a given gain, offset, temperature and exposure — so one
+-- master dark serves any night shot with the same settings. That is why they
+-- are kept, and why nothing here belongs to a session.
+--
+-- Flats are not here. A flat describes one night's optics (dust, focus,
+-- rotation), it was applied before the lights were imported, and keeping it
+-- would only invite reusing it where it does not fit.
+--
+-- Masters are imported, never built: the stacking happened in the same tool
+-- that calibrated the lights. Files live under data/masters/, named by hash.
+
+CREATE TABLE masters (
     id                 INTEGER PRIMARY KEY,
-    master_type        TEXT NOT NULL CHECK (master_type IN ('dark', 'bias', 'flat', 'darkflat')),
+    master_type        TEXT NOT NULL CHECK (master_type IN ('bias', 'dark')),
     name               TEXT,
     path               TEXT NOT NULL UNIQUE,
     content_hash       TEXT NOT NULL UNIQUE,
     file_size          INTEGER NOT NULL,
+    original_path      TEXT,
     camera_id          INTEGER NOT NULL REFERENCES cameras(id) ON DELETE RESTRICT,
-    optical_train_id   INTEGER REFERENCES optical_trains(id),   -- flats / darkflats
-    filter_id          INTEGER REFERENCES filters(id),          -- flats / darkflats
-    session_id         INTEGER REFERENCES sessions(id),         -- provenance
-    source_group_id    INTEGER REFERENCES calibration_groups(id) ON DELETE SET NULL,
-    calib_sig          TEXT NOT NULL,
-    bin_x              INTEGER NOT NULL,
-    bin_y              INTEGER NOT NULL,
+    bin_x              INTEGER NOT NULL DEFAULT 1,
+    bin_y              INTEGER NOT NULL DEFAULT 1,
     gain               INTEGER,
     offset_adu         INTEGER,
     readout_mode       TEXT,
     width_px           INTEGER NOT NULL,
     height_px          INTEGER NOT NULL,
     exposure_s         REAL,
+    -- SET-TEMP when the header has it; `ccd_temp_c` is the measured sensor
+    -- temperature, which is all an uncooled camera's dark can be compared on.
     set_temp_c         REAL,
-    rotation_deg       REAL,
+    ccd_temp_c         REAL,
+    temp_source        TEXT NOT NULL DEFAULT 'none' CHECK (temp_source IN ('set', 'ccd', 'user', 'none')),
     mean_level_adu     REAL,
     -- Nothing in a FITS header reliably says whether a master dark had its bias
     -- removed, so this is set by the user at import.
     is_bias_subtracted INTEGER NOT NULL DEFAULT 0 CHECK (is_bias_subtracted IN (0, 1)),
     is_scalable        INTEGER NOT NULL DEFAULT 0 CHECK (is_scalable IN (0, 1)),
     source_frame_count INTEGER,
-    built_by           TEXT,               -- 'imported', 'siril', 'pixinsight', 'wbpp', ...
+    built_by           TEXT NOT NULL DEFAULT 'imported',  -- 'siril', 'pixinsight', 'wbpp', ...
     obs_start_utc      TEXT,
     obs_end_utc        TEXT,
-    valid_from         TEXT,               -- explicit user override of the age heuristic
-    valid_until        TEXT,
+    bitpix             INTEGER,
+    bayer_pattern      TEXT CHECK (bayer_pattern IN ('RGGB', 'BGGR', 'GRBG', 'GBRG')),
+    row_order          TEXT CHECK (row_order IN ('BOTTOM-UP', 'TOP-DOWN')),
+    thumb_state        TEXT NOT NULL DEFAULT 'pending'
+                         CHECK (thumb_state IN ('pending', 'ok', 'failed', 'skipped')),
+    -- A retired master stays downloadable but is never suggested.
     is_retired         INTEGER NOT NULL DEFAULT 0 CHECK (is_retired IN (0, 1)),
     notes              TEXT,
     created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+
+    -- Same expression as frames.calib_sig, over identically named columns, so
+    -- "masters that fit these lights" is one indexed equality.
+    calib_sig TEXT GENERATED ALWAYS AS (
+        camera_id || '|' || bin_x || 'x' || bin_y
+                  || '|g' || COALESCE(gain, -1)
+                  || '|o' || COALESCE(offset_adu, -1)
+                  || '|'  || width_px || 'x' || height_px
+                  || '|'  || COALESCE(readout_mode, '')
+    ) STORED,
+
     -- The physics: scaling a dark to a different exposure scales its bias
-    -- pedestal too, which is wrong. Only a bias-subtracted master can be scaled.
-    CHECK (is_scalable = 0 OR is_bias_subtracted = 1)
+    -- pedestal too, which is wrong. Only a bias-subtracted dark can be scaled.
+    CHECK (is_scalable = 0 OR is_bias_subtracted = 1),
+    CHECK (is_scalable = 0 OR master_type = 'dark'),
+    -- A dark is defined by its exposure; one without is unmatchable. COALESCE
+    -- because a CHECK that evaluates to NULL passes.
+    CHECK (master_type <> 'dark' OR COALESCE(exposure_s, 0) > 0)
 );
 
-CREATE INDEX idx_masters_lookup ON calibration_masters (master_type, calib_sig, is_retired);
-CREATE INDEX idx_masters_flat   ON calibration_masters (optical_train_id, filter_id)
-    WHERE master_type = 'flat';
+CREATE INDEX idx_masters_lookup ON masters (master_type, calib_sig, is_retired);
+CREATE INDEX idx_masters_camera ON masters (camera_id);
 
-CREATE TABLE master_source_frames (
-    master_id INTEGER NOT NULL REFERENCES calibration_masters(id) ON DELETE CASCADE,
-    frame_id  INTEGER NOT NULL REFERENCES frames(id) ON DELETE CASCADE,
-    PRIMARY KEY (master_id, frame_id)
+-- Every card of a master's header, verbatim, like frame_headers.
+CREATE TABLE master_headers (
+    master_id  INTEGER NOT NULL REFERENCES masters(id) ON DELETE CASCADE,
+    card_index INTEGER NOT NULL,
+    keyword    TEXT NOT NULL,
+    value      TEXT,
+    comment    TEXT,
+    PRIMARY KEY (master_id, card_index)
 ) WITHOUT ROWID;
-
--- ── Frame ↔ calibration assignments ─────────────────────────────────────────
-
-CREATE TABLE calibration_assignments (
-    id              INTEGER PRIMARY KEY,
-    light_frame_id  INTEGER NOT NULL REFERENCES frames(id) ON DELETE CASCADE,
-    role            TEXT NOT NULL CHECK (role IN ('bias', 'dark', 'flat', 'darkflat')),
-    master_id       INTEGER REFERENCES calibration_masters(id) ON DELETE CASCADE,
-    group_id        INTEGER REFERENCES calibration_groups(id)  ON DELETE CASCADE,
-    score           REAL NOT NULL,          -- sum of penalties; lower is better, 0 is perfect
-    reasons_json    TEXT NOT NULL DEFAULT '[]',
-    is_manual       INTEGER NOT NULL DEFAULT 0 CHECK (is_manual IN (0, 1)),
-    -- Protects a deliberate choice from being clobbered by the next re-match run.
-    is_pinned       INTEGER NOT NULL DEFAULT 0 CHECK (is_pinned IN (0, 1)),
-    matcher_version INTEGER NOT NULL,
-    matched_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    -- Exactly one target: a built master, or the raw group it would be built
-    -- from. Never both, never neither.
-    CHECK ((master_id IS NULL) <> (group_id IS NULL))
-);
-
-CREATE UNIQUE INDEX uq_assignment    ON calibration_assignments (light_frame_id, role);
-CREATE INDEX        idx_assign_master ON calibration_assignments (master_id);
-CREATE INDEX        idx_assign_group  ON calibration_assignments (group_id);
 
 -- ── Ingest bookkeeping ──────────────────────────────────────────────────────
 
@@ -614,21 +649,44 @@ CREATE TABLE ingest_jobs (
     kind        TEXT NOT NULL CHECK (kind IN ('scan', 'upload')),
     root_path   TEXT,
     -- Copy is the default and the source is left alone. Deleting the source is
-    -- opt-in per job, and only ever happens after the destination file's hash
-    -- has been re-verified.
+    -- opt-in per job, only ever happens after the destination file's hash has
+    -- been re-verified, and never touches a file that was skipped.
     delete_source INTEGER NOT NULL DEFAULT 0 CHECK (delete_source IN (0, 1)),
+    -- A job that held frames back is not done, it is paused mid-question.
     state       TEXT NOT NULL CHECK (state IN
-                  ('queued', 'discovering', 'running', 'done', 'failed', 'cancelled')),
+                  ('queued', 'discovering', 'running', 'needs_confirmation',
+                   'done', 'failed', 'cancelled')),
     total       INTEGER NOT NULL DEFAULT 0,
     processed   INTEGER NOT NULL DEFAULT 0,
     imported    INTEGER NOT NULL DEFAULT 0,
     duplicates  INTEGER NOT NULL DEFAULT 0,
     skipped     INTEGER NOT NULL DEFAULT 0,
     failed      INTEGER NOT NULL DEFAULT 0,
+    held        INTEGER NOT NULL DEFAULT 0,
+    -- Imported, but with something worth a look: a night that disagrees with
+    -- the session, a light that looks uncalibrated, a sub already archived.
+    warnings    INTEGER NOT NULL DEFAULT 0,
     error       TEXT,
     created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     started_at  TEXT,
-    finished_at TEXT
+    finished_at TEXT,
+
+    -- Per-job overrides. Header metadata is not always usable: OBJECT is often a
+    -- sequence name or blank, DATE-OBS is occasionally missing, and whether a
+    -- set of frames is a mosaic cannot be decided from coordinates alone. Stored
+    -- on the job so the import history stays self-describing.
+    override_target   TEXT,
+    -- Local civil date of the evening, 'YYYY-MM-DD'. Forces session assignment,
+    -- and supplies an observation date for frames whose header carries none.
+    override_night_of TEXT,
+    -- When 1, a pointing outside every known panel creates a new panel.
+    override_mosaic   INTEGER NOT NULL DEFAULT 0 CHECK (override_mosaic IN (0, 1)),
+    -- For the layout where each panel was captured into its own directory.
+    override_panel    INTEGER,
+    override_session  INTEGER REFERENCES sessions(id) ON DELETE SET NULL,
+    -- When 0, a frame whose train disagrees with the target session is held for
+    -- confirmation instead of committed.
+    confirm_mismatch  INTEGER NOT NULL DEFAULT 0 CHECK (confirm_mismatch IN (0, 1))
 );
 
 CREATE INDEX idx_jobs_created ON ingest_jobs (created_at DESC);
@@ -636,14 +694,18 @@ CREATE INDEX idx_jobs_created ON ingest_jobs (created_at DESC);
 CREATE TABLE ingest_items (
     id           INTEGER PRIMARY KEY,
     job_id       INTEGER NOT NULL REFERENCES ingest_jobs(id) ON DELETE CASCADE,
+    -- For a held upload this is the retained staging copy, so confirming never
+    -- asks the browser to send the bytes again.
     source_path  TEXT NOT NULL,
     content_hash TEXT,
     state        TEXT NOT NULL CHECK (state IN
-                   ('discovered', 'hashing', 'duplicate', 'parsing', 'resolved',
-                    'staged', 'committed', 'failed', 'skipped')),
+                   ('committed', 'duplicate', 'held', 'failed', 'skipped')),
     frame_id     INTEGER REFERENCES frames(id) ON DELETE SET NULL,
     stage_failed TEXT,
+    -- Why it was skipped, held or failed.
     error        TEXT,
+    -- What is worth a look about an item that *was* imported, one per line.
+    warning      TEXT,
     attempts     INTEGER NOT NULL DEFAULT 0,
     updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
@@ -665,7 +727,83 @@ CREATE TABLE duplicate_sightings (
 
 CREATE INDEX idx_dupes_hash ON duplicate_sightings (content_hash);
 
+-- ── Field identification ────────────────────────────────────────────────────
+--
+-- A light's target comes almost entirely from the OBJECT card, the least
+-- trustworthy field in a FITS header. When it is useless, where the telescope
+-- pointed (from the header's WCS or a plate solve) is matched against a bundled
+-- catalogue, and the result is offered as a *suggestion* a human accepts.
+--
+-- dso_catalog is a reference table, deliberately separate from targets: targets
+-- is the list of objects you are imaging, the catalogue the list of objects
+-- that exist. Merging them would put fifteen thousand rows in every target
+-- dropdown and break find_target_by_position, which is only meaningful because
+-- it insists on exactly one hit in the cone.
+
+CREATE TABLE dso_catalog (
+    id                INTEGER PRIMARY KEY,
+    designation       TEXT NOT NULL,          -- display form: 'M 31', 'Sh2-155'
+    norm_key          TEXT NOT NULL UNIQUE,   -- resolve::normalize_key form: 'M31'
+    catalog           TEXT NOT NULL,          -- 'M', 'NGC', 'IC', 'SH2', 'LDN', 'B', ...
+    catalog_number    TEXT NOT NULL,
+    common_name       TEXT,                   -- 'Andromeda Galaxy'
+    object_type       TEXT NOT NULL,          -- 'G', 'GC', 'OC', 'PN', 'HII', 'DN', 'SNR'
+    ra_j2000_deg      REAL NOT NULL,
+    dec_j2000_deg     REAL NOT NULL,
+    size_major_arcmin REAL,
+    size_minor_arcmin REAL,
+    magnitude         REAL,
+    -- Prominence, 0..100. A field containing both M 31 and a 14th-magnitude
+    -- anonymous NGC galaxy is a picture of M 31; geometry alone cannot tell you
+    -- that, because both are equally *in* the frame.
+    rank              INTEGER NOT NULL DEFAULT 50
+);
+
+CREATE INDEX idx_dso_radec ON dso_catalog (dec_j2000_deg, ra_j2000_deg);
+CREATE INDEX idx_dso_catalog ON dso_catalog (catalog, catalog_number);
+
+-- Cross identifications and common names, normalized: 'NGC224' -> M 31,
+-- 'ANDROMEDAGALAXY' -> M 31. This is what lets the rename box accept what
+-- people actually type.
+CREATE TABLE dso_alias (
+    alias      TEXT PRIMARY KEY,              -- normalize_key form
+    catalog_id INTEGER NOT NULL REFERENCES dso_catalog(id) ON DELETE CASCADE
+);
+
+CREATE INDEX idx_dso_alias_object ON dso_alias (catalog_id);
+
+-- One live suggestion per frame. The runners-up live in the alternatives JSON,
+-- which is what the rename dropdown reads.
+CREATE TABLE frame_target_suggestions (
+    frame_id        INTEGER PRIMARY KEY REFERENCES frames(id) ON DELETE CASCADE,
+    -- Exactly one of these two is the subject. A target_id suggestion means
+    -- "this looks like something you are already imaging", which outranks a
+    -- catalogue hit because accepting it needs no new row at all.
+    catalog_id      INTEGER REFERENCES dso_catalog(id) ON DELETE CASCADE,
+    target_id       INTEGER REFERENCES targets(id)     ON DELETE CASCADE,
+    source          TEXT NOT NULL CHECK (source IN ('catalog', 'target', 'header')),
+    separation_deg  REAL,
+    score           REAL NOT NULL DEFAULT 0,
+    -- JSON array of {catalog_id, designation, common_name, separation_deg, score}
+    alternatives    TEXT NOT NULL DEFAULT '[]',
+    -- 'rejected' is sticky: a rescan must never resurrect a guess the user has
+    -- already turned down.
+    state           TEXT NOT NULL DEFAULT 'open'
+                      CHECK (state IN ('open', 'accepted', 'rejected')),
+    catalog_version INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    decided_at      TEXT,
+    -- An open suggestion has to be *of* something. A rejection does not: "do
+    -- not ask me about this field again" is worth recording on its own.
+    CHECK (state = 'rejected' OR catalog_id IS NOT NULL OR target_id IS NOT NULL)
+);
+
+CREATE INDEX idx_suggestions_state ON frame_target_suggestions (state)
+    WHERE state = 'open';
+
 -- ── Convenience views ───────────────────────────────────────────────────────
+--
+-- None of them show what is in the trash.
 
 CREATE VIEW v_frames_full AS
 SELECT
@@ -679,28 +817,48 @@ SELECT
     c.is_cooled,
     c.full_well_adu,
     ot.name AS train_name,
+    pr.id   AS project_id,
+    COALESCE(pr.name, t.name || ' · ' || ot.name) AS project_name,
     s.night_of,
+    s.name  AS session_name,
+    s.created_at AS session_created_at,
     si.name AS site_name,
     COALESCE(s.bortle, si.bortle) AS effective_bortle,
     q.hfr_px,
     q.fwhm_arcsec,
     q.star_count,
     q.eccentricity,
-    q.background_median
+    q.background_median,
+    sug.state          AS suggestion_state,
+    sug.source         AS suggestion_source,
+    sug.score          AS suggestion_score,
+    sug.separation_deg AS suggestion_separation_deg,
+    sug.alternatives   AS suggestion_alternatives,
+    sug.target_id      AS suggestion_target_id,
+    d.id               AS suggestion_catalog_id,
+    d.designation      AS suggestion_designation,
+    d.common_name      AS suggestion_common_name,
+    d.object_type      AS suggestion_object_type
 FROM frames f
 JOIN      cameras        c  ON c.id  = f.camera_id
+JOIN      optical_trains ot ON ot.id = f.optical_train_id
 LEFT JOIN targets        t  ON t.id  = f.target_id
+LEFT JOIN projects       pr ON pr.target_id = f.target_id
+                           AND pr.optical_train_id = f.optical_train_id
 LEFT JOIN mosaic_panels  p  ON p.id  = f.panel_id
 LEFT JOIN filters        fi ON fi.id = f.filter_id
-LEFT JOIN optical_trains ot ON ot.id = f.optical_train_id
 LEFT JOIN sessions       s  ON s.id  = f.session_id
 LEFT JOIN sites          si ON si.id = s.site_id
-LEFT JOIN frame_quality  q  ON q.frame_id = f.id;
+LEFT JOIN frame_quality  q  ON q.frame_id = f.id
+LEFT JOIN frame_target_suggestions sug ON sug.frame_id = f.id AND sug.state = 'open'
+LEFT JOIN dso_catalog    d  ON d.id  = sug.catalog_id
+WHERE f.deleted_at IS NULL;
 
 -- The number people actually want: how much integration do I have, broken down
 -- the way they think about it.
 CREATE VIEW v_integration_summary AS
 SELECT
+    pr.id AS project_id,
     f.target_id,
     t.name AS target_name,
     f.panel_id,
@@ -718,8 +876,41 @@ SELECT
     COUNT(DISTINCT f.session_id)                AS session_count
 FROM frames f
 LEFT JOIN targets        t  ON t.id  = f.target_id
+LEFT JOIN projects       pr ON pr.target_id = f.target_id
+                           AND pr.optical_train_id = f.optical_train_id
 LEFT JOIN mosaic_panels  p  ON p.id  = f.panel_id
 LEFT JOIN filters        fi ON fi.id = f.filter_id
 LEFT JOIN optical_trains ot ON ot.id = f.optical_train_id
-WHERE f.frame_type = 'light'
+WHERE f.deleted_at IS NULL
 GROUP BY f.target_id, f.panel_id, f.filter_id, f.optical_train_id;
+
+-- One row per project, including ones with no live frames left.
+CREATE VIEW v_project_summary AS
+SELECT
+    pr.id,
+    pr.target_id,
+    pr.optical_train_id,
+    pr.name,
+    pr.notes,
+    pr.created_at,
+    COALESCE(pr.name, t.name || ' · ' || ot.name) AS display_name,
+    t.name             AS target_name,
+    t.is_mosaic,
+    ot.name            AS train_name,
+    ot.camera_id,
+    c.name             AS camera_name,
+    COUNT(f.id)        AS frame_count,
+    COALESCE(SUM(CASE WHEN f.is_rejected = 0 THEN f.exposure_s END), 0) AS kept_exposure_s,
+    COALESCE(SUM(f.is_rejected), 0)  AS rejected_count,
+    COUNT(DISTINCT f.session_id)     AS session_count,
+    COUNT(DISTINCT f.filter_id)      AS filter_count,
+    MIN(f.date_obs_utc)              AS first_obs_utc,
+    MAX(f.date_obs_utc)              AS last_obs_utc
+FROM projects pr
+JOIN      targets        t  ON t.id  = pr.target_id
+JOIN      optical_trains ot ON ot.id = pr.optical_train_id
+JOIN      cameras        c  ON c.id  = ot.camera_id
+LEFT JOIN frames         f  ON f.target_id = pr.target_id
+                           AND f.optical_train_id = pr.optical_train_id
+                           AND f.deleted_at IS NULL
+GROUP BY pr.id;

@@ -12,8 +12,9 @@ name = "astro-web"
 path = "src/main.rs"
 
 [dependencies]
-# default-features = false drops the native pixel pipeline; we only want the DTOs
-# and the calibration scoring rules so match explanations stay typed in the UI.
+# default-features = false drops the native pixel work; what the UI wants is the
+# master-suggestion types, so that panel deserializes exactly what the server
+# serialized and a change of shape is a build error.
 astro-core = { path = "../astro-core", default-features = false }
 
 leptos = { version = "0.7", features = ["csr"] }

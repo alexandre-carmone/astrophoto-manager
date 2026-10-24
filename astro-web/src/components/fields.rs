@@ -262,7 +262,7 @@ fn CatalogPicker(frame_ids: Vec<i64>, done: RwSignal<bool>) -> impl IntoView {
         }
         fetch_into(
             hits,
-            format!("/api/catalog/search?q={}&limit=8", urlencode(&q)),
+            format!("/api/catalog/search?q={}&limit=8", api::encode(&q)),
         );
     });
 
@@ -342,23 +342,6 @@ fn CatalogPicker(frame_ids: Vec<i64>, done: RwSignal<bool>) -> impl IntoView {
             </div>
         </div>
     }
-}
-
-/// Percent-encode a query string. Only the handful of characters a catalogue
-/// search can realistically contain need escaping.
-fn urlencode(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' | '~' => c.to_string(),
-            ' ' => "+".to_string(),
-            other => other
-                .to_string()
-                .as_bytes()
-                .iter()
-                .map(|b| format!("%{b:02X}"))
-                .collect(),
-        })
-        .collect()
 }
 
 // ── The single-frame view ────────────────────────────────────────────────────
@@ -469,14 +452,5 @@ mod tests {
         assert_eq!(confidence(0.9).0, "likely");
         assert_eq!(confidence(0.5).0, "possible");
         assert_eq!(confidence(0.3).0, "a guess");
-    }
-
-    #[test]
-    fn a_search_query_survives_the_query_string() {
-        assert_eq!(urlencode("heart nebula"), "heart+nebula");
-        assert_eq!(urlencode("Sh2-155"), "Sh2-155");
-        // The character that would otherwise start a second query parameter.
-        assert_eq!(urlencode("a&b"), "a%26b");
-        assert_eq!(urlencode("M 31 — Andromeda").contains('—'), false);
     }
 }

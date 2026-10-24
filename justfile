@@ -85,6 +85,9 @@ dso-catalog cache="/tmp/dso-build":
     python3 scripts/build_dso_catalog.py {{cache}}
 
 # Delete the library database. Does NOT touch imported FITS files.
+# Also the way out when the server refuses a database whose 0001 migration has
+# since been edited. A library from before the calibrated-lights rework needs
+# data/ and thumbs/ moved aside too — the server's refusal says so.
 db-reset library_root="./library":
     rm -f {{library_root}}/library.db {{library_root}}/library.db-wal {{library_root}}/library.db-shm
     @echo "Dropped {{library_root}}/library.db — it will be recreated on next start."

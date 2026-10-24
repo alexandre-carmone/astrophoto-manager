@@ -291,7 +291,7 @@ pub async fn maybe_solve(state: &AppState, frame_id: i64) -> Result<SolveOutcome
     let db = &state.db;
 
     let Some(row) = sqlx::query(
-        "SELECT path, frame_type, coord_source, ra_j2000_deg, dec_j2000_deg,
+        "SELECT path, coord_source, ra_j2000_deg, dec_j2000_deg,
                 width_px, height_px, user_locked
          FROM frames WHERE id = ? AND deleted_at IS NULL",
     )
@@ -302,13 +302,9 @@ pub async fn maybe_solve(state: &AppState, frame_id: i64) -> Result<SolveOutcome
         return Ok(SolveOutcome::Skipped("no such frame"));
     };
 
-    let frame_type: String = row.get("frame_type");
     let coord_source: String = row.get("coord_source");
 
-    let outcome = if frame_type != "light" {
-        // There is nothing to solve on a dark.
-        SolveOutcome::Skipped("not a light frame")
-    } else if coord_source == "wcs" {
+    let outcome = if coord_source == "wcs" {
         // The header already carries a solve. It wins: whoever wrote it had the
         // mount's pointing model and the capture context, and re-solving could
         // only replace a good answer with a different one.

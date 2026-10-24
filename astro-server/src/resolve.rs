@@ -4,8 +4,9 @@
 //! Everything here is lookup-or-create. Auto-created rows are marked
 //! unconfirmed, because the two identities that matter most for correctness —
 //! whether a camera is cooled, and which optical train a frame belongs to — are
-//! guessable but not reliably so, and a wrong guess corrupts calibration
-//! matching silently rather than loudly.
+//! guessable but not reliably so. A wrong guess fails silently rather than
+//! loudly: a camera wrongly thought uncooled is offered the wrong master darks,
+//! and a duplicated train splits a project in two.
 
 use anyhow::{Context, Result};
 use astro_core::headers::FrameMeta;
@@ -320,8 +321,7 @@ pub async fn get_or_create_target(
 ///
 /// Computed as the local date of `(observation - 12h)`, so everything from noon
 /// on day D to noon on day D+1 is night D. This is what makes a session survive
-/// midnight, and it puts dawn flats and end-of-night darks in the same session
-/// as the lights they belong to.
+/// midnight: the subs shot before and after it are one night.
 pub fn night_of(observed: DateTime<Utc>, timezone: &str) -> String {
     let tz: Tz = timezone.parse().unwrap_or(chrono_tz::UTC);
     let local = observed.with_timezone(&tz) - Duration::hours(12);
@@ -432,7 +432,7 @@ pub async fn site_timezone(pool: &SqlitePool, site_id: i64) -> String {
 /// Model strings that indicate an actively cooled sensor.
 ///
 /// Only used as an initial guess; the row is created unconfirmed either way,
-/// because getting this wrong changes whether darks may be reused across nights.
+/// because getting this wrong changes which master darks fit the camera's lights.
 fn guess_cooled(model: &str, has_set_temp: bool) -> bool {
     if has_set_temp {
         return true;
@@ -500,39 +500,26 @@ pub async fn get_or_create_camera(db: &Db, meta: &FrameMeta) -> Result<i64> {
     Ok(id)
 }
 
-/// Camera facts the matcher and the path builder need.
+/// Camera facts the importers need: which camera, whether it is cooled, and
+/// the pixel size for plate scale when a header leaves it out.
 #[derive(Debug, Clone)]
 pub struct CameraInfo {
     pub id: i64,
     pub name: String,
     pub is_cooled: bool,
-    pub has_amp_glow: bool,
-    pub dark_max_age_days: Option<f64>,
-    pub full_well_adu: Option<f64>,
-    pub sensor_width_px: Option<i64>,
-    pub sensor_height_px: Option<i64>,
     pub pixel_size_um: Option<f64>,
 }
 
 pub async fn camera_info(pool: &SqlitePool, id: i64) -> Result<CameraInfo> {
-    let r = sqlx::query(
-        "SELECT id, name, is_cooled, has_amp_glow, dark_max_age_days, full_well_adu,
-                sensor_width_px, sensor_height_px, pixel_size_um_x
-         FROM cameras WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_one(pool)
-    .await?;
+    let r = sqlx::query("SELECT id, name, is_cooled, pixel_size_um_x FROM cameras WHERE id = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
     Ok(CameraInfo {
         id: r.get(0),
         name: r.get(1),
         is_cooled: r.get::<i64, _>(2) == 1,
-        has_amp_glow: r.get::<i64, _>(3) == 1,
-        dark_max_age_days: r.get::<Option<i64>, _>(4).map(|v| v as f64),
-        full_well_adu: r.get(5),
-        sensor_width_px: r.get(6),
-        sensor_height_px: r.get(7),
-        pixel_size_um: r.get(8),
+        pixel_size_um: r.get(3),
     })
 }
 
@@ -542,7 +529,8 @@ pub async fn camera_info(pool: &SqlitePool, id: i64) -> Result<CameraInfo> {
 ///
 /// Capture software writes `Ha`, `H-alpha`, `Ha 7nm`, `Halpha` and `H_Alpha`
 /// for the same physical filter, and a mono workflow keyed on the raw string
-/// would end up with four separate filters and no flat matching between them.
+/// would end up with four separate filters and an integration total split four
+/// ways.
 pub fn canonical_filter(raw: &str) -> (String, &'static str) {
     let n = normalize_key(raw);
     let kind = if n.starts_with("HALPHA") || n.starts_with("HA") || n == "H" {
@@ -585,8 +573,9 @@ pub fn canonical_filter(raw: &str) -> (String, &'static str) {
 
 /// The sentinel filter row id, used for one-shot-colour and filterless rigs.
 ///
-/// Never NULL: the flat matcher joins on filter equality and `NULL = NULL` is
-/// NULL in SQL, so a nullable filter would silently drop every OSC flat match.
+/// Never NULL: integration is grouped by filter and `NULL = NULL` is NULL in
+/// SQL, so a nullable filter would split an OSC rig's frames into groups that
+/// never add up.
 pub const FILTER_NONE_ID: i64 = 1;
 
 pub async fn get_or_create_filter(db: &Db, raw: Option<&str>) -> Result<i64> {
@@ -652,10 +641,10 @@ pub async fn get_or_create_telescope(db: &Db, meta: &FrameMeta) -> Result<i64> {
 
 /// Get or create the optical train for a frame.
 ///
-/// Created unconfirmed, always. The train is the key flats attach to, and a
-/// spuriously duplicated train orphans every flat shot through the original —
-/// which the user will only notice as "why does nothing match?" weeks later.
-/// Hence the UI needs both a confirmation step and a merge action.
+/// Created unconfirmed, always. The train is half of a project's identity, and a
+/// spuriously duplicated train splits every project shot through the original —
+/// which the user will only notice as "why is my integration halved?" weeks
+/// later. Hence the UI needs both a confirmation step and a merge action.
 pub async fn get_or_create_train(
     db: &Db,
     telescope_id: i64,
@@ -700,8 +689,8 @@ pub async fn get_or_create_train(
     .await
     .context("creating optical train")?;
     let id: i64 = row.get(0);
-    // Unconfirmed, and the key every flat attaches to: worth saying out loud, so
-    // a train duplicated by a header change is visible now and not in a month.
+    // Unconfirmed, and half of every project's identity: worth saying out loud,
+    // so a train duplicated by a header change is visible now and not in a month.
     tracing::info!(train = %name, id, "new optical train (unconfirmed)");
     Ok(id)
 }
@@ -1038,8 +1027,8 @@ mod tests {
 
     #[test]
     fn an_unrecognised_filter_keeps_its_own_identity() {
-        // Merging an unknown filter into a bucket would let its flats be used
-        // for a different filter entirely.
+        // Merging an unknown filter into a bucket would add its integration to a
+        // different filter entirely.
         let (norm, kind) = canonical_filter("Astronomik ProPlanet 742");
         assert_eq!(kind, "Other");
         assert_eq!(norm, "ASTRONOMIKPROPLANET742");
@@ -1056,7 +1045,7 @@ mod tests {
     }
 
     #[test]
-    fn dawn_flats_land_in_the_same_session_as_the_night_before() {
+    fn subs_after_midnight_land_in_the_same_night() {
         let dawn: DateTime<Utc> = "2026-07-26T05:30:00Z".parse().unwrap();
         assert_eq!(night_of(dawn, "UTC"), "2026-07-25");
     }
@@ -1209,7 +1198,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_filterless_frame_gets_the_sentinel_filter_not_null() {
-        // The flat matcher joins on filter equality, and NULL never equals NULL.
+        // Integration groups by filter, and NULL never equals NULL.
         let db = Db::open_in_memory().await.unwrap();
         assert_eq!(
             get_or_create_filter(&db, None).await.unwrap(),
@@ -1253,7 +1242,7 @@ mod tests {
         assert_eq!(
             row.get::<i64, _>(1),
             0,
-            "is_cooled changes dark reuse, so it must never be silently trusted"
+            "is_cooled changes which darks fit, so it must never be silently trusted"
         );
 
         // Same camera again: no duplicate row.

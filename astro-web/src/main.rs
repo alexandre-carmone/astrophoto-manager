@@ -1,4 +1,8 @@
 //! Astrophoto Manager frontend — Leptos CSR.
+//!
+//! An archive of calibrated light frames, organised into sessions (nights) and
+//! projects (a target through one optical train), beside a shared library of
+//! master bias and master dark frames.
 
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -6,7 +10,7 @@ use wasm_bindgen::JsCast;
 mod api;
 mod components;
 
-use components::common::{Load, Tab, fetch_into};
+use components::common::{Load, Nav, Tab, fetch_into};
 
 fn main() {
     console_error_panic_hook::set_once();
@@ -29,7 +33,9 @@ fn main() {
 
 #[component]
 fn App() -> impl IntoView {
-    let tab = RwSignal::new(Tab::Library);
+    let nav = Nav::new();
+    provide_context(nav);
+    let tab = nav.tab;
     // Bumped whenever something changes the library, so every tab can re-fetch
     // without knowing who changed what.
     let revision = RwSignal::new(0u32);
@@ -47,10 +53,10 @@ fn App() -> impl IntoView {
             <main class="flex-1 min-h-0 overflow-hidden">
                 {move || match tab.get() {
                     Tab::Library => view! { <components::library::LibraryTab /> }.into_any(),
-                    Tab::Targets => view! { <components::targets::TargetsTab /> }.into_any(),
-                    Tab::Calibration => view! { <components::calibration::CalibrationTab /> }.into_any(),
-                    Tab::Gear => view! { <components::gear::GearTab /> }.into_any(),
                     Tab::Sessions => view! { <components::sessions::SessionsTab /> }.into_any(),
+                    Tab::Projects => view! { <components::projects::ProjectsTab /> }.into_any(),
+                    Tab::Masters => view! { <components::masters::MastersTab /> }.into_any(),
+                    Tab::Gear => view! { <components::gear::GearTab /> }.into_any(),
                 }}
             </main>
         </div>
@@ -94,8 +100,12 @@ fn Header(overview: RwSignal<Load<serde_json::Value>>, tab: RwSignal<Tab>) -> im
                             let review = api::i(&v, "needs_review").unwrap_or(0);
                             let pending = api::i(&v, "thumbs_pending").unwrap_or(0);
                             let identify = api::i(&v, "suggestions_open").unwrap_or(0);
+                            let masters = api::i(&v, "masters_bias").unwrap_or(0)
+                                + api::i(&v, "masters_dark").unwrap_or(0);
+                            let raw = api::i(&v, "looks_uncalibrated").unwrap_or(0);
                             view! {
                                 <span class="badge">{lights}" lights"</span>
+                                <span class="badge">{masters}" masters"</span>
                                 <span class="badge">{api::format_duration(integration)}" total"</span>
                                 <span class="badge">
                                     {api::format_bytes(api::f(&v, "total_bytes").unwrap_or(0.0))}
@@ -114,6 +124,14 @@ fn Header(overview: RwSignal<Load<serde_json::Value>>, tab: RwSignal<Tab>) -> im
                                 })}
                                 {(review > 0).then(|| view! {
                                     <span class="badge text-state-warn">{review}" to review"</span>
+                                })}
+                                // A light that looks raw slipped past the point of
+                                // the library; worth a permanent nudge until dealt with.
+                                {(raw > 0).then(|| view! {
+                                    <span class="badge text-state-warn"
+                                          title="integer samples and no sign of calibration in the header">
+                                        {raw}" look uncalibrated"
+                                    </span>
                                 })}
                             }.into_any()
                         }

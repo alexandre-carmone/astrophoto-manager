@@ -12,7 +12,6 @@ astro-core = { path = "../astro-core" }
 
 axum = { version = "0.7", features = ["multipart"] }
 tokio = { version = "1", features = ["full"] }
-tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["rt"] }
 tower-http = { version = "0.5", features = ["fs", "trace"] }
 futures-util = "0.3"
@@ -40,10 +39,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 blake3 = "1"
 walkdir = "2"
 memmap2 = "0.9"
-rayon = "1"
 num_cpus = "1"
 uuid = { version = "1", features = ["v4"] }
-strsim = "0.11"
 deunicode = "1"
 async_zip = { version = "0.0.18", default-features = false, features = ["tokio", "deflate", "chrono"] }
 

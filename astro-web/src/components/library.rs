@@ -1,21 +1,25 @@
-//! The library tab: a filterable thumbnail grid with a detail panel.
+//! The library tab: a filterable thumbnail grid of calibrated lights, with a
+//! detail panel.
 //!
 //! This is where the tool answers "what have I actually got", so the filter
-//! sidebar covers every axis the user thinks in — target, gear, date, sky
-//! quality, and frame quality — and the running total is always visible.
+//! sidebar covers every axis the user thinks in — project, target, gear, date,
+//! sky quality, and frame quality — and the running total is always visible.
 
 use leptos::prelude::*;
 use serde_json::{Value, json};
 
 use crate::api;
-use crate::components::common::{Field, FilterChip, Load, QualityChips, bump_revision, fetch_into};
+use crate::components::common::{
+    Field, FilterChip, Load, QualityChips, bump_revision, fetch_into, use_nav,
+};
 use crate::components::fields::SuggestionCard;
+use crate::components::masters::{MasterSuggestions, SuggestScope};
 
 /// Everything the sidebar can constrain. Held as one struct so a change to any
 /// field triggers exactly one refetch.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Filters {
-    frame_type: Option<String>,
+    project_id: Option<i64>,
     target_id: Option<i64>,
     filter_id: Option<i64>,
     train_id: Option<i64>,
@@ -39,7 +43,7 @@ impl Filters {
                 }
             };
         }
-        push!(self.frame_type, "frame_type");
+        push!(self.project_id, "project_id");
         push!(self.target_id, "target_id");
         push!(self.filter_id, "filter_id");
         push!(self.train_id, "optical_train_id");
@@ -56,7 +60,7 @@ impl Filters {
             parts.push(format!("date_to={}T23:59:59Z", self.date_to));
         }
         if !self.search.is_empty() {
-            parts.push(format!("search={}", self.search));
+            parts.push(format!("search={}", api::encode(&self.search)));
         }
         if self.include_rejected {
             parts.push("include_rejected=true".into());
@@ -86,8 +90,10 @@ pub fn LibraryTab() -> impl IntoView {
     let equipment = RwSignal::new(Load::<Value>::Idle);
     let trains = RwSignal::new(Load::<Vec<Value>>::Idle);
     let sessions = RwSignal::new(Load::<Vec<Value>>::Idle);
+    let projects = RwSignal::new(Load::<Vec<Value>>::Idle);
     Effect::new(move |_| {
         revision.get();
+        fetch_into(projects, "/api/projects".to_string());
         fetch_into(targets, "/api/targets".to_string());
         fetch_into(equipment, "/api/equipment".to_string());
         fetch_into(trains, "/api/trains".to_string());
@@ -96,7 +102,7 @@ pub fn LibraryTab() -> impl IntoView {
 
     view! {
         <div class="h-full flex min-h-0">
-            <Sidebar filters=filters targets=targets equipment=equipment
+            <Sidebar filters=filters projects=projects targets=targets equipment=equipment
                      trains=trains sessions=sessions />
             <section class="flex-1 min-w-0 flex flex-col">
                 <ResultBar frames=frames filters=filters />
@@ -119,9 +125,16 @@ pub fn LibraryTab() -> impl IntoView {
 const LABEL: &str = "text-xs text-text-muted mb-sp-1 block";
 const SECTION: &str = "px-sp-3 py-sp-3 border-b border-border-base";
 
+/// A select's value for an optional id, so "Clear filters" resets the
+/// dropdowns as well as the state behind them.
+fn id_value(id: Option<i64>) -> String {
+    id.map(|v| v.to_string()).unwrap_or_default()
+}
+
 #[component]
 fn Sidebar(
     filters: RwSignal<Filters>,
+    projects: RwSignal<Load<Vec<Value>>>,
     targets: RwSignal<Load<Vec<Value>>>,
     equipment: RwSignal<Load<Value>>,
     trains: RwSignal<Load<Vec<Value>>>,
@@ -143,40 +156,32 @@ fn Sidebar(
             </div>
 
             <div class=SECTION>
-                <label class=LABEL>"Frame type"</label>
-                <div class="flex flex-wrap gap-sp-1">
-                    {["light", "dark", "flat", "bias", "darkflat"].iter().map(|t| {
-                        let kind = t.to_string();
-                        let label = kind.clone();
-                        view! {
-                            <button
-                                class=move || {
-                                    let on = filters.get().frame_type.as_deref() == Some(kind.as_str());
-                                    format!("badge cursor-pointer {}",
-                                        if on { "text-accent border-border-accent" } else { "" })
-                                }
-                                on:click={
-                                    let kind = t.to_string();
-                                    move |_| filters.update(|f| {
-                                        // Clicking the active type clears it, so
-                                        // the same control both sets and unsets.
-                                        f.frame_type = if f.frame_type.as_deref() == Some(kind.as_str()) {
-                                            None
-                                        } else {
-                                            Some(kind.clone())
-                                        };
-                                    })
-                                }
-                            >{label}</button>
-                        }
-                    }).collect_view()}
-                </div>
+                <label class=LABEL>"Project"</label>
+                <select
+                    class="input"
+                    prop:value=move || id_value(filters.get().project_id)
+                    on:change=move |ev| {
+                        let v = event_target_value(&ev).parse::<i64>().ok();
+                        filters.update(|f| f.project_id = v);
+                    }
+                >
+                    <option value="">"All projects"</option>
+                    {move || projects.get().ready().map(|list| {
+                        list.iter().map(|p| {
+                            let id = api::i(p, "id").unwrap_or(0);
+                            let name = api::s(p, "display_name");
+                            let n = api::i(p, "frame_count").unwrap_or(0);
+                            view! { <option value=id.to_string()>{format!("{name} ({n})")}</option> }
+                        }).collect_view()
+                    })}
+                </select>
             </div>
 
             <div class=SECTION>
                 <label class=LABEL>"Target"</label>
                 <select
                     class="input"
+                    prop:value=move || id_value(filters.get().target_id)
                     on:change=move |ev| {
                         let v = event_target_value(&ev).parse::<i64>().ok();
                         filters.update(|f| f.target_id = v);
@@ -198,6 +203,7 @@ fn Sidebar(
                 <label class=LABEL>"Filter"</label>
                 <select
                     class="input"
+                    prop:value=move || id_value(filters.get().filter_id)
                     on:change=move |ev| {
                         let v = event_target_value(&ev).parse::<i64>().ok();
                         filters.update(|f| f.filter_id = v);
@@ -220,6 +226,7 @@ fn Sidebar(
                 <label class=LABEL>"Session"</label>
                 <select
                     class="input"
+                    prop:value=move || id_value(filters.get().session_id)
                     on:change=move |ev| {
                         let v = event_target_value(&ev).parse::<i64>().ok();
                         filters.update(|f| f.session_id = v);
@@ -240,6 +247,7 @@ fn Sidebar(
                 <label class=LABEL>"Optical train"</label>
                 <select
                     class="input"
+                    prop:value=move || id_value(filters.get().train_id)
                     on:change=move |ev| {
                         let v = event_target_value(&ev).parse::<i64>().ok();
                         filters.update(|f| f.train_id = v);
@@ -285,6 +293,7 @@ fn Sidebar(
                 <label class=LABEL>"Sky darkness (max Bortle)"</label>
                 <select
                     class="input"
+                    prop:value=move || id_value(filters.get().bortle_max)
                     on:change=move |ev| {
                         let v = event_target_value(&ev).parse::<i64>().ok();
                         filters.update(|f| f.bortle_max = v);
@@ -433,7 +442,7 @@ fn FrameTile(frame: Value, selected: RwSignal<Option<Value>>) -> impl IntoView {
     let filter_kind = api::s(&frame, "filter_kind");
     let exposure = api::f(&frame, "exposure_s").unwrap_or(0.0);
     let date = api::format_timestamp(&api::s(&frame, "date_obs_utc"));
-    let frame_type = api::s(&frame, "frame_type");
+    let looks_raw = api::b(&frame, "looks_uncalibrated");
 
     let click_frame = frame.clone();
     let is_selected = move || {
@@ -475,8 +484,9 @@ fn FrameTile(frame: Value, selected: RwSignal<Option<Value>>) -> impl IntoView {
                 {needs_review.then(|| view! {
                     <span class="absolute top-sp-1 right-sp-1 badge text-state-warn bg-bg">"review"</span>
                 })}
-                {(frame_type != "light").then(|| view! {
-                    <span class="absolute top-sp-1 left-sp-1 badge bg-bg">{frame_type.clone()}</span>
+                {looks_raw.then(|| view! {
+                    <span class="absolute top-sp-1 left-sp-1 badge text-state-warn bg-bg"
+                          title="integer samples and no sign of calibration in the header">"raw?"</span>
                 })}
             </div>
 
@@ -509,13 +519,12 @@ fn DetailPanel(
     let id = api::i(&frame, "id").unwrap_or(0);
     let hash = api::s(&frame, "content_hash");
 
-    let calibration = RwSignal::new(Load::<Vec<Value>>::Idle);
+    let nav = use_nav();
+    let project_id = api::i(&frame, "project_id");
     let headers = RwSignal::new(Load::<Vec<Value>>::Idle);
     let show_headers = RwSignal::new(false);
+    let show_masters = RwSignal::new(false);
 
-    Effect::new(move |_| {
-        fetch_into(calibration, format!("/api/frames/{id}/calibration"));
-    });
     Effect::new(move |_| {
         if show_headers.get() {
             fetch_into(headers, format!("/api/frames/{id}/headers"));
@@ -583,11 +592,34 @@ fn DetailPanel(
                 <img src=format!("/api/thumb/{hash}") class="w-full" />
             })}
 
+            {api::b(&frame, "looks_uncalibrated").then(|| view! {
+                <div class="p-sp-3 border-b border-border-base text-xs text-state-warn">
+                    "This light looks uncalibrated: its samples are integers and nothing in its \
+                     header says it was calibrated. If it is a raw sub, calibrate it and import \
+                     the result instead."
+                </div>
+            })}
+
             <div class="p-sp-3 space-y-sp-1 border-b border-border-base">
+                <div class="flex items-baseline gap-sp-2 min-w-0">
+                    <span class="text-xs text-text-faint shrink-0 w-[110px]">"Project"</span>
+                    {match project_id {
+                        Some(pid) => view! {
+                            <button class="text-sm text-accent truncate text-left hover:underline"
+                                    on:click=move |_| nav.open_project(pid)>
+                                {api::s(&frame, "project_name")}
+                            </button>
+                        }.into_any(),
+                        None => view! {
+                            <span class="text-sm text-text-faint">"not identified yet"</span>
+                        }.into_any(),
+                    }}
+                </div>
                 <Field label="Target" value=api::s(&frame, "target_name") />
                 <Field label="Panel" value=api::i(&frame, "panel_index")
                     .map(|p| format!("{p}")).unwrap_or_default() />
-                <Field label="Type" value=api::s(&frame, "frame_type") />
+                <Field label="Calibrated by" value=api::opt_s(&frame, "calibrated_by")
+                    .unwrap_or_else(|| "not recorded in the header".into()) />
                 <Field label="Filter" value=api::s(&frame, "filter_name") />
                 <Field label="Exposure" value=api::f(&frame, "exposure_s")
                     .map(api::format_exposure).unwrap_or_default() />
@@ -617,6 +649,11 @@ fn DetailPanel(
                 <Field label="Plate scale" value=api::f(&frame, "pixel_scale_asec")
                     .map(|s| format!("{s:.2} \"/px")).unwrap_or_default() />
                 <Field label="Path" value=api::s(&frame, "path") />
+                <div class="pt-sp-2">
+                    <a class="btn w-full" download=true href=format!("/api/frames/{id}/file")>
+                        "Download FITS"
+                    </a>
+                </div>
             </div>
 
             <div class="p-sp-3 border-b border-border-base">
@@ -657,16 +694,6 @@ fn DetailPanel(
                 })}
             </div>
 
-            // Present only once this light has been calibrated. The original
-            // above is untouched by that — this is a separate file.
-            {api::i(&frame, "calibrated_id").map(|id| view! {
-                <div class="p-sp-3 border-b border-border-base flex items-center gap-sp-2">
-                    <span class="badge text-state-ok">"calibrated"</span>
-                    <a class="btn ml-auto" download=true
-                       href=format!("/api/calibrated/{id}/file")>"Download"</a>
-                </div>
-            })}
-
             <SuggestionCard frame=frame.clone() />
 
             <div class="p-sp-3 border-b border-border-base">
@@ -681,13 +708,19 @@ fn DetailPanel(
                     <Field label="Stars" value=api::i(&frame, "star_count")
                         .map(|v| v.to_string()).unwrap_or_default() />
                     <Field label="Background" value=api::f(&frame, "background_median")
-                        .map(|v| format!("{v:.0} ADU")).unwrap_or_default() />
+                        .map(format_level).unwrap_or_default() />
                 </div>
             </div>
 
             <div class="p-sp-3 border-b border-border-base">
-                <div class="section-title mb-sp-2">"Calibration"</div>
-                <CalibrationSummary calibration=calibration />
+                <button class="btn w-full" on:click=move |_| show_masters.update(|v| *v = !*v)>
+                    {move || if show_masters.get() { "Hide fitting masters" } else { "Masters that fit this light" }}
+                </button>
+                {move || show_masters.get().then(|| view! {
+                    <div class="mt-sp-2">
+                        <MasterSuggestions scope=SuggestScope::Frame(id) />
+                    </div>
+                })}
             </div>
 
             <div class="p-sp-3 border-b border-border-base space-y-sp-2">
@@ -762,71 +795,15 @@ fn DetailPanel(
     }
 }
 
-/// What this frame is calibrated with, and the rules that decided it.
-#[component]
-fn CalibrationSummary(calibration: RwSignal<Load<Vec<Value>>>) -> impl IntoView {
-    view! {
-        {move || match calibration.get() {
-            Load::Ready(list) if list.is_empty() => view! {
-                <div class="text-sm text-text-faint">
-                    "No calibration matched. See the Calibration tab for why."
-                </div>
-            }.into_any(),
-            Load::Ready(list) => list.iter().map(|a| {
-                let role = api::s(a, "role");
-                let score = api::f(a, "score").unwrap_or(0.0);
-                let master = api::opt_s(a, "master_name");
-                let count = api::i(a, "group_frame_count");
-                let pinned = api::b(a, "is_pinned");
-                // Reasons are the matcher's own rule list, unwrapped by the API.
-                let reasons: Vec<Value> = a.get("reasons")
-                    .and_then(|r| r.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-
-                view! {
-                    <div class="mb-sp-3">
-                        <div class="flex items-center gap-sp-2">
-                            <span class="text-sm text-text-dim w-[70px]">{role}</span>
-                            <span class="text-sm text-text truncate">
-                                {master.unwrap_or_else(|| match count {
-                                    Some(n) => format!("{n} raw frames"),
-                                    None => "—".into(),
-                                })}
-                            </span>
-                            // Score 0 is a perfect match; anything above it is a
-                            // compromise the user may want to see explained.
-                            <span class=format!("badge ml-auto {}",
-                                if score <= 0.0 { "text-state-ok" } else { "text-text-muted" })>
-                                {format!("{score:.1}")}
-                            </span>
-                            {pinned.then(|| view! { <span class="badge text-accent">"pinned"</span> })}
-                        </div>
-                        {(!reasons.is_empty()).then(|| view! {
-                            <div class="mt-sp-1 pl-[70px] space-y-[1px]">
-                                {reasons.iter().map(|r| {
-                                    let name = api::s(r, "name").replace('_', " ");
-                                    let detail = api::opt_s(r, "detail");
-                                    let penalty = api::f(r, "penalty").unwrap_or(0.0);
-                                    view! {
-                                        <div class="text-xs text-text-faint">
-                                            {detail.unwrap_or(name)}
-                                            " (+"{format!("{penalty:.1}")}")"
-                                        </div>
-                                    }
-                                }).collect_view()}
-                            </div>
-                        })}
-                    </div>
-                }
-            }).collect_view().into_any(),
-            Load::Failed(e) => view! { <div class="text-sm text-state-err">{e}</div> }.into_any(),
-            _ => view! { <div class="text-sm text-text-faint">"Loading…"</div> }.into_any(),
-        }}
+/// A background or signal level, in the units the file is in: ADU for integer
+/// data, or the normalised `[0, 1]` scale Siril and PixInsight write.
+fn format_level(v: f64) -> String {
+    if v.abs() < 2.0 {
+        format!("{v:.4} (normalised)")
+    } else {
+        format!("{v:.0} ADU")
     }
 }
-
-// ── Editing ──────────────────────────────────────────────────────────────────
 
 /// How a session reads in a dropdown: never blank, never ambiguous.
 ///
@@ -859,7 +836,6 @@ fn EditFrame(
     sessions: RwSignal<Load<Vec<Value>>>,
 ) -> impl IntoView {
     let id = api::i(&frame, "id").unwrap_or(0);
-    let is_light = api::s(&frame, "frame_type") == "light";
     let target_id = api::i(&frame, "target_id");
 
     let show = RwSignal::new(false);
@@ -894,15 +870,11 @@ fn EditFrame(
         if let Some(v) = train.get() {
             body.insert("optical_train_id".into(), json!(v));
         }
-        // Only lights carry a target or panel; sending them for a dark would be
-        // rejected by the schema's own CHECK.
-        if is_light {
-            if let Some(v) = target.get() {
-                body.insert("target_id".into(), json!(v));
-            }
-            if let Some(v) = panel.get() {
-                body.insert("panel_id".into(), json!(v));
-            }
+        if let Some(v) = target.get() {
+            body.insert("target_id".into(), json!(v));
+        }
+        if let Some(v) = panel.get() {
+            body.insert("panel_id".into(), json!(v));
         }
         leptos::task::spawn_local(async move {
             let result =
@@ -947,7 +919,7 @@ fn EditFrame(
                         </select>
                     </div>
 
-                    {is_light.then(|| view! {
+                    {view! {
                         <>
                             <div>
                                 <label class=LABEL>"Target"</label>
@@ -956,6 +928,9 @@ fn EditFrame(
                                     // The old panel belongs to the old target.
                                     panel.set(None);
                                 }>
+                                    <option value="" selected=move || target.get().is_none()>
+                                        "not identified"
+                                    </option>
                                     {move || targets.get().ready().map(|list| {
                                         list.iter().map(|t| {
                                             let tid = api::i(t, "id").unwrap_or(0);
@@ -991,7 +966,7 @@ fn EditFrame(
                                 </select>
                             </div>
                         </>
-                    })}
+                    }}
 
                     <div>
                         <label class=LABEL>"Filter"</label>
@@ -1043,7 +1018,8 @@ fn EditFrame(
                         {move || if saving.get() { "Saving…" } else { "Save and re-file" }}
                     </button>
                     <p class="text-xs text-text-faint">
-                        "The file moves to match, and calibration matching runs again."
+                        "The file moves to match. Changing the target or the train moves the \
+                         frame to that project."
                     </p>
                 </div>
             })}
@@ -1110,7 +1086,7 @@ fn TrashPanel() -> impl IntoView {
                                         let id = api::i(f, "id").unwrap_or(0);
                                         let left = api::i(f, "days_remaining").unwrap_or(0);
                                         let when = api::format_timestamp(&api::s(f, "date_obs_utc"));
-                                        let kind = api::s(f, "frame_type");
+                                        let filter = api::opt_s(f, "filter_name");
                                         let target = api::opt_s(f, "target_name");
                                         let session = api::opt_s(f, "session_name")
                                             .or_else(|| api::opt_s(f, "night_of"));
@@ -1119,7 +1095,7 @@ fn TrashPanel() -> impl IntoView {
                                         let urgency = if left <= 1 { "text-state-err" } else { "text-text-faint" };
                                         view! {
                                             <div class="flex items-center gap-sp-2 py-sp-1 border-b border-border-base text-sm">
-                                                <span class="badge shrink-0">{kind}</span>
+                                                {filter.map(|f| view! { <span class="badge shrink-0">{f}</span> })}
                                                 <span class="text-xs font-mono text-text-faint w-[120px] shrink-0">{when}</span>
                                                 {target.map(|t| view! { <span class="text-text-dim truncate">{t}</span> })}
                                                 {session.map(|s| view! {
@@ -1194,8 +1170,8 @@ fn ReviewQueue() -> impl IntoView {
                     <h2 class="section-title mb-sp-1">"Needs review"</h2>
                     <p class="text-xs text-text-faint mb-sp-3">
                         "These frames were imported, but something about them was guessed rather \
-                         than read from the header. Confirm or correct them before they affect \
-                         calibration matching."
+                         than read from the header. Confirm or correct them before they count \
+                         towards a project's integration."
                     </p>
                     <div class="space-y-sp-1 max-h-[240px] overflow-y-auto">
                         {list.iter().take(100).map(|f| {
@@ -1203,11 +1179,11 @@ fn ReviewQueue() -> impl IntoView {
                             let confidence = api::f(f, "auto_confidence").unwrap_or(0.0);
                             let target = api::opt_s(f, "target_name")
                                 .unwrap_or_else(|| "unidentified".into());
-                            let kind = api::s(f, "frame_type");
+                            let filter = api::opt_s(f, "filter_name");
                             let when = api::format_timestamp(&api::s(f, "date_obs_utc"));
                             view! {
                                 <div class="flex items-center gap-sp-2 py-sp-1 border-b border-border-base text-sm">
-                                    <span class="badge">{kind}</span>
+                                    {filter.map(|f| view! { <span class="badge">{f}</span> })}
                                     <span class="text-text-dim truncate">{target}</span>
                                     <span class="text-xs font-mono text-text-faint">{when}</span>
                                     <span class="badge text-state-warn ml-auto">

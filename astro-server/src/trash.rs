@@ -2,12 +2,13 @@
 //!
 //! # Why a trash and not a delete
 //!
-//! Frames are the only thing in the library that cannot be recreated. Everything
-//! else — targets, panels, trains, calibration groups, matches — is derived and
-//! can be rebuilt by re-importing. A mis-click that destroys a night of subs is
-//! unrecoverable in a way that nothing else here is, so deletion is staged: the
-//! frame leaves the library immediately, and stops being real only after the
-//! retention window (`meta.trash_retention_days`) has passed.
+//! Frames are the only thing in the library that cannot be recreated cheaply.
+//! Everything else — targets, panels, trains, projects — is derived and can be
+//! rebuilt by re-importing, and the raw frames a calibrated light came from were
+//! never kept here. A mis-click that destroys a night of subs is unrecoverable
+//! in a way that nothing else here is, so deletion is staged: the frame leaves
+//! the library immediately, and stops being real only after the retention
+//! window (`meta.trash_retention_days`) has passed.
 //!
 //! # How it works
 //!
@@ -24,10 +25,10 @@
 //!
 //! Only [`purge`] touches the filesystem, and only it is irreversible.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use sqlx::Row;
 
-use crate::{AppState, library, matcher};
+use crate::{AppState, library};
 
 /// Default retention when `meta.trash_retention_days` is missing or unparseable.
 const DEFAULT_RETENTION_DAYS: i64 = 30;
@@ -48,11 +49,7 @@ pub async fn trash(state: &AppState, ids: &[i64]) -> Result<u64> {
     if ids.is_empty() {
         return Ok(0);
     }
-    let affected = set_deleted(state, ids, true).await?;
-    if affected > 0 {
-        after_membership_change(state).await?;
-    }
-    Ok(affected)
+    set_deleted(state, ids, true).await
 }
 
 /// Bring frames back out of the trash.
@@ -60,11 +57,9 @@ pub async fn restore(state: &AppState, ids: &[i64]) -> Result<u64> {
     if ids.is_empty() {
         return Ok(0);
     }
-    let affected = set_deleted(state, ids, false).await?;
-    if affected > 0 {
-        after_membership_change(state).await?;
-    }
-    Ok(affected)
+    // The project row a restored frame needs is recreated by the schema's
+    // trigger, should it have been deleted in the meantime.
+    set_deleted(state, ids, false).await
 }
 
 async fn set_deleted(state: &AppState, ids: &[i64], deleted: bool) -> Result<u64> {
@@ -85,28 +80,6 @@ async fn set_deleted(state: &AppState, ids: &[i64], deleted: bool) -> Result<u64
         q = q.bind(id);
     }
     Ok(q.execute(&state.db.write).await?.rows_affected())
-}
-
-/// Put the derived state back in step after frames appear or disappear.
-///
-/// `calibration_groups.frame_count` is what the matcher's "thin set" penalty
-/// reads, so a group whose frames are half in the trash has to say so, or it
-/// keeps winning matches on the strength of frames that no longer count.
-/// Recomputing it from the frames themselves is cheaper to be sure of than
-/// incrementing and decrementing at every call site.
-async fn after_membership_change(state: &AppState) -> Result<()> {
-    sqlx::query(
-        "UPDATE calibration_groups SET frame_count = (
-             SELECT COUNT(*) FROM frames f
-             WHERE f.calibration_group_id = calibration_groups.id AND f.deleted_at IS NULL)",
-    )
-    .execute(&state.db.write)
-    .await?;
-
-    // A trashed dark must stop being offered, and a trashed light must stop
-    // holding an assignment to one.
-    matcher::run(&state.db, None).await.context("re-matching")?;
-    Ok(())
 }
 
 /// Destroy frames for good: the file, the thumbnail and the row.
@@ -146,16 +119,12 @@ pub async fn purge(state: &AppState, ids: &[i64]) -> Result<u64> {
         let _ = std::fs::remove_file(root.join(library::thumb_path(&hash)));
         library::prune_empty_parents(root, &path);
 
-        // Cascades frame_headers, frame_quality and calibration_assignments.
+        // Cascades frame_headers, frame_quality and the field suggestion.
         sqlx::query("DELETE FROM frames WHERE id = ?")
             .bind(id)
             .execute(&state.db.write)
             .await?;
         purged += 1;
-    }
-
-    if purged > 0 {
-        after_membership_change(state).await?;
     }
     Ok(purged)
 }

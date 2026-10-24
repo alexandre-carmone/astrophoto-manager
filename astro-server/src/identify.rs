@@ -19,7 +19,7 @@ use sqlx::Row;
 
 use crate::catalog::{self, Candidate, CatalogEntry, FieldGeometry};
 use crate::db::Db;
-use crate::{AppState, api, matcher, resolve};
+use crate::{AppState, api, resolve};
 
 /// How many runners-up to keep for the rename dropdown. Past a handful the list
 /// stops being a shortlist and starts being the catalogue.
@@ -230,7 +230,7 @@ pub async fn refresh(state: &AppState, frame_id: i64) -> Result<Option<Guess>> {
         "SELECT f.ra_j2000_deg, f.dec_j2000_deg, f.fov_w_deg, f.fov_h_deg, f.coord_source,
                 (SELECT state FROM frame_target_suggestions WHERE frame_id = f.id) AS sug_state
          FROM frames f
-         WHERE f.id = ? AND f.frame_type = 'light' AND f.deleted_at IS NULL
+         WHERE f.id = ? AND f.deleted_at IS NULL
            AND f.target_id IS NULL",
     )
     .bind(frame_id)
@@ -335,7 +335,7 @@ pub async fn backfill(state: &AppState, scope: Scope, frame_ids: &[i64]) -> Resu
             let mut sql = String::from(
                 "SELECT f.id FROM frames f
                  LEFT JOIN frame_target_suggestions s ON s.frame_id = f.id
-                 WHERE f.frame_type = 'light' AND f.deleted_at IS NULL
+                 WHERE f.deleted_at IS NULL
                    AND f.target_id IS NULL AND f.ra_j2000_deg IS NOT NULL
                    AND COALESCE(s.state, 'open') = 'open'",
             );
@@ -431,7 +431,7 @@ pub async fn groups(state: &AppState, session_id: Option<i64>) -> Result<Vec<Fie
          LEFT JOIN frame_target_suggestions s ON s.frame_id = f.id AND s.state = 'open'
          LEFT JOIN dso_catalog d ON d.id = s.catalog_id
          LEFT JOIN targets    t ON t.id = s.target_id
-         WHERE f.frame_type = 'light' AND f.deleted_at IS NULL AND f.target_id IS NULL
+         WHERE f.deleted_at IS NULL AND f.target_id IS NULL
            -- A dismissal removes the field from the page, not just the guess
            -- from the field. Otherwise turning down a wrong name would leave
            -- the same rows behind as an 'unidentified' entry, and 'Not this'
@@ -779,9 +779,8 @@ pub async fn accept(state: &AppState, req: &AcceptRequest) -> Result<AcceptOutco
         accepted += 1;
     }
 
-    // Once, after the loop: what a frame may be calibrated with depends on its
-    // classification, and re-running per frame would be the same work N times.
-    matcher::run(db, Some(target_id)).await?;
+    // No project bookkeeping here: the schema's trigger gives the newly
+    // identified frames' (target, train) pair a project row.
 
     let target_name: String = sqlx::query("SELECT name FROM targets WHERE id = ?")
         .bind(target_id)
@@ -951,7 +950,7 @@ mod tests {
 
         // The frame is unclassified: position is a guess, not a decision.
         let (target_id, needs_review): (Option<i64>, i64) =
-            sqlx::query_as("SELECT target_id, needs_review FROM frames WHERE frame_type='light'")
+            sqlx::query_as("SELECT target_id, needs_review FROM frames")
                 .fetch_one(&h.state.db.read)
                 .await
                 .unwrap();
@@ -1226,35 +1225,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn calibration_frames_are_never_solved_or_suggested() {
-        let h = Harness::new().await;
-        catalog::seed(&h.state.db).await.unwrap();
-        h.write_frame(
-            "dark.fits",
-            &[
-                ("IMAGETYP", "'DARK'"),
-                ("EXPTIME", "300"),
-                ("DATE-OBS", "'2026-01-15T23:00:00.000'"),
-                ("INSTRUME", "'ASI2600MM'"),
-                ("SET-TEMP", "-10"),
-            ],
-        );
-        import(&h).await;
-
-        let solve_state: String =
-            sqlx::query_scalar("SELECT solve_state FROM frames WHERE frame_type='dark'")
-                .fetch_one(&h.state.db.read)
-                .await
-                .unwrap();
-        assert_eq!(solve_state, "skipped");
-        assert_eq!(
-            h.count("SELECT COUNT(*) FROM frame_target_suggestions")
-                .await,
-            0
-        );
-    }
-
-    #[tokio::test]
     async fn a_header_solve_is_recorded_as_such_and_the_solver_is_not_run() {
         let h = Harness::new().await;
         let f = solved_light(10.6847, 41.2687, "2026-01-15T22:00:00.000");
@@ -1262,7 +1232,7 @@ mod tests {
         import(&h).await;
 
         let (state, solver, source): (String, Option<String>, String) = sqlx::query_as(
-            "SELECT solve_state, solver, coord_source FROM frames WHERE frame_type='light'",
+            "SELECT solve_state, solver, coord_source FROM frames",
         )
         .fetch_one(&h.state.db.read)
         .await

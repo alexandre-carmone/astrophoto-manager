@@ -8,9 +8,12 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
-/// What a frame is for. `DarkFlat` is included because calibrating raw flats
-/// requires either bias or dark-flats; leaving it out would push that decision
-/// into the user's stacking tool.
+/// What a header says a frame is.
+///
+/// Only [`FrameType::Light`] is archived — the library stores lights that were
+/// calibrated elsewhere. The other variants exist because headers name them,
+/// and a raw dark or flat swept up by a folder scan has to be recognised to be
+/// turned away with a reason rather than filed as a light.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FrameType {
@@ -32,7 +35,7 @@ impl FrameType {
         }
     }
 
-    /// True for the types that a light frame can be calibrated *with*.
+    /// True for the types a light frame is calibrated *with*.
     pub fn is_calibration(self) -> bool {
         !matches!(self, FrameType::Light)
     }
@@ -62,52 +65,44 @@ impl FromStr for FrameType {
     }
 }
 
-/// The role a calibration frame plays for a given light. Distinct from
-/// [`FrameType`] because `Light` is not a role.
+/// The masters the library keeps.
+///
+/// Bias and dark only: both describe the camera, so one master serves every
+/// night and every target shot with the same settings. A flat describes one
+/// night's optics and is applied before the lights arrive, so it is not kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum CalibRole {
+pub enum MasterType {
     Bias,
     Dark,
-    Flat,
-    DarkFlat,
 }
 
-impl CalibRole {
+impl MasterType {
     pub fn as_str(self) -> &'static str {
         match self {
-            CalibRole::Bias => "bias",
-            CalibRole::Dark => "dark",
-            CalibRole::Flat => "flat",
-            CalibRole::DarkFlat => "darkflat",
+            MasterType::Bias => "bias",
+            MasterType::Dark => "dark",
         }
     }
 
-    pub const ALL: [CalibRole; 4] = [
-        CalibRole::Bias,
-        CalibRole::Dark,
-        CalibRole::Flat,
-        CalibRole::DarkFlat,
-    ];
+    pub const ALL: [MasterType; 2] = [MasterType::Bias, MasterType::Dark];
 }
 
-impl fmt::Display for CalibRole {
+impl fmt::Display for MasterType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-impl FromStr for CalibRole {
+impl FromStr for MasterType {
     type Err = ParseEnumError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "bias" => Ok(CalibRole::Bias),
-            "dark" => Ok(CalibRole::Dark),
-            "flat" => Ok(CalibRole::Flat),
-            "darkflat" => Ok(CalibRole::DarkFlat),
+            "bias" => Ok(MasterType::Bias),
+            "dark" => Ok(MasterType::Dark),
             other => Err(ParseEnumError {
-                kind: "CalibRole",
+                kind: "MasterType",
                 value: other.to_string(),
             }),
         }
@@ -149,14 +144,14 @@ impl CoordSource {
     }
 }
 
-/// Which temperature reading a frame's `set_temp_c` was derived from.
+/// Which temperature reading a frame's or master's temperature came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TempSource {
     /// A real `SET-TEMP` card — the cooler's setpoint.
     Set,
-    /// Derived by rounding `CCD-TEMP`, because the writer omitted `SET-TEMP`.
-    /// Matching tolerance is widened for these.
+    /// Only `CCD-TEMP` was written. Dark matching rounds it into a pseudo
+    /// setpoint and widens its tolerance.
     Ccd,
     User,
     #[default]
@@ -170,6 +165,23 @@ impl TempSource {
             TempSource::Ccd => "ccd",
             TempSource::User => "user",
             TempSource::None => "none",
+        }
+    }
+}
+
+impl FromStr for TempSource {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "set" => Ok(TempSource::Set),
+            "ccd" => Ok(TempSource::Ccd),
+            "user" => Ok(TempSource::User),
+            "none" => Ok(TempSource::None),
+            other => Err(ParseEnumError {
+                kind: "TempSource",
+                value: other.to_string(),
+            }),
         }
     }
 }
